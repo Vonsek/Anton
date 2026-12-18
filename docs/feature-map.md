@@ -1,44 +1,76 @@
-# Hitta i Anton
+# Finding your way around Anton
 
-Du kan börja med en enda fråga i huvudchatten. Anton kan skicka vidare ett avgränsat uppdrag till ett projekt. Projektets egna samtal finns kvar om du vill följa arbetet närmare.
+Start with the main chat. Anton can hand off a task to a project, keep the team's discussion separate and bring the result back to you.
 
-Filnamnen i den här kartan hör till skärmproven i Windows-versionen. De skapas från testdata vid en lokal testkörning med `JARVIS_SHOTS` satt till en tom mapp. Du hittar bilder från mobilwebben i [läsanvisningen](../README.md).
+## Start and chat
 
-## Start och huvudchatt
+Choose **Details** to change the assistant's provider or personal instructions. Open the overview to see active projects and decisions. You can attach files, quote a message or edit your own text. If a team has already read a message, editing it does not undo work that has started.
 
-Från startsidan kan du skriva eller använda rösten. Översikten visar vad som väntar på dig. Under Detaljer väljer du Antons motor och egna instruktioner.
+## Project work
+
+Choose a project to open its conversation. The project view contains tasks, agents, a map and the activity log. A milestone can include work from several projects. Read the acceptance criteria and check the evidence. A completed board item may still need testing or deployment.
+
+## Accounts and providers
+
+Select the account to use before starting a project. Under **Usage**, compare available providers and inspect reported limits. Share an API key with agents only if they need it for their work. Key values are never needed in bug reports.
+
+## Computer and project memory
+
+Review what Anton has learned, pause heavy jobs, save a restore point or test a trusted project in a separate copy. Keep your own backup of important work.
+
+## Voice and connected devices
+
+Enable remote access on Windows and use the private HTTPS address on your own devices. Treat the pairing link as confidential. Send a test notification from General settings if you want to check Windows notifications.
+
+## Screen test index
+
+The Windows UI tests use fictional projects. Set `JARVIS_SHOTS` to an empty folder to inspect the resulting images. The entries below contain the exact Swedish interface strings used by the localization tests, including escaped icon identifiers. All links, accounts and usage values in the fixtures are examples.
+
+
+<details>
+<summary>Welcome and chat</summary>
 
 - Etiketter: `Start`, `Chatt`, `Trådar`, `Anton, startsidan`, `Prata med Anton`, `Gå till chatten`, `Öppna Anton`, `Visa översikt`, `Dölj översikt`, `Huvudchatt`, `Visa tidigare meddelanden`, `Sök i samtal…`, `Behöver dig`, `Pågår`, `Klart i dag`, `Bifoga fil`, `Läst`, `Svara`, `Neka`, `Tillåt`, `Stoppa`, `Detaljer`
-- Skärmprov · `00-valkommen.png`, `00-valkommen-liten-mork.png`, `01-hem.png`, `01-hem-mork.png`, `01-anton-detaljer.png`
+- Screenshots · `00-valkommen.png`, `00-valkommen-liten-mork.png`, `01-hem.png`, `01-hem-mork.png`, `01-anton-detaljer.png`
 
-## Ett projekt
+</details>
 
-Välj ett projekt för att se samtalet, ändra ansvarig eller öppna en uppgift. I en målkarta ser du vilka steg som är avklarade. En bock på tavlan utgör i sig inget testbevis.
+
+<details>
+<summary>Project navigation</summary>
 
 - Etiketter: `Samtal`, `Visa andra chattar`, `Dölj andra chattar`, `Vad teamet gör nu`, `Väntar`, `Uppgifter`, `+ Ny uppgift`, `Flytta till`, `Att göra`, `Granskning`, `Klart`, `Agenter`, `+ Lägg till agent`, `Redigera`, `Avbryt`, `Karta`, `Logg`, `Alla agenter`, `Diagnostik`
-- Exempel i provvyn · `Till: Lead`, `Skickar meddelande → engine`, `+2 till`, `Mer \u{E136}`, `\u{E036} Försök igen`
-- Skärmprov · `02-team.png`, `02-team-mork.png`, `02b-team-leadchat.png`, `02c-team-bilaga.png`, `03-uppgifter.png`, `03-milstolpar.png`, `04-agenter.png`, `05-karta.png`, `06-logg.png`
+- Sample values · `Till: Lead`, `Skickar meddelande → engine`, `+2 till`, `Mer \u{E136}`, `\u{E036} Försök igen`
+- Screenshots · `02-team.png`, `02-team-mork.png`, `02b-team-leadchat.png`, `02c-team-bilaga.png`, `03-uppgifter.png`, `03-milstolpar.png`, `04-agenter.png`, `05-karta.png`, `06-logg.png`
 
-## Konton och motorer
+</details>
 
-Du väljer själv vilka tjänster som används. Kontrollera vilket konto du är inloggad på innan du lämnar över ett projekt. Om du sparar en nyckel ska du välja vilka agenter som behöver den.
+
+<details>
+<summary>Accounts and providers</summary>
 
 - Etiketter: `Inställningar`, `Motorer`, `Kontrollera igen`, `Logga in…`, `Konton`, `+ Lägg till konto`, `API-nycklar`, `+ Lägg till nyckel`, `Namn på nyckel`, `Värde`, `Spara krypterat`, `Flytta från Agent Teams AI`, `Mallar`, `Om Anton`, `Abonnemang och förbrukning`, `Återställd, uppdateras vid nästa tur`
-- Exempelvärden för testerna · `Jobb-Max`, `78 % kvar`, `12 % kvar`, `61 % kvar`, `19 % kvar`, `50 % kvar`, `Inga bedömda Go-körningar ännu.`, `Sparsam`, `Smart`, `Max`
-- Skärmprov · `10-providers.png`, `11-konton.png`, `12-nycklar.png`, `13-flytta.png`, `14-mallar.png`, `15-om.png`, `19b-budget.png`, `19f-forbrukning.png`
+- Sample values · `Jobb-Max`, `78 % kvar`, `12 % kvar`, `61 % kvar`, `19 % kvar`, `50 % kvar`, `Inga bedömda Go-körningar ännu.`, `Sparsam`, `Smart`, `Max`
+- Screenshots · `10-providers.png`, `11-konton.png`, `12-nycklar.png`, `13-flytta.png`, `14-mallar.png`, `15-om.png`, `19b-budget.png`, `19f-forbrukning.png`
 
-## Dator, projektminne och test
+</details>
 
-Kontrollera minnet, låt tunga uppgifter vänta eller testa en betrodd kopia av ett projekt. Spara alltid en egen kopia av oersättligt arbete.
+
+<details>
+<summary>Resources and memory</summary>
 
 - Etiketter: `Allmänt`, `Minne`, `Vad Anton har lärt sig`, `Spara projektminne`, `Köa nattuppdrag`, `Skapa återställningspunkt`, `Testa Rust-kopia`, `Visuell QA av Anton`, `Klistra in`, `Markera allt`, `Testa Windows-notis`
-- Kontroller i provvyn · `Bildflyt och minne`, `Tyst`, `Balanserat`, `Prestanda`, `Pausa allt tungt`, `Återuppta`
-- Skärmprov · `16-allmant.png`, `16-allmant-mork.png`, `17-minne.png`, `19-dator-mork.png`, `25-uppgift.png`, `26-ny-uppgift.png`, `27-diagnostik.png`
+- Sample values · `Bildflyt och minne`, `Tyst`, `Balanserat`, `Prestanda`, `Pausa allt tungt`, `Återuppta`
+- Screenshots · `16-allmant.png`, `16-allmant-mork.png`, `17-minne.png`, `19-dator-mork.png`, `25-uppgift.png`, `26-ny-uppgift.png`, `27-diagnostik.png`
 
-## Röst och telefon
+</details>
 
-Koppla telefonen till din egen dator. Håll adressen för parkoppling och QR-koden privata. Exempeladressen nedan är testdata utan nyckel.
+
+<details>
+<summary>Voice and devices</summary>
 
 - Etiketter: `Röst`, `Kopplingar`, `Läs överlämningar`, `Håll inne och prata`, `Läs upp svar`, `Tillbaka`, `Skicka`
-- Kontroller och exempel i testerna · `Tjänster och behörigheter`, `Discord`, `DaVinci Resolve`, `Lokal modell`, `Ladda ner`, `Redo på datorn`, `Klart att koppla telefonen.`, `Kopiera källan`, `Bygg ny version`, `0.1.0 (bygge 2)`, `https://datorn.tailnet.ts.net/ios/source.json`
-- Skärmprov · `18-rost.png`, `18-rost-lokal.png`, `19-kopplingar.png`, `19c-mobilappen.png`, `19d-kopplingar-hela.png`, `19e-iphone-appen.png`
+- Sample values · `Tjänster och behörigheter`, `Discord`, `DaVinci Resolve`, `Lokal modell`, `Ladda ner`, `Redo på datorn`, `Klart att koppla telefonen.`, `Kopiera källan`, `Bygg ny version`, `0.1.0 (bygge 2)`, `https://datorn.tailnet.ts.net/ios/source.json`
+- Screenshots · `18-rost.png`, `18-rost-lokal.png`, `19-kopplingar.png`, `19c-mobilappen.png`, `19d-kopplingar-hela.png`, `19e-iphone-appen.png`
+
+</details>

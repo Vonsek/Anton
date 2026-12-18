@@ -1,21 +1,7 @@
-# Anton för iPhone
+# Shared Apple client code
 
-Appen ansluter till den Anton-instans som körs på din egen dator. Den kräver iOS 17 eller senare.
+Anton targets Windows and macOS. To use Anton on an iPhone, open the private web interface in Safari. Follow the [connection steps](../README.md#continue-on-another-device).
 
-## Egen installation
+The `JarvisKit` Swift package implements the request and response types, chat state and pairing format used by the desktop companion. The older phone prototype is retained here for compatibility and reference. Native iPhone builds have been retired.
 
-1. Installera Xcode och XcodeGen på en Mac. Kör följande från mappen `ios`.
-
-   ```sh
-   swift test --package-path JarvisKit
-   python3 -m unittest discover -s scripts
-   xcodegen generate
-   open Jarvis.xcodeproj
-   ```
-
-2. Välj ditt utvecklarteam i Xcode för appen, delningstillägget och statuswidgeten. Anpassa appidentifierare och appgrupper för ditt konto. Behåll separata grupper för status och delning. Uppdatera motsvarande gruppnamn i Swift-koden och `project.yml` tillsammans.
-3. Bygg på telefonen. Starta Anton på datorn och aktivera **Inställningar → Kopplingar → Mobilappen**. Följ anvisningarna för Tailscale och parkoppla med din egen QR-kod.
-
-En osignerad IPA behöver signeras innan den kan startas på en iPhone. Widgeten och Live Activities kräver att rätt appgrupp finns i signeringen. En uppdaterad vy i förgrunden garanterar inte bakgrundsuppdateringar. Använd mobilwebben om du bara vill ansluta från Safari.
-
-Dela inga parkopplingslänkar eller mobilnycklar. Om du byter dator, koppla från den tidigare anslutningen och parkoppla på nytt.
+Run the shared client tests on a Mac with `swift test --package-path ios/JarvisKit` from the repository root. No signing key is needed for those tests.
