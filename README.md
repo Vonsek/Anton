@@ -55,6 +55,20 @@ node scripts/glod-cadence.cjs
 python scripts/check-public.py
 ```
 
+### Skapa en ren zip för Windows
+
+Bygg från en ren utcheckning. Kör sedan följande i PowerShell med Python 3.11 eller senare. Skriptet hämtar programfilerna med namn och lägger till instruktioner, licenser och kontrollsummor. Det packar aldrig en hel användarmapp. Dela enbart ett paket från ett rent bygge som du har granskat.
+
+```powershell
+$homeCargo = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+cargo tree --locked -p jarvis-app --edges normal --target x86_64-pc-windows-msvc --prefix none --format '{p}' | Set-Content -Encoding utf8 target/windows-tree.txt
+python scripts/windows_portable.py --bin-dir target/release --out dist --cargo-home $homeCargo --tree target/windows-tree.txt
+```
+
+Varje zip får en egen `.sha256`. Kontrollera filen med `Get-FileHash -Algorithm SHA256` och jämför med kontrollsumman på utgåvans sida. Kontrollsumman kan upptäcka en ändrad eller ofullständig fil. Programmen är osignerade.
+
+Under **Actions** kan den som har skrivrättighet starta separata Windows- och iPhone-byggen. Inget bygge startar automatiskt vid push. En lokal Mac behövs för att signera i Xcode med eget utvecklarteam enligt [iPhone-instruktionen](ios/README.md).
+
 ## Licenser
 
 Rust-paketen anger MIT i [Cargo.toml](Cargo.toml). Se [THIRD_PARTY.md](THIRD_PARTY.md) och [typsnittens licenser](assets/fonts). Tredjepartskomponenternas egna villkor gäller.
