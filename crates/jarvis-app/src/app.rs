@@ -1050,8 +1050,8 @@ impl eframe::App for JarvisApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.store.set_meta("last_closed", &now_ms().to_string());
-        // Agents are children of Anton: never leave them running headless.
-        self.sup.stop_all();
+        // Let the last queued task transitions and profile readers close.
+        self.sup.stop_all_and_wait(Duration::from_millis(750));
     }
 }
 

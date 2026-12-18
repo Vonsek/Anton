@@ -502,6 +502,21 @@ struct LearnTaskJob {
     to: TaskStatus,
 }
 
+// Store updates can queue work without going through a Supervisor. Track these
+// by profile, including jobs that have not yet started on the ordered writer.
+static PENDING_LEARNING: std::sync::LazyLock<Mutex<HashMap<PathBuf, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+impl Drop for LearnTaskJob {
+    fn drop(&mut self) {
+        let mut pending = PENDING_LEARNING.lock().unwrap();
+        if let Some(count) = pending.get_mut(&self.data_dir) {
+            *count -= 1;
+            if *count == 0 { pending.remove(&self.data_dir); }
+        }
+    }
+}
+
 static LEARN_TASK_WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<LearnTaskJob>> = std::sync::OnceLock::new();
 
 /// Schedules a task learning write on ONE ordered background writer thread so UI actions
@@ -521,6 +536,7 @@ pub(crate) fn record_learn_task_change(
     let Some(data_dir) = store.path().parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf) else {
         return;
     };
+    *PENDING_LEARNING.lock().unwrap().entry(data_dir.clone()).or_default() += 1;
     let job = LearnTaskJob {
         ts: now_ms(),
         data_dir,
@@ -532,7 +548,7 @@ pub(crate) fn record_learn_task_change(
     };
     let tx = LEARN_TASK_WRITER.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<LearnTaskJob>();
-        let _ = std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("jarvis-learn-task".into())
             .spawn(move || {
                 for job in rx {
@@ -540,10 +556,51 @@ pub(crate) fn record_learn_task_change(
                         record_learn_task_change_now(&job);
                     }
                 }
-            });
+            })
+        {
+            eprintln!("Failed to start learning writer: {error}");
+        }
         tx
     });
-    let _ = tx.send(job);
+    if tx.send(job).is_err() {
+        eprintln!("Learning writer unavailable. Task transition was not recorded.");
+    }
+}
+
+#[test]
+fn closing_profile_drains_queued_learning_writes_before_returning() {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    use std::time::Duration;
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("jarvis.db");
+    let store = Store::open(&db).unwrap();
+    let sup = Supervisor::new(db, temp.path().into(), "fixture".into(), Arc::new(|_| None));
+    let (path, _) = learning_db_path_for(temp.path());
+    drop(jarvis_learning::LearnStore::open(&path).unwrap());
+    let held = rusqlite::Connection::open(path).unwrap();
+    held.execute_batch("BEGIN IMMEDIATE").unwrap();
+    record_learn_task_change(&store, "team", "task", 1, None, TaskStatus::Review);
+    let (ready, entered) = channel();
+    let (finished, result) = channel();
+    let worker = std::thread::spawn(move || {
+        ready.send(()).unwrap();
+        sup.stop_all_and_wait(Duration::from_secs(3));
+        finished.send(()).unwrap();
+    });
+    entered.recv().unwrap();
+    let early = result.recv_timeout(Duration::from_millis(75));
+    held.execute_batch("ROLLBACK").unwrap();
+    worker.join().unwrap();
+    assert_eq!(early, Err(RecvTimeoutError::Timeout), "shutdown left the task writer running");
+    assert_eq!(result.try_recv(), Ok(()));
+    let count: i64 = held.query_row(
+        "SELECT count(*) FROM learn_events WHERE task_id='task' AND kind='task'",
+        [], |row| row.get(0)
+    ).unwrap();
+    assert_eq!(count, 1, "the last task transition must already be readable");
+    drop(held);
+    drop(store);
+    temp.close().unwrap();
 }
 
 fn record_learn_task_change_now(job: &LearnTaskJob) {
@@ -1567,7 +1624,9 @@ impl Supervisor {
                 let inner = self.inner.lock().unwrap();
                 (inner.workers, inner.running.len(), inner.quick_running.len())
             };
-            if workers == 0 && running == 0 && quick == 0 {
+            if workers == 0 && running == 0 && quick == 0
+                && !PENDING_LEARNING.lock().unwrap().contains_key(&self.data_dir)
+            {
                 return;
             }
             if Instant::now() >= deadline {
