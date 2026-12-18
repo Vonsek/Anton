@@ -1,0 +1,41 @@
+"""Cross-platform UI strings, served without sending chat text for translation."""
+import json
+from pathlib import Path
+import re
+import unittest
+
+
+def reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate translation")
+    return result
+
+
+class CatalogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        source = Path(__file__).resolve().parents[1] / "locales" / "translations.json"
+        self.catalog = json.loads(source.read_text(encoding="utf-8"), object_pairs_hook=reject_duplicate_keys)
+        self.languages = [item["id"] for item in self.catalog["languages"]]
+
+    def test_native_names_and_english_default(self) -> None:
+        self.assertEqual(self.languages[0], "en")
+        self.assertEqual(len(set(self.languages)), len(self.languages))
+        self.assertTrue(set("en sv es fr de pt it nl pl ru uk tr ar hi bn zh-Hans ja ko id vi ur".split()).issubset(self.languages))
+        for item in self.catalog["languages"]:
+            self.assertTrue(item["name"].strip())
+            self.assertEqual(item["rtl"], item["id"] in {"ar", "ur"})
+
+    def test_every_visible_key_has_a_value_in_each_language(self) -> None:
+        messages = self.catalog["messages"]
+        for key in ["Language", "Settings", "Connect", "Projects", "Send", "Reply", "Edit", "Disconnect"]:
+            self.assertIn(key, messages)
+            self.assertGreaterEqual(len(set(messages[key])), 12, key)
+        for key, row in messages.items():
+            with self.subTest(key=key):
+                self.assertEqual(len(row), len(self.languages))
+                self.assertEqual(row[0], key)
+                variables = sorted(re.findall(r"\{[a-zA-Z0-9_]+\}", key))
+                for i, value in enumerate(row):
+                    self.assertTrue(value.strip() and "\ufffd" not in value, self.languages[i])
+                    self.assertEqual(variables, sorted(re.findall(r"\{[a-zA-Z0-9_]+\}", value)), self.languages[i])

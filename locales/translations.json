@@ -1,0 +1,42 @@
+{
+  "languages": [
+    {"id":"en","name":"English","rtl":false},
+    {"id":"sv","name":"Svenska","rtl":false},
+    {"id":"es","name":"Español","rtl":false},
+    {"id":"fr","name":"Français","rtl":false},
+    {"id":"de","name":"Deutsch","rtl":false},
+    {"id":"pt","name":"Português","rtl":false},
+    {"id":"it","name":"Italiano","rtl":false},
+    {"id":"nl","name":"Nederlands","rtl":false},
+    {"id":"pl","name":"Polski","rtl":false},
+    {"id":"ru","name":"Русский","rtl":false},
+    {"id":"uk","name":"Українська","rtl":false},
+    {"id":"tr","name":"Türkçe","rtl":false},
+    {"id":"ar","name":"العربية","rtl":true},
+    {"id":"hi","name":"हिन्दी","rtl":false},
+    {"id":"bn","name":"বাংলা","rtl":false},
+    {"id":"zh-Hans","name":"简体中文","rtl":false},
+    {"id":"ja","name":"日本語","rtl":false},
+    {"id":"ko","name":"한국어","rtl":false},
+    {"id":"id","name":"Bahasa Indonesia","rtl":false},
+    {"id":"vi","name":"Tiếng Việt","rtl":false},
+    {"id":"ur","name":"اردو","rtl":true}
+  ],
+  "messages": {
+    "Cancel": ["Cancel","Avbryt","Cancelar","Annuler","Abbrechen","Cancelar","Annulla","Annuleren","Anuluj","Отмена","Скасувати","Vazgeç","إلغاء","रद्द करें","বাতিল","取消","キャンセル","취소","Batal","Hủy","منسوخ کریں"],
+    "Close": ["Close","Stäng","Cerrar","Fermer","Schließen","Fechar","Chiudi","Sluiten","Zamknij","Закрыть","Закрити","Kapat","إغلاق","बंद करें","বন্ধ করুন","关闭","閉じる","닫기","Tutup","Đóng","بند کریں"],
+    "Connect": ["Connect","Anslut","Conectar","Se connecter","Verbinden","Conectar","Connetti","Verbinden","Połącz","Подключиться","Підключитися","Bağlan","اتصال","कनेक्ट करें","সংযোগ করুন","连接","接続","연결","Hubungkan","Kết nối","منسلک کریں"],
+    "Connecting…": ["Connecting…","Ansluter…","Conectando…","Connexion…","Verbinden…","Conectando…","Connessione…","Verbinden…","Łączenie…","Подключение…","Підключення…","Bağlanıyor…","جارٍ الاتصال…","कनेक्ट हो रहा है…","সংযোগ হচ্ছে…","正在连接…","接続中…","연결 중…","Menghubungkan…","Đang kết nối…","رابطہ قائم ہو رہا ہے…"],
+    "Disconnect": ["Disconnect","Koppla från","Desconectar","Se déconnecter","Trennen","Desconectar","Disconnetti","Verbinding verbreken","Rozłącz","Отключиться","Від’єднатися","Bağlantıyı kes","قطع الاتصال","डिसकनेक्ट करें","সংযোগ বিচ্ছিন্ন করুন","断开连接","接続解除","연결 해제","Putuskan","Ngắt kết nối","رابطہ منقطع کریں"],
+    "Edit": ["Edit","Redigera","Editar","Modifier","Bearbeiten","Editar","Modifica","Bewerken","Edytuj","Изменить","Редагувати","Düzenle","تعديل","बदलें","সম্পাদনা করুন","编辑","編集","편집","Edit","Chỉnh sửa","ترمیم کریں"],
+    "Language": ["Language","Språk","Idioma","Langue","Sprache","Idioma","Lingua","Taal","Język","Язык","Мова","Dil","اللغة","भाषा","ভাষা","语言","言語","언어","Bahasa","Ngôn ngữ","زبان"],
+    "Offline": ["Offline","Frånkopplad","Sin conexión","Hors ligne","Offline","Offline","Offline","Offline","Offline","Не в сети","Не в мережі","Çevrimdışı","غير متصل","ऑफ़लाइन","অফলাইন","离线","オフライン","오프라인","Luring","Ngoại tuyến","آف لائن"],
+    "Online": ["Online","Ansluten","En línea","En ligne","Verbunden","Online","Online","Online","Online","В сети","У мережі","Çevrimiçi","متصل","ऑनलाइन","অনলাইন","在线","オンライン","온라인","Terhubung","Đang kết nối","آن لائن"],
+    "Projects": ["Projects","Projekt","Proyectos","Projets","Projekte","Projetos","Progetti","Projecten","Projekty","Проекты","Проєкти","Projeler","المشاريع","प्रोजेक्ट","প্রকল্প","项目","プロジェクト","프로젝트","Proyek","Dự án","منصوبے"],
+    "Reply": ["Reply","Svara","Responder","Répondre","Antworten","Responder","Rispondi","Beantwoorden","Odpowiedz","Ответить","Відповісти","Yanıtla","رد","जवाब दें","উত্তর দিন","回复","返信","답장","Balas","Trả lời","جواب دیں"],
+    "Save": ["Save","Spara","Guardar","Enregistrer","Speichern","Salvar","Salva","Opslaan","Zapisz","Сохранить","Зберегти","Kaydet","حفظ","सहेजें","সংরক্ষণ","保存","保存","저장","Simpan","Lưu","محفوظ کریں"],
+    "Send": ["Send","Skicka","Enviar","Envoyer","Senden","Enviar","Invia","Versturen","Wyślij","Отправить","Надіслати","Gönder","إرسال","भेजें","পাঠান","发送","送信","보내기","Kirim","Gửi","بھیجیں"],
+    "Settings": ["Settings","Inställningar","Ajustes","Réglages","Einstellungen","Configurações","Impostazioni","Instellingen","Ustawienia","Настройки","Налаштування","Ayarlar","الإعدادات","सेटिंग","সেটিংস","设置","設定","설정","Pengaturan","Cài đặt","ترتیبات"],
+    "Try again": ["Try again","Försök igen","Volver a intentar","Réessayer","Erneut versuchen","Tentar novamente","Riprova","Opnieuw proberen","Spróbuj ponownie","Повторить","Спробувати ще раз","Yeniden dene","حاول مجددًا","फिर कोशिश करें","আবার চেষ্টা করুন","重试","もう一度試す","다시 시도","Coba lagi","Thử lại","دوبارہ کوشش کریں"]
+  }
+}
