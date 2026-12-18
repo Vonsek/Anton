@@ -1590,12 +1590,16 @@ mod tests {
 
     #[test]
     fn builders_team_named_anton_can_use_coordination_tools() {
-        let (_d, base_ctx, mut store, _) = setup();
+        let (dir, base_ctx, mut store, _) = setup();
+        let source = dir.path().join("checkout");
+        let app = source.join("crates/jarvis-app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname=\"jarvis-app\"\n").unwrap();
         let anton = Team {
             id: new_id(),
             name: "Anton".into(),
             description: String::new(),
-            project_path: r"R:\Jarvis".into(),
+            project_path: source.display().to_string(),
             permission_mode: PermissionMode::Full,
             isolate_plugins: false,
             created_at: now_ms(),
@@ -1632,12 +1636,16 @@ mod tests {
 
     #[test]
     fn send_to_team_deduplicates_repeated_forwards() {
-        let (_d, base_ctx, mut store, _) = setup();
+        let (dir, base_ctx, mut store, _) = setup();
+        let source = dir.path().join("checkout");
+        let app = source.join("crates/jarvis-app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "[package]\nname=\"jarvis-app\"\n").unwrap();
         let jarvis = Team {
             id: new_id(),
             name: crate::selfbuild::TEAM_NAME.into(),
             description: String::new(),
-            project_path: r"R:\Jarvis".into(),
+            project_path: source.display().to_string(),
             permission_mode: PermissionMode::Full,
             isolate_plugins: false,
             created_at: now_ms(),

@@ -204,7 +204,7 @@ pub fn check(data_dir: &Path, gh: &dyn Gh) -> Result<Checked> {
         let id = run.id.to_string();
         let dl = tmp.join("artefakt");
         gh.run(&["run", "download", &id, "-R", REPO, "-D", &dl.to_string_lossy()])
-            .map_err(|e| anyhow!("Kunde inte hämta bygge {} (GitHub sparar byggen i 14 dagar). {e}", run.number))?;
+            .map_err(|e| anyhow!("Kunde inte hämta bygge {} (bygget kan ha gått ut på GitHub). {e}", run.number))?;
         // The app icon at the same commit; without it SideStore shows the Jarvis icon.
         let icon = gh
             .run(&["api", "-H", "Accept: application/vnd.github.raw", &format!("repos/{REPO}/contents/{ICON_PATH}?ref={}", run.sha)])
@@ -466,7 +466,7 @@ mod tests {
         assert_eq!(std::fs::read(b.ipa()).unwrap(), FakeGh::ipa(2));
         assert_eq!(b.sha256, sha(&FakeGh::ipa(2)));
         assert!(b.icon().is_some(), "the app's own icon comes along");
-        assert!(gh.calls.borrow().iter().any(|c| c.contains("contents/App/Resources") && c.ends_with("ref=sha2")), "icon from the same commit");
+        assert!(gh.calls.borrow().iter().any(|c| c.contains("contents/ios/App/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png?ref=sha2")), "icon from the same commit");
         assert!(!root(tmp.path()).join(".hamtar-2").exists(), "the download folder is cleaned up");
         // Asking again downloads nothing.
         assert!(matches!(check(tmp.path(), &gh).unwrap(), Checked::UpToDate(b) if b.number == 2));

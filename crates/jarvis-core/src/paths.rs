@@ -477,7 +477,7 @@ mod tests {
         assert!(p.ensure_within(Category::Temp, Path::new(r"R:\Storage\Temp\.\x")).is_err());
         // Case-insensitive on Windows drives/folders.
         #[cfg(windows)]
-        assert!(p.ensure_within(Category::Temp, Path::new(r"h:\jarvis\temp\x")).is_ok());
+        assert!(p.ensure_within(Category::Temp, Path::new(r"r:\storage\temp\x")).is_ok());
         assert_eq!(p.category_of(Path::new(r"R:\Storage\Artefacts\x")), None);
         assert_eq!(p.category_of(Path::new(r"R:\Storage\Artifacts\x")), Some(Category::Artifacts));
     }

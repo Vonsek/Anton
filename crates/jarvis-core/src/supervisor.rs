@@ -4079,6 +4079,8 @@ mod handover_tests {
         let team = Team { id: new_id(), name: "spelet".into(), description: String::new(), project_path: tmp.path().display().to_string(), permission_mode: PermissionMode::Auto, isolate_plugins: true, created_at: now_ms() };
         s.create_team(&team, &[Member::new(&team.id, "lead", true)]).unwrap();
         let mut p = crate::prefs::Prefs::default();
+        assert!(!p.handover_on);
+        p.handover_on = true;
         p.handover_dir = coord.display().to_string();
         p.save(&s).unwrap();
         let sup = Supervisor::new(db.clone(), tmp.path().to_path_buf(), tmp.path().join("mcp.exe"), Arc::new(|_| None));

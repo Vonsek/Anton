@@ -1163,6 +1163,10 @@ fn handover_settings_pick_a_team() {
     settle(&mut h);
     save(&mut h, "19d-kopplingar-hela");
     assert!(h.query_by_label("Läs överlämningar").is_some());
+    assert!(!h.state().prefs.handover_on, "monitoring requires opt-in on a new install");
+    assert!(h.query_by_label_contains("Automatiskt").is_none());
+    h.state_mut().prefs.handover_on = true;
+    settle(&mut h);
     assert!(h.query_by_label_contains("Automatiskt").is_some(), "the default sends to the project's own team");
 }
 
