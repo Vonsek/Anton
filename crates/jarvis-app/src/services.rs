@@ -1,0 +1,400 @@
+//! What Anton does on its own while the window is open: watches the computer, tells the
+//! phone and the desktop when something needs the owner, takes answers back from the phone,
+//! listens and speaks, and swaps in a new build of itself when nothing is working.
+
+use crate::app::JarvisApp;
+use jarvis_core::connect::{self, PhoneAction, PhoneReply};
+use jarvis_core::model::*;
+use jarvis_core::syswatch::{self, Snapshot};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct Services {
+    #[cfg(windows)]
+    pub shortcut: Option<crate::desktop::Shortcut>,
+    pub diagnostics: crate::diagnostics::Diagnostics,
+    pub sys: Arc<Mutex<Option<Snapshot>>>,
+    sys_busy: Arc<AtomicBool>,
+    sys_at: Option<Instant>,
+    res_busy: Arc<AtomicBool>,
+    res_at: Option<Instant>,
+    observations_at: Option<Instant>,
+    pub observations_error: Arc<Mutex<Option<String>>>,
+    /// Ask for a fresh snapshot soon (the Dator page is open).
+    pub sys_fast: bool,
+    warned: HashMap<String, Instant>,
+    phone_rx: Arc<Mutex<Vec<(i64, String)>>>,
+    phone_busy: Arc<AtomicBool>,
+    phone_at: Instant,
+    phone_since: i64,
+    seen: Option<HashSet<String>>,
+    pub scan_pending: bool,
+    pub desktop: crate::desktop::Notifications,
+    spoken_after: i64,
+    idle_since: Option<Instant>,
+    pub voice: crate::voice::Voice,
+    pub voice_target: Option<String>,
+    voice_key_down: bool,
+    /// Upcoming events for the morning brief, fetched once at start.
+    pub calendar: Arc<Mutex<Option<Vec<jarvis_core::connect::Event>>>>,
+    calendar_asked: bool,
+}
+
+impl Default for Services {
+    fn default() -> Self {
+        Services {
+            #[cfg(windows)]
+            shortcut: None,
+            diagnostics: Default::default(),
+            sys: Arc::default(),
+            sys_busy: Arc::default(),
+            sys_at: None,
+            res_busy: Arc::default(),
+            res_at: None,
+            observations_at: None,
+            observations_error: Default::default(),
+            sys_fast: false,
+            warned: HashMap::new(),
+            phone_rx: Arc::default(),
+            phone_busy: Arc::default(),
+            phone_at: Instant::now(),
+            phone_since: chrono::Utc::now().timestamp(),
+            seen: None,
+            scan_pending: true,
+            desktop: Default::default(),
+            spoken_after: now_ms(),
+            idle_since: None,
+            voice: Default::default(),
+            voice_target: None,
+            voice_key_down: false,
+            calendar: Arc::default(),
+            calendar_asked: false,
+        }
+    }
+}
+
+/// Runs once per frame. Cheap: anything slow happens on worker threads.
+pub fn tick(app: &mut JarvisApp, ctx: &egui::Context) {
+    if app.prefs.blocked_tools.contains("calendar") || app.prefs.calendar_ics.trim().is_empty() {
+        if app.services.calendar_asked {
+            app.services.calendar = Default::default();
+            app.services.calendar_asked = false;
+        }
+    } else if !app.services.calendar_asked {
+        app.services.calendar_asked = true;
+        let (url, out) = (app.prefs.calendar_ics.clone(), app.services.calendar.clone());
+        std::thread::spawn(move || {
+            if let Ok(ev) = connect::calendar(&url, 2) {
+                *out.lock().unwrap() = Some(ev);
+            }
+        });
+    }
+    computer(app);
+    notify(app, ctx);
+    phone_answers(app);
+    voice(app, ctx);
+    speak_replies(app);
+    auto_update(app, ctx);
+    crate::iphone::tick(app);
+}
+
+fn computer(app: &mut JarvisApp) {
+    let s = &mut app.services;
+    // The Dator page sets this every frame it is open.
+    let fast = std::mem::take(&mut s.sys_fast);
+    // Keep the local resource control loop fed off the UI thread (zero model calls).
+    let res_every = if fast { Duration::from_secs(3) } else { Duration::from_secs(10) };
+    if s.res_at.map(|t| t.elapsed() > res_every).unwrap_or(true) && !s.res_busy.swap(true, Ordering::SeqCst) {
+        s.res_at = Some(Instant::now());
+        let sup = app.sup.clone();
+        let busy = s.res_busy.clone();
+        let refresh = s.observations_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
+        if refresh { s.observations_at = Some(Instant::now()); }
+        let error = s.observations_error.clone();
+        std::thread::spawn(move || {
+            sup.poll_resources();
+            if refresh {
+                *error.lock().unwrap() = sup.update_observations().err().map(|e| e.to_string());
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+    if !app.prefs.pc_watch && !fast {
+        return;
+    }
+    let every = if fast { Duration::from_secs(4) } else { Duration::from_secs(60) };
+    if s.sys_at.map(|t| t.elapsed() > every).unwrap_or(true) && !s.sys_busy.swap(true, Ordering::SeqCst) {
+        s.sys_at = Some(Instant::now());
+        let out = s.sys.clone();
+        let busy = s.sys_busy.clone();
+        let sup = app.sup.clone();
+        std::thread::spawn(move || {
+            let snap = syswatch::snapshot();
+            sup.record_learning_sys_sample(&snap);
+            *out.lock().unwrap() = Some(snap);
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+    // Each warning at most once an hour.
+    let warnings = s.sys.lock().unwrap().as_ref().map(|x| x.warnings(app.prefs.disk_warn_gb, app.prefs.ram_warn_pct)).unwrap_or_default();
+    for w in warnings {
+        if s.warned.get(&w).map(|t| t.elapsed() < Duration::from_secs(3600)).unwrap_or(false) {
+            continue;
+        }
+        app.services.warned.insert(w.clone(), Instant::now());
+        app.toast_info(format!("Datorn: {w}"));
+        if app.prefs.phone_push {
+            let topic = app.prefs.phone_topic.clone();
+            std::thread::spawn(move || {
+                let _ = connect::phone_push(&topic, "Datorn", &w, &[]);
+            });
+        }
+        break;
+    }
+}
+
+pub fn foreground(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
+}
+
+pub fn notify(app: &mut JarvisApp, ctx: &egui::Context) {
+    if let Some(error) = app.services.desktop.error() {
+        app.toast_err(error);
+    }
+    if !std::mem::take(&mut app.services.scan_pending) {
+        return;
+    }
+    let mut items = crate::home::push_items(app);
+    items.extend(app.snap.teams.iter().flat_map(|team| &team.tasks)
+        .filter(|task| task.status == TaskStatus::Done)
+        .map(|task| crate::home::PushItem {
+            key: format!("completed:{}",task.id),
+            title: "Uppgift klar på tavlan".into(),
+            detail: "Öppna Anton för att se resultatet.".into(),
+            actions: Vec::new(),
+        }));
+    let keys: HashSet<String> = items.iter().map(|i| i.key.clone()).collect();
+    let Some(seen) = app.services.seen.as_mut() else {
+        // First frame: what already waits is not news.
+        app.services.seen = Some(keys);
+        return;
+    };
+    let fresh: Vec<_> = items.into_iter().filter(|i| !seen.contains(&i.key)).collect();
+    seen.retain(|k| keys.contains(k));
+    for i in &fresh {
+        seen.insert(i.key.clone());
+    }
+    if fresh.is_empty() {
+        return;
+    }
+    if app.prefs.desktop_notifications && !foreground(ctx) {
+        let first = &fresh[0];
+        let title = if fresh.len() == 1 { first.title.clone() }
+            else { format!("{} (+{} till)", first.title, fresh.len() - 1) };
+        if let Err(error) = app.services.desktop.send(&title, &first.detail) {
+            app.toast_err(error);
+        }
+    }
+    for item in fresh.into_iter().take(3) {
+        if app.prefs.phone_push && !app.prefs.phone_topic.is_empty() {
+            let topic = app.prefs.phone_topic.clone();
+            let acts: Vec<PhoneAction> = item.actions.iter().map(|(l, r)| PhoneAction { label: l.clone(), reply: r.clone() }).collect();
+            let (title, detail) = (item.title.clone(), item.detail.clone());
+            std::thread::spawn(move || {
+                let _ = connect::phone_push(&topic, &title, &detail, &acts);
+            });
+        }
+    }
+}
+
+/// Answers from the phone: buttons on a notification, or anything typed to the reply topic.
+fn phone_answers(app: &mut JarvisApp) {
+    if !app.prefs.phone_push || app.prefs.phone_topic.is_empty() {
+        return;
+    }
+    let s = &mut app.services;
+    if s.phone_at.elapsed() > Duration::from_secs(5) && !s.phone_busy.swap(true, Ordering::SeqCst) {
+        s.phone_at = Instant::now();
+        let (topic, since, out, busy) = (app.prefs.phone_topic.clone(), s.phone_since, s.phone_rx.clone(), s.phone_busy.clone());
+        std::thread::spawn(move || {
+            if let Ok(r) = connect::phone_replies(&topic, since) {
+                out.lock().unwrap().extend(r);
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+    let got: Vec<(i64, String)> = std::mem::take(&mut *app.services.phone_rx.lock().unwrap());
+    for (t, text) in got {
+        if t < app.services.phone_since {
+            continue;
+        }
+        app.services.phone_since = t + 1;
+        match connect::parse_reply(&text) {
+            PhoneReply::Allow(id) => app.decide(&id, true),
+            PhoneReply::Deny(id) => app.decide(&id, false),
+            PhoneReply::Retry(member) => {
+                let r = app.sup.resume(&member);
+                app.act(r);
+            }
+            PhoneReply::Say(msg) => {
+                if app.build_idea(&msg) {
+                    app.toast_info(format!("Från telefonen: {}", jarvis_core::supervisor::one_line(&msg, 80)));
+                }
+            }
+        }
+    }
+}
+
+fn voice(app: &mut JarvisApp, ctx: &egui::Context) {
+    if app.services.voice.is_conversation() && !app.prefs.voice_conversation {
+        app.services.voice.stop_conversation();
+    }
+    if !app.prefs.voice_input && !app.prefs.voice_conversation {
+        return;
+    }
+    if app.prefs.voice_conversation {
+        if !app.services.voice.is_conversation() {
+            if let Err(e) = app.services.voice.start_conversation() {
+                app.toast_err(e);
+                app.prefs.voice_conversation = false;
+                app.save_prefs();
+                return;
+            }
+        }
+        let prefs = app.prefs.clone();
+        let _interrupted = app
+            .services
+            .voice
+            .tick_conversation_with_sup(&prefs, &app.data_dir, Some(app.sup.clone()));
+    } else if app.services.voice.is_conversation() {
+        app.services.voice.stop_conversation();
+    }
+    if app.prefs.voice_input && !app.prefs.voice_conversation {
+        let key = egui::Key::from_name(&app.prefs.voice_key).unwrap_or(egui::Key::F9);
+        let down = ctx.input(|i| i.key_down(key));
+        if down && !app.services.voice_key_down {
+            let target = match &app.route {
+                crate::app::Route::Team(id) => Some(id.clone()),
+                _ => None,
+            };
+            start_listening(app, target);
+        } else if !down && app.services.voice_key_down {
+            stop_listening(app);
+        }
+        app.services.voice_key_down = down;
+    }
+    if let Some(r) = app.services.voice.take_result() {
+        let target = app.services.voice_target.take();
+        match r {
+            Ok(text) => deliver_voice(app, target.as_deref(), &text),
+            Err(e) => app.toast_err(e),
+        }
+    }
+}
+
+/// Routes a transcribed voice message either to the targeted team's lead or to Anton home.
+pub fn deliver_voice(app: &mut JarvisApp, target_team: Option<&str>, text: &str) {
+    if let Some(team_id) = target_team {
+        let lead = app
+            .snap
+            .team(team_id)
+            .and_then(|t| t.lead())
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| "lead".into());
+        let team_name = app
+            .snap
+            .team(team_id)
+            .map(|t| t.team().name.clone())
+            .unwrap_or_else(|| "teamet".into());
+        if app.send(team_id, &lead, text) {
+            app.toast_info(format!(
+                "Du sa till {team_name}: {}",
+                jarvis_core::supervisor::one_line(text, 80)
+            ));
+        }
+    } else if app.build_idea(text) {
+        app.toast_info(format!("Du sa: {}", jarvis_core::supervisor::one_line(text, 90)));
+    }
+}
+
+pub fn start_listening(app: &mut JarvisApp, target_team: Option<String>) {
+    app.services.voice_target = target_team;
+    if let Err(e) = app.services.voice.start() {
+        app.services.voice_target = None;
+        app.toast_err(e);
+    }
+}
+
+pub fn stop_listening(app: &mut JarvisApp) {
+    let prefs = app.prefs.clone();
+    let key = crate::voice::key_name(&prefs.stt_service).and_then(|k| app.store.secret_value(k));
+    app.services
+        .voice
+        .finish_with_sup(prefs, key, app.data_dir.clone(), Some(app.sup.clone()));
+}
+
+/// Only read the conversation with Anton aloud.
+fn speak_replies(app: &mut JarvisApp) {
+    if !app.prefs.speak_replies && !app.prefs.voice_conversation {
+        return;
+    }
+    let after = app.services.spoken_after;
+    let latest = app
+        .snap
+        .assistant
+        .iter()
+        .flat_map(|t| t.messages.iter())
+        .filter(|m| m.to == USER && m.created_at > after)
+        .max_by_key(|m| m.created_at)
+        .map(|m| (m.created_at, m.text.clone()));
+    if let Some((at, text)) = latest {
+        app.services.spoken_after = at;
+        let (voice, rate) = (app.prefs.voice_name.clone(), app.prefs.voice_rate);
+        app.services.voice.speak(&text, voice.split(" (").next().unwrap_or(""), rate);
+    }
+}
+
+/// A new build of Anton waits and no agent has worked for two minutes: restart into it.
+fn auto_update(app: &mut JarvisApp, ctx: &egui::Context) {
+    if !app.prefs.auto_update || !app.update_ready || app.dialog.is_some() {
+        app.services.idle_since = None;
+        return;
+    }
+    if app.snap.any_busy() || app.services.voice.phase != crate::voice::Phase::Idle {
+        app.services.idle_since = None;
+        return;
+    }
+    let since = *app.services.idle_since.get_or_insert_with(Instant::now);
+    if since.elapsed() > Duration::from_secs(120) {
+        app.services.idle_since = None;
+        app.restart_into_update(ctx);
+    }
+}
+
+#[test]
+fn notification_scan_tracks_finished_tasks_without_replaying_edits() {
+    use jarvis_core::supervisor::Supervisor;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let sup = Supervisor::new(dir.path().join("jarvis.db"),dir.path().into(),"fixture".into(),Arc::new(|_|None));
+    let mut app = JarvisApp::headless(&ctx,dir.path().into(),sup).unwrap();
+    app.prefs.phone_push = false;
+    app.prefs.desktop_notifications = false;
+    let team = Team {
+        id:new_id(),name:"Test".into(),description:String::new(),project_path:String::new(),
+        permission_mode:PermissionMode::Ask,isolate_plugins:false,created_at:now_ms(),
+    };
+    app.store.create_team(&team,&[Member::new(&team.id,"lead",true)]).unwrap();
+    let mut task = app.store.create_task(&team.id,"Private","",None,"lead").unwrap();
+    let key = format!("completed:{}",task.id);
+    for status in [TaskStatus::Todo,TaskStatus::Done,TaskStatus::Done,TaskStatus::InProgress,TaskStatus::Done] {
+        task.status = status;
+        task.title.push('!');
+        app.store.update_task(&task).unwrap();
+        app.refresh();
+        notify(&mut app,&ctx);
+        assert_eq!(app.services.seen.as_ref().unwrap().contains(&key),status==TaskStatus::Done);
+    }
+}

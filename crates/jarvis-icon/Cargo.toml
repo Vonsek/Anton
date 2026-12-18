@@ -1,0 +1,13 @@
+[package]
+name = "jarvis-icon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Dev tool: renders assets/jarvis.svg to the PNG and ICO files the apps embed.
+# Run: cargo run -p jarvis-icon
+
+[dependencies]
+resvg = "0.45"
+ico = "0.4"

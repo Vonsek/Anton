@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Tests for the pipeline scripts, run with `python3 -m unittest discover -s scripts`."""
+import importlib.util
+import io
+import json
+import os
+import plistlib
+import shutil
+import unittest
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORK = os.path.join(HERE, "..", "build", "script-tests")
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), os.path.join(HERE, name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+make_source = load("make-source")
+check_ipa = load("check-ipa")
+
+INFO = {
+    "CFBundleIdentifier": "org.antonlocal.app",
+    "CFBundleExecutable": "Jarvis",
+    "CFBundleShortVersionString": "0.1.0",
+    "CFBundleVersion": "7",
+    "MinimumOSVersion": "17.0",
+    "CFBundleIcons": {"CFBundlePrimaryIcon": {"CFBundleIconName": "AppIcon"}},
+    "NSAppTransportSecurity": {"NSAllowsLocalNetworking": True},
+    "NSMicrophoneUsageDescription": "mik",
+    "NSLocalNetworkUsageDescription": "nät",
+    "NSCameraUsageDescription": "kamera",
+}
+
+
+def fake_ipa(name, info=None, exe=b"\xcf\xfa\xed\xfe" + b"\0" * 60):
+    os.makedirs(WORK, exist_ok=True)
+    path = os.path.join(WORK, name)
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Payload/Jarvis.app/Info.plist", plistlib.dumps(info or INFO))
+        z.writestr("Payload/Jarvis.app/Jarvis", exe)
+        z.writestr("Payload/Jarvis.app/Assets.car", b"car")
+    return path
+
+
+class GlodResourcesTests(unittest.TestCase):
+    def test_share_inbox_is_isolated_from_widget_and_pairing(self):
+        with open(os.path.join(HERE, "..", "project.yml"), encoding="utf-8") as source:
+            project = source.read()
+        self.assertIn("- target: AntonShare", project)
+        self.assertEqual(project.count("group.org.antonlocal.inbox"), 2)
+        share = project.split("\n  AntonShare:", 1)[1].split("\n  AntonStatus:", 1)[0]
+        self.assertIn("com.apple.share-services", share)
+        self.assertIn("NSExtensionActivationSupportsFileWithMaxCount", share)
+        self.assertIn("NSExtensionActivationSupportsImageWithMaxCount", share)
+        self.assertIn("NSExtensionActivationSupportsWebURLWithMaxCount", share)
+        self.assertNotIn("App/Sources", share)
+        self.assertNotIn("group.org.antonlocal.app", share)
+        self.assertNotIn("group.org.antonlocal.inbox", project.split("\n  AntonStatus:", 1)[1])
+
+
+    def test_widget_is_embedded_with_the_same_group_and_no_private_client(self):
+        with open(os.path.join(HERE, "..", "project.yml"), encoding="utf-8") as source:
+            project = source.read()
+        self.assertIn("- target: AntonStatus", project)
+        self.assertIn("NSSupportsLiveActivities: true", project)
+        self.assertEqual(project.count("group.org.antonlocal.app"), 2)
+        widget = project.split("  AntonStatus:", 1)[1].split("schemes:", 1)[0]
+        self.assertIn("com.apple.widgetkit-extension", widget)
+        self.assertNotIn("App/Sources", widget)
+        self.assertNotIn("App/Resources", widget)
+
+    def test_anton_icon_has_the_two_brand_colours(self):
+        icon = load("make-icon")
+        self.assertEqual(icon.pixel(475, 420), (247, 246, 245))
+        self.assertEqual(icon.pixel(652, 606), (255, 173, 132))
+        self.assertEqual(icon.pixel(0, 0), (9, 10, 15))
+
+    def test_mobile_art_and_fonts_are_bundled(self):
+        root = os.path.join(HERE, "..")
+        with open(os.path.join(root, "project.yml"), encoding="utf-8") as source:
+            project = source.read()
+        for asset, signature in [("glod.mp4", b"ftyp"), ("glod-poster.png", b"PNG"),
+                                 ("instrumentserif.ttf", b"head"), ("manrope.ttf", b"head")]:
+            with open(os.path.join(root, "App", "Resources", asset), "rb") as source:
+                self.assertIn(signature, source.read(1024))
+            if asset.endswith(".ttf"):
+                self.assertIn(asset, project)
+
+
+class MakeSourceTests(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(WORK, ignore_errors=True)
+
+    def source(self, previous=None):
+        info, size, sha = make_source.read_ipa(fake_ipa("a.ipa"))
+        return make_source.build_source(info, size, sha, "https://x.invalid/Jarvis.ipa", "https://x.invalid/icon.png",
+                                        "https://x.invalid/source.json", "Nytt", "2026-12-16T12:00:00Z", previous)
+
+    def test_has_every_field_altstore_and_sidestore_read(self):
+        s = self.source()
+        self.assertEqual(make_source.validate(s), [])
+        self.assertEqual(s["identifier"], "org.antonlocal.app.source")
+        app = s["apps"][0]
+        v = app["versions"][0]
+        self.assertEqual((v["version"], v["buildVersion"], v["minOSVersion"]), ("0.1.0", "7", "17.0"))
+        self.assertEqual(len(v["sha256"]), 64)
+        self.assertEqual(app["downloadURL"], v["downloadURL"], "flat fields for older SideStore")
+        self.assertEqual(set(app["appPermissions"]["privacy"]),
+                         {"NSMicrophoneUsageDescription", "NSLocalNetworkUsageDescription", "NSCameraUsageDescription"})
+
+    def test_keeps_older_versions_newest_first(self):
+        first = self.source()
+        first["apps"][0]["versions"][0]["buildVersion"] = "6"
+        s = self.source(previous=first)
+        self.assertEqual([v["buildVersion"] for v in s["apps"][0]["versions"]], ["7", "6"])
+        again = self.source(previous=s)
+        self.assertEqual([v["buildVersion"] for v in again["apps"][0]["versions"]], ["7", "6"], "no duplicates")
+
+    def test_refuses_another_bundle_id(self):
+        info = dict(INFO, CFBundleIdentifier="com.other")
+        with self.assertRaises(SystemExit):
+            make_source.build_source(info, 1, "0" * 64, "u", "i", "s", "", "d")
+
+
+class CheckIpaTests(unittest.TestCase):
+    def test_anton_archive_requires_both_matching_extensions(self):
+        for version in ["7", "8"]:
+            path = fake_ipa("extensions.ipa", dict(INFO, NSSupportsLiveActivities=True))
+            problems, _ = check_ipa.check(path)
+            self.assertTrue(any("AntonStatus" in p for p in problems))
+            self.assertTrue(any("AntonShare" in p for p in problems))
+            with zipfile.ZipFile(path, "a") as z:
+                for name, suffix, point in [("AntonStatus", "status", "com.apple.widgetkit-extension"),
+                                            ("AntonShare", "share", "com.apple.share-services")]:
+                    root = f"Payload/Jarvis.app/PlugIns/{name}.appex/"
+                    info = dict(INFO, CFBundleExecutable=name, CFBundleVersion=version,
+                                CFBundleIdentifier="org.antonlocal.app." + suffix,
+                                NSExtension={"NSExtensionPointIdentifier": point})
+                    z.writestr(root + "Info.plist", plistlib.dumps(info))
+                    z.writestr(root + name, bytes.fromhex("cffaedfe"))
+            problems, _ = check_ipa.check(path)
+            if version == "7":
+                self.assertEqual(problems, [])
+            else:
+                self.assertEqual(len([p for p in problems if "CFBundleVersion" in p]), 2)
+
+    def test_good_ipa_passes(self):
+        problems, _ = check_ipa.check(fake_ipa("ok.ipa"), "0.1.0", "7")
+        self.assertEqual(problems, [])
+
+    def test_wrong_build_and_missing_usage_text_fail(self):
+        info = dict(INFO)
+        del info["NSMicrophoneUsageDescription"]
+        problems, _ = check_ipa.check(fake_ipa("bad.ipa", info), "0.1.0", "8")
+        self.assertTrue(any("build" in p for p in problems))
+        self.assertTrue(any("NSMicrophoneUsageDescription" in p for p in problems))
+
+    def test_not_macho_fails(self):
+        problems, _ = check_ipa.check(fake_ipa("text.ipa", exe=b"#!/bin/sh"))
+        self.assertTrue(any("Mach-O" in p for p in problems))
+
+
+if __name__ == "__main__":
+    unittest.main()

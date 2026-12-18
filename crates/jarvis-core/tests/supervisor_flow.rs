@@ -1,0 +1,1792 @@
+//! End-to-end runtime tests with a fake agent CLI (no network, no tokens).
+
+use jarvis_core::model::*;
+use jarvis_core::providers::CliCommand;
+use jarvis_core::store::Store;
+use jarvis_core::supervisor::{LaunchOptions, LeadOverride, Supervisor};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn fake() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_jarvis-fake-agent"))
+}
+
+struct Env {
+    _dir: tempfile::TempDir,
+    db: PathBuf,
+    sup: Supervisor,
+    team: String,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // Stop background turns/quick answers and wait for their database handles to close
+        // before the temp folder is removed.
+        self.sup.stop_all_and_wait(Duration::from_secs(5));
+    }
+}
+
+fn setup(lead_model: &str, members: &[(&str, &str)]) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut s = Store::open(&db).unwrap();
+    let team = Team {
+        id: new_id(),
+        name: "alpha".into(),
+        description: String::new(),
+        project_path: project.to_string_lossy().to_string(),
+        permission_mode: PermissionMode::Full,
+        isolate_plugins: true,
+        created_at: now_ms(),
+    };
+    let mut ms = vec![];
+    let mut lead = Member::new(&team.id, "lead", true);
+    lead.model = lead_model.into();
+    ms.push(lead);
+    for (n, model) in members {
+        let mut m = Member::new(&team.id, n, false);
+        m.model = model.to_string();
+        ms.push(m);
+    }
+    s.create_team(&team, &ms).unwrap();
+    let fake = fake();
+    let sup = Supervisor::new(
+        db.clone(),
+        dir.path().join("data"),
+        PathBuf::from("jarvis-mcp-not-used"),
+        Arc::new(move |_| Some(CliCommand::plain(fake.clone()))),
+    );
+    Env { _dir: dir, db, sup, team: team.id }
+}
+
+fn wait_for(env: &Env, what: &str, f: impl Fn(&Store) -> bool) {
+    let s = Store::open(&env.db).unwrap();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        env.sup.tick().unwrap();
+        if f(&s) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+#[test]
+fn owner_stopped_member_keeps_work_until_explicit_resume() {
+    let env = setup("echo", &[("dev","echo")]);
+    let mut store = Store::open(&env.db).unwrap();
+    let m = store.member_by_name(&env.team, "dev").unwrap().unwrap();
+    store.set_meta(&format!("agent_state:{}",m.id),"stopped_by_owner").unwrap();
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    store.send_message(&env.team, "lead", "dev", "queued").unwrap();
+    env.sup.tick().unwrap();
+    assert_eq!(store.runtime(&m.id).status, RunStatus::Paused);
+    assert!(!store.pending_inbox(&m.id).unwrap().is_empty());
+    env.sup.resume(&m.id).unwrap();
+    wait_for(&env, "explicit resume", |s| s.runtime(&m.id).turns == 1);
+}
+
+#[test]
+fn overflow_recovers_once_with_original_request() {
+    let env = setup("overflow", &[]);
+    let mut store = Store::open(&env.db).unwrap();
+    let lead = store.lead(&env.team).unwrap();
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    store.update_runtime(&lead.id, |r| r.session_id = Some("old".into())).unwrap();
+    store.send_message(&env.team, USER, "lead", "check this").unwrap();
+    wait_for(&env, "retry or terminal error", |s| {
+        s.runtime(&lead.id).status == RunStatus::Error ||
+        s.messages(&env.team, 10).unwrap().iter().any(|m| m.to == USER)
+    });
+    let msgs = store.messages(&env.team, 10).unwrap();
+    assert_eq!(msgs.iter().filter(|m| m.to == USER && m.text.contains("check this")).count(), 1);
+    assert_eq!(store.runtime(&lead.id).session_id.as_deref(), Some("fake-session"));
+    assert_eq!(jarvis_core::org::list_runs_for_team(&store, &env.team, 10).unwrap().len(), 2);
+}
+
+#[test]
+fn direct_anton_has_a_separate_session_and_delegates_only_on_request() {
+    use jarvis_core::{assistant, mcp};
+    use serde_json::json;
+    let env = setup("echo", &[]);
+    let mut store = Store::open(&env.db).unwrap();
+    let dir = env._dir.path().join("data");
+    let builders = jarvis_core::selfbuild::ensure_team(&mut store, env._dir.path()).unwrap();
+    let lead = store.lead(&builders.id).unwrap();
+    store.update_runtime(&lead.id, |rt| rt.session_id = Some("old-dev".into())).unwrap();
+    let id = assistant::ID;
+    for (n, text) in ["Välj själv", "Fortsätt där vi slutade"].iter().enumerate() {
+        assistant::send(&mut store, &env.sup, &dir, text, &[]).unwrap();
+        wait_for(&env, "personal reply", |s| s.messages(id, 10).unwrap().len() == 2 * (n + 1));
+        let history = store.messages(id, 10).unwrap();
+        assert!(history.iter().any(|m| m.from == "Anton" && m.to == USER && m.text.contains(text)));
+        assert!(!env.sup.is_quick_answering(id));
+        assert!(store.pending_inbox(&lead.id).unwrap().is_empty());
+        env.sup.stop(id).unwrap();
+    }
+    let me = store.member_by_name(id, "Anton").unwrap().unwrap();
+    assert!(!me.is_lead);
+    assert_eq!(store.runtime(&me.id).session_id.as_deref(), Some("resumed-session"));
+    assert_eq!(store.runtime(&lead.id).session_id.as_deref(), Some("old-dev"));
+    assert_ne!(store.team(id).unwrap().project_path, builders.project_path);
+    assert!(store.teams().unwrap().iter().all(|t| t.id != id));
+    assert!(store.add_member(&Member::new(id, "dev", false)).is_err());
+    assert!(store.delete_team(id).is_err());
+    let ctx = mcp::McpContext { db: env.db.clone(), team_id: id.into(), member: me.name, approval_timeout: Duration::ZERO };
+    let listed = mcp::call_tool(&ctx, &mut store, "list_teams", &json!({}));
+    assert!(listed.to_string().contains("alpha") && listed.to_string().contains("Jarvis"), "{listed}");
+    let sent = mcp::call_tool(&ctx, &mut store, "send_to_team", &json!({"team":"alpha","text":"Kör min plan"}));
+    assert_eq!(sent["isError"], false, "{sent}");
+    let target = store.lead(&env.team).unwrap();
+    let inbox = store.pending_inbox(&target.id).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].text, "Kör min plan");
+    assert_eq!(store.messages(id, 10).unwrap().len(), 4);
+}
+
+#[test]
+fn direct_anton_provisions_workers_runs_the_lead_and_receives_one_private_report() {
+    use jarvis_core::{assistant, mcp};
+    use serde_json::json;
+    let env = setup("echo", &[]);
+    let mut store = Store::open(&env.db).unwrap();
+    let dir = env._dir.path().join("data");
+    assistant::ensure(&mut store, &dir).unwrap();
+    let id = assistant::ID;
+    let ctx = mcp::McpContext { db: env.db.clone(), team_id: id.into(), member: "Anton".into(), approval_timeout: Duration::ZERO };
+    let other = mcp::McpContext { db: env.db.clone(), team_id: env.team.clone(), member: "lead".into(), approval_timeout: Duration::ZERO };
+    let mut anton = store.member_by_name(id, "Anton").unwrap().unwrap();
+    anton.provider = Provider::Claude;
+    anton.model = "echo".into();
+    assistant::configure(&mut store, &anton).unwrap();
+    env.sup.launch(id, LaunchOptions::default()).unwrap();
+    let args = json!({"team":"Orion","text":"Sammanställ anteckningarna","roles":["researcher","writer"]});
+    assert_eq!(mcp::call_tool(&other, &mut store, "start_team", &args)["isError"], true);
+    for invalid in [json!({"team":"..","text":"X","roles":["writer"]}),json!({"team":"Orion","text":"X","roles":[]}),json!({"team":"Orion","text":"X","roles":["a","b","c","d","e","f"]})] {
+        assert_eq!(mcp::call_tool(&ctx, &mut store, "start_team", &invalid)["isError"], true);
+    }
+    let started = mcp::call_tool(&ctx, &mut store, "start_team", &args);
+    assert_eq!(started["isError"], false, "{started}");
+    let project = store.team_by_name("Orion").unwrap().unwrap();
+    let members = store.members(&project.id).unwrap();
+    assert_eq!(members.len(), 3);
+    assert_eq!(project.permission_mode, PermissionMode::Auto);
+    let lead = store.lead(&project.id).unwrap();
+    let inbox = store.pending_inbox(&lead.id).unwrap();
+    assert_eq!(inbox.len(), 1);
+    let report = json!({"request":inbox[0].id,"text":"Texten är kontrollerad."});
+    let lead_ctx = mcp::McpContext { db: env.db.clone(), team_id: project.id.clone(), member: lead.name.clone(), approval_timeout: Duration::ZERO };
+    assert_eq!(mcp::call_tool(&other, &mut store, "report_to_anton", &report)["isError"], true);
+    env.sup.tick().unwrap();
+    assert!(env.sup.is_launched(&project.id));
+    let reply = mcp::call_tool(&lead_ctx, &mut store, "report_to_anton", &report);
+    assert_eq!(reply["isError"], false, "{reply}");
+    assert_eq!(mcp::call_tool(&lead_ctx, &mut store, "report_to_anton", &report)["isError"], true);
+    assert!(store.messages(id, 20).unwrap().iter().all(|m| m.to != USER && m.from != USER));
+    wait_for(&env, "Anton's summary", |s| s.messages(id, 20).unwrap().iter().any(|m| m.from == "Anton" && m.to == USER));
+    let more = json!({"team":"orion","text":"Följ upp","roles":["developer"]});
+    assert_eq!(mcp::call_tool(&ctx, &mut store, "start_team", &more)["isError"], false);
+    assert_eq!(store.members(&project.id).unwrap().len(), 3, "reused, no duplicates");
+    env.sup.stop(&project.id).unwrap();
+    env.sup.tick().unwrap();
+    assert!(!env.sup.is_launched(&project.id), "owner stop wins over a queued start");
+}
+
+#[test]
+fn brief_runs_a_turn_and_reply_reaches_user() {
+    let env = setup("echo", &[]);
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Build the CSV export".into()), ..Default::default() })
+        .unwrap();
+    wait_for(&env, "reply in chat", |s| {
+        s.messages(&env.team, 50).unwrap().iter().any(|m| m.from == "lead" && m.to == "user")
+    });
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    let reply = s.messages(&env.team, 50).unwrap().into_iter().find(|m| m.from == "lead").unwrap();
+    assert!(reply.text.contains("Build the CSV export"), "{}", reply.text);
+    wait_for(&env, "idle", |s| s.runtime(&lead.id).status == RunStatus::Idle);
+    let rt = s.runtime(&lead.id);
+    assert_eq!(rt.session_id.as_deref(), Some("fake-session"));
+    assert_eq!(rt.turns, 1);
+    assert!(rt.cost_usd > 0.0);
+    assert!(s.recent_logs(&env.team, 50).unwrap().iter().any(|l| l.kind == LogKind::Tool));
+    // Second message resumes the same session.
+    {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "status?").unwrap();
+    }
+    wait_for(&env, "resumed", |s| s.runtime(&lead.id).session_id.as_deref() == Some("resumed-session"));
+    env.sup.stop(&env.team).unwrap();
+    assert_eq!(s.runtime(&lead.id).status, RunStatus::Offline);
+}
+
+#[test]
+fn anton_releases_only_abandoned_managed_checkouts() {
+    let env = setup("ok", &[("dev", "ok"), ("other", "ok")]);
+    let s = Store::open(&env.db).unwrap();
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let stale = s.create_task(&env.team, "First", "", Some("dev"), "lead").unwrap();
+    let recent = s.create_task(&env.team, "Second", "", Some("other"), "lead").unwrap();
+    let dev = s.member_by_name(&env.team, "dev").unwrap().unwrap();
+    s.update_runtime(&dev.id, |r| r.status=RunStatus::Idle).unwrap();
+    s.claim_task(&stale.id, "dev", 0).unwrap();
+    s.claim_task(&recent.id, "other", 0).unwrap();
+    let old = now_ms() - jarvis_core::monitor::HOUR_MS;
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.execute("UPDATE tasks SET checkout_at=?1,updated_at=?1 WHERE id=?2", rusqlite::params![old,stale.id]).unwrap();
+    conn.execute("UPDATE runtime SET updated_at=?1 WHERE member_id=?2", rusqlite::params![old,dev.id]).unwrap();
+    env.sup.tick().unwrap();
+    assert!(s.task(&stale.id).unwrap().checkout_by.is_some(), "unmanaged");
+    s.set_meta(&format!("anton_managed:{}",env.team),"1").unwrap();
+    jarvis_core::monitor::set_anton_paused(&s,true).unwrap();
+    env.sup.tick().unwrap();
+    assert!(s.task(&stale.id).unwrap().checkout_by.is_some(), "paused");
+    jarvis_core::monitor::set_anton_paused(&s,false).unwrap();
+    env.sup.tick().unwrap();
+    assert!(s.task(&stale.id).unwrap().checkout_by.is_none(), "stale managed lock remained");
+    assert_eq!(s.task(&stale.id).unwrap().assignee.as_deref(),Some("dev"));
+    assert!(s.task(&recent.id).unwrap().checkout_by.is_some(), "recent");
+    assert!(s.pending_inbox(&dev.id).unwrap().is_empty());
+    assert!(!env.sup.is_running(&dev.id));
+}
+
+#[test]
+fn anton_project_retries_overload_once_and_respects_the_pause() {
+    let env=setup("fail",&[]);
+    let s=Store::open(&env.db).unwrap();
+    s.set_meta(&format!("anton_managed:{}",env.team),"1").unwrap();
+    let lead=s.lead(&env.team).unwrap();
+    env.sup.launch(&env.team,LaunchOptions{brief:Some("one".into()),..Default::default()}).unwrap();
+    wait_for(&env,"first rejection",|s|s.runtime(&lead.id).status==RunStatus::Error && !env.sup.is_running(&lead.id));
+    jarvis_core::monitor::set_anton_paused(&s,true).unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    env.sup.tick().unwrap();
+    assert_eq!(jarvis_core::org::list_runs_for_team(&s,&env.team,10).unwrap().len(),1);
+    jarvis_core::monitor::set_anton_paused(&s,false).unwrap();
+    wait_for(&env,"one retry after resume",|s|jarvis_core::org::list_runs_for_team(s,&env.team,10).unwrap().len()==2 && !env.sup.is_running(&lead.id));
+    std::thread::sleep(Duration::from_secs(3));
+    env.sup.tick().unwrap();
+    assert_eq!(jarvis_core::org::list_runs_for_team(&s,&env.team,10).unwrap().len(),2);
+    assert_eq!(s.runtime(&lead.id).status,RunStatus::Error);
+    assert_eq!(s.pending_inbox(&lead.id).unwrap().len(),1);
+    assert_eq!(s.member(&lead.id).unwrap().model,"fail");
+}
+
+#[test]
+fn failed_turn_keeps_messages_and_shows_error() {
+    let env = setup("fail", &[]);
+    env.sup.launch(&env.team, LaunchOptions { brief: Some("go".into()), ..Default::default() }).unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "error state", |s| s.runtime(&lead.id).status == RunStatus::Error);
+    let rt = s.runtime(&lead.id);
+    assert!(rt.last_error.unwrap().contains("model overloaded"));
+    // The brief is back in the inbox, not lost, and no retry loop started.
+    std::thread::sleep(Duration::from_millis(300));
+    env.sup.tick().unwrap();
+    assert_eq!(s.pending_inbox(&lead.id).unwrap().len(), 1);
+    assert_eq!(s.runtime(&lead.id).status, RunStatus::Error);
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn stop_kills_a_running_turn() {
+    let env = setup("slow", &[]);
+    env.sup.launch(&env.team, LaunchOptions { brief: Some("take your time".into()), ..Default::default() }).unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "running", |_| env.sup.is_running(&lead.id));
+    let pid = s.runtime(&lead.id).pid.unwrap();
+    env.sup.stop(&env.team).unwrap();
+    assert!(!env.sup.is_running(&lead.id));
+    assert_eq!(s.runtime(&lead.id).status, RunStatus::Offline);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!jarvis_core::supervisor::process_alive(pid), "process still alive");
+}
+
+#[test]
+fn relaunch_can_change_lead_model() {
+    let env = setup("echo", &[("dev", "echo")]);
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    env.sup
+        .relaunch(
+            &env.team,
+            LaunchOptions {
+                lead: Some(LeadOverride {
+                    provider: Provider::Claude,
+                    model: "claude-opus-5-5".into(),
+                    effort: Effort::Max,
+                    account_id: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    assert_eq!(lead.model, "claude-opus-5-5");
+    assert_eq!(lead.effort, Effort::Max);
+    assert!(env.sup.is_launched(&env.team));
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn agent_message_loop_is_paused() {
+    let env = setup("echo", &[("dev", "echo")]);
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let dev = s.member_by_name(&env.team, "dev").unwrap().unwrap();
+    // Simulate another agent pinging dev over and over.
+    for i in 0..(jarvis_core::supervisor::WAKE_LIMIT + 3) {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "lead", "dev", &format!("ping {i}")).unwrap();
+        wait_for(&env, "dev processed or paused", |s| {
+            let st = s.runtime(&dev.id).status;
+            (st == RunStatus::Idle && s.pending_inbox(&dev.id).unwrap().is_empty()) || st == RunStatus::Paused
+        });
+        if s.runtime(&dev.id).status == RunStatus::Paused {
+            break;
+        }
+    }
+    assert_eq!(s.runtime(&dev.id).status, RunStatus::Paused);
+    // A message from the user always gets through.
+    {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "dev", "carry on").unwrap();
+    }
+    wait_for(&env, "user wakes paused agent", |s| s.pending_inbox(&dev.id).unwrap().is_empty());
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn preflight_reports_missing_project_and_cli() {
+    let env = setup("echo", &[]);
+    let s = Store::open(&env.db).unwrap();
+    let mut t = s.team(&env.team).unwrap();
+    t.project_path = String::new();
+    s.update_team(&t).unwrap();
+    let none = Supervisor::new(env.db.clone(), PathBuf::from("x"), PathBuf::from("y"), Arc::new(|_| None));
+    let problems = none.preflight(&env.team).unwrap();
+    assert!(problems.iter().any(|p| p.contains("projektmapp")));
+    assert!(problems.iter().any(|p| p.contains("inte installerat")));
+    assert!(none.launch(&env.team, LaunchOptions::default()).is_err());
+}
+
+#[test]
+fn startup_recovery_clears_stale_state() {
+    let env = setup("echo", &[]);
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    s.update_runtime(&lead.id, |r| {
+        r.status = RunStatus::Working;
+        r.pid = Some(4_000_000);
+    })
+    .unwrap();
+    assert_eq!(env.sup.recover().unwrap(), 1);
+    assert_eq!(s.runtime(&lead.id).status, RunStatus::Offline);
+}
+
+#[test]
+fn quick_answer_replies_in_parallel_while_lead_is_busy_and_attaches_to_inbox() {
+    // Lead's configured model is "slow" (30 s sleep), so its main turn stays busy while
+    // the side-channel quick answer runs Claude's cheapest tier ("haiku") in parallel.
+    let env = setup("slow", &[("dev", "echo")]);
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Build the audio engine".into()), ..Default::default() })
+        .unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "lead busy on slow turn", |_| env.sup.is_running(&lead.id));
+
+    // 1. A quick question from user to lead gets answered immediately in parallel.
+    let q_msg = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Vad jobbar developer på?").unwrap()
+    };
+    wait_for(&env, "quick reply posted while lead still busy", |s| {
+        s.messages(&env.team, 50)
+            .unwrap()
+            .iter()
+            .any(|m| m.from == "lead" && m.to == "user" && m.text.starts_with(jarvis_core::quick::QUICK_PREFIX))
+    });
+    assert!(env.sup.is_running(&lead.id), "lead's live turn must NOT be interrupted");
+    assert_eq!(s.runtime(&lead.id).turns, 0, "quick answer must NOT touch lead's runtime turns");
+
+    // Verify the quick reply is posted AND attached to the lead's pending inbox entry.
+    let qr = s.quick_reply(&q_msg.id).expect("quick reply stored for inbox message");
+    assert!(qr.contains("Vad jobbar developer på?"), "{qr}");
+    let pending = s.pending_inbox(&lead.id).unwrap();
+    assert!(pending.iter().any(|m| m.id == q_msg.id), "question must still be in lead's inbox");
+    let map = s.quick_replies_for(&[q_msg.id.clone()]);
+    let prompt = jarvis_core::supervisor::compose_turn_prompt_with_replies(&lead, &pending, &map);
+    assert!(prompt.contains("[Quick reply already sent to user:"), "{prompt}");
+
+    // 2. Non-questions and non-user senders must NOT trigger quick answers.
+    let before_count = s
+        .messages(&env.team, 50)
+        .unwrap()
+        .iter()
+        .filter(|m| m.text.starts_with(jarvis_core::quick::QUICK_PREFIX))
+        .count();
+    let cmd_msg = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Fixa kraschen i ljudet").unwrap()
+    };
+    let agent_msg = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "dev", "lead", "Vad ska jag jobba med nu?").unwrap()
+    };
+    env.sup.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(350));
+    env.sup.tick().unwrap();
+    let after_count = s
+        .messages(&env.team, 50)
+        .unwrap()
+        .iter()
+        .filter(|m| m.text.starts_with(jarvis_core::quick::QUICK_PREFIX))
+        .count();
+    assert_eq!(after_count, before_count, "commands and agent messages must not trigger quick answers");
+    assert!(s.quick_reply(&cmd_msg.id).is_none());
+    assert!(s.quick_reply(&agent_msg.id).is_none());
+
+    // 3. Level-0 question is answered directly from the store without running any model.
+    let l0_msg = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "status?").unwrap()
+    };
+    env.sup.tick().unwrap();
+    let l0_qr = s.quick_reply(&l0_msg.id).expect("level-0 answers synchronously without a model");
+    assert!(l0_qr.contains("alpha:"), "expected local team status, got: {l0_qr}");
+    assert!(!env.sup.is_quick_answering(&env.team), "level-0 must not spawn a model process");
+
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn quick_answer_skips_model_when_budget_exceeded_but_keeps_level0() {
+    let env = setup("slow", &[]);
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Build the audio engine".into()), ..Default::default() })
+        .unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "lead busy on slow turn", |_| env.sup.is_running(&lead.id));
+
+    // Exceed the monthly budget.
+    let mut prefs = jarvis_core::prefs::Prefs::load(&s);
+    prefs.budget_month_usd = 10.0;
+    prefs.save(&s).unwrap();
+    s.add_spend("alpha", "claude", "opus", "", 12.0, 50_000).unwrap();
+    assert_eq!(jarvis_core::supervisor::budget_state(&s, &prefs), jarvis_core::supervisor::Budget::Out);
+
+    // Model quick question is skipped when budget is exceeded.
+    let q_msg = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Vad jobbar developer på?").unwrap()
+    };
+    env.sup.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    env.sup.tick().unwrap();
+    assert!(!env.sup.is_quick_answering(&env.team));
+    assert!(s.quick_reply(&q_msg.id).is_none(), "model quick answer must be skipped when budget is exceeded");
+
+    // Level-0 still answers locally without a model even when budget is exceeded.
+    let l0_msg = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "status?").unwrap()
+    };
+    env.sup.tick().unwrap();
+    let l0_qr = s.quick_reply(&l0_msg.id).expect("level-0 must still answer when budget is exceeded");
+    assert!(l0_qr.contains("alpha:"), "{l0_qr}");
+
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn quick_answer_skips_opencode_by_default_and_runs_when_opted_in() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut s = Store::open(&db).unwrap();
+    let team = Team {
+        id: new_id(),
+        name: "paid".into(),
+        description: String::new(),
+        project_path: project.to_string_lossy().to_string(),
+        permission_mode: PermissionMode::Full,
+        isolate_plugins: true,
+        created_at: now_ms(),
+    };
+    let mut lead = Member::new(&team.id, "lead", true);
+    lead.provider = Provider::OpenCode;
+    lead.model = "deepseek/deepseek-v4-pro".into();
+    s.create_team(&team, std::slice::from_ref(&lead)).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = calls.clone();
+    let fake_exe = fake();
+    let sup = Supervisor::new(
+        db.clone(),
+        dir.path().join("data"),
+        PathBuf::from("jarvis-mcp-not-used"),
+        Arc::new(move |_| {
+            calls_cl.fetch_add(1, Ordering::SeqCst);
+            Some(CliCommand::plain(fake_exe.clone()))
+        }),
+    );
+    drop(s);
+    let env = Env { _dir: dir, db: db.clone(), sup, team: team.id.clone() };
+    // Launch with a slow brief so lead is busy on its main turn; default prefs keep OpenCode quick answers off.
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Build the renderer".into()), ..Default::default() })
+        .unwrap();
+    let s = Store::open(&env.db).unwrap();
+    // Wait until lead's main turn finishes (fake-agent exits quickly since model != "slow"),
+    // then reset call counter so we count only quick-answer invocations cleanly.
+    wait_for(&env, "lead finished brief", |s| s.runtime(&lead.id).turns >= 1);
+    let after_brief = calls.load(Ordering::SeqCst);
+
+    // 1. Default prefs: quick_answer_opencode is false -> OpenCode does NOT run a model quick answer.
+    // Keep lead busy? Even with idle lead, a quick answer would invoke the resolver before lead's turn;
+    // verify by checking quick_reply stays None and resolver is only called once (for lead's own turn, not quick + lead).
+    {
+        let mut s2 = Store::open(&env.db).unwrap();
+        let m1 = s2.send_message(&env.team, "user", "lead", "Vad jobbar developer på?").unwrap();
+        env.sup.tick().unwrap();
+        assert!(!env.sup.is_quick_answering(&env.team), "OpenCode quick answer must stay off by default");
+        wait_for(&env, "lead processed m1 without quick answer", |s| s.runtime(&lead.id).turns >= 2);
+        assert!(s.quick_reply(&m1.id).is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            after_brief + 1,
+            "only lead's regular turn should invoke CLI when quick_answer_opencode is false"
+        );
+    }
+
+    // 2. Opt in: quick_answer_opencode = true -> OpenCode DOES invoke the side-channel quick answer.
+    let before_opt_in = calls.load(Ordering::SeqCst);
+    let mut prefs = jarvis_core::prefs::Prefs::load(&s);
+    prefs.quick_answer_opencode = true;
+    prefs.save(&s).unwrap();
+    {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Vad tycker du om färgen?").unwrap();
+    }
+    // One tick triggers the quick-answer side channel (1st call) while holding lead's idle turn;
+    // then after quick finishes, lead's regular turn runs (2nd call).
+    wait_for(&env, "lead processed m2 after opt-in quick answer", |s| s.runtime(&lead.id).turns >= 3);
+    assert!(
+        calls.load(Ordering::SeqCst) >= before_opt_in + 2,
+        "opted-in OpenCode should run both quick answer and lead turn (got {} vs {})",
+        calls.load(Ordering::SeqCst),
+        before_opt_in
+    );
+
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn quick_answer_fires_for_jarvis_team_on_pings_and_statements_while_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let mut s = Store::open(&db).unwrap();
+    let team = Team {
+        id: new_id(),
+        name: jarvis_core::selfbuild::TEAM_NAME.into(),
+        description: String::new(),
+        project_path: dir.path().display().to_string(),
+        permission_mode: PermissionMode::Full,
+        isolate_plugins: false,
+        created_at: now_ms(),
+    };
+    let mut lead = Member::new(&team.id, "lead", true);
+    lead.model = "slow".into();
+    let dev = Member::new(&team.id, "developer", false);
+    s.create_team(&team, &[lead.clone(), dev]).unwrap();
+
+    let fake_exe = fake();
+    let sup = Supervisor::new(
+        db.clone(),
+        dir.path().join("data"),
+        PathBuf::from("jarvis-mcp-not-used"),
+        Arc::new(move |_| Some(CliCommand::plain(fake_exe.clone()))),
+    );
+    let env = Env { _dir: dir, db: db.clone(), sup, team: team.id.clone() };
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Run long self-build".into()), ..Default::default() })
+        .unwrap();
+    wait_for(&env, "Jarvis lead busy on slow turn", |_| env.sup.is_running(&lead.id));
+
+    // 1. Stretched greeting/ping while Jarvis lead is busy fires a quick reply immediately.
+    let ping = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Hall├Ñ├Ñ├Ñ").unwrap()
+    };
+    wait_for(&env, "quick reply to Hall├Ñ├Ñ├Ñ", |s| s.quick_reply(&ping.id).is_some());
+    assert!(env.sup.is_running(&lead.id));
+
+    // 2. Non-action statement/complaint without '?' while Jarvis lead is busy also gets a quick reply.
+    let complaint = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "du har ju inte bytt modeller").unwrap()
+    };
+    wait_for(&env, "quick reply to busy-lead statement", |s| s.quick_reply(&complaint.id).is_some());
+    assert!(env.sup.is_running(&lead.id));
+
+    // 3. Explicit action command still waits for the real lead turn.
+    let cmd = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Fixa kraschen i ljudet").unwrap()
+    };
+    env.sup.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    env.sup.tick().unwrap();
+    assert!(s.quick_reply(&cmd.id).is_none());
+
+    drop(s);
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn status_quick_replies_use_verified_state_and_never_claim_klart() {
+    let env = setup("slow", &[("dev", "echo")]);
+    let s = Store::open(&env.db).unwrap();
+    let task = s.create_task(&env.team, "Fix voice glossary", "glossary work", Some("dev"), "lead").unwrap();
+    s.set_task_status(&task.id, TaskStatus::Review).unwrap();
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Build the audio engine".into()), ..Default::default() })
+        .unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "lead busy on slow turn", |_| env.sup.is_running(&lead.id));
+
+    // A task in review must be reported with the state word, never as "klart"/"klar".
+    let q_msg = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Är uppgift #1 klar?").unwrap()
+    };
+    wait_for(&env, "status quick reply posted", |st| st.quick_reply(&q_msg.id).is_some());
+    let qr = s.quick_reply(&q_msg.id).expect("status reply stored");
+    let lower = qr.to_lowercase();
+    assert!(qr.contains("in_progress"), "must quote the verified state word: {qr}");
+    assert!(!lower.contains("klart") && !lower.contains("klar"), "review task must not be called klart: {qr}");
+    assert!(!env.sup.is_quick_answering(&env.team), "status reply must not spawn a model");
+
+    // A status question without a verified answer says "jag kollar" and leaves it to the lead.
+    let unknown = {
+        let mut s2 = Store::open(&env.db).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Är röstläget klart?").unwrap()
+    };
+    wait_for(&env, "looking reply posted", |st| {
+        st.messages(&env.team, 60)
+            .unwrap()
+            .iter()
+            .any(|m| m.from == "lead" && m.to == USER && m.text.contains(jarvis_core::quick::LOOKING_REPLY))
+    });
+    let posted = s
+        .messages(&env.team, 60)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.from == "lead" && m.to == USER && m.text.contains(jarvis_core::quick::LOOKING_REPLY))
+        .expect("looking reply");
+    assert!(posted.text.starts_with(jarvis_core::quick::QUICK_PREFIX));
+    assert!(s.quick_reply(&unknown.id).is_none(), "unverified status reply must not be attached as answered");
+    assert!(s.pending_inbox(&lead.id).unwrap().iter().any(|m| m.id == unknown.id), "lead still answers it");
+    assert!(!env.sup.is_quick_answering(&env.team));
+
+    drop(s);
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn concurrent_ticks_never_spawn_two_sessions_for_same_member() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let mut s = Store::open(&db).unwrap();
+    let team = Team {
+        id: new_id(),
+        name: "demoatlas".into(),
+        description: String::new(),
+        project_path: dir.path().display().to_string(),
+        permission_mode: PermissionMode::Auto,
+        isolate_plugins: false,
+        created_at: now_ms(),
+    };
+    let mut dev = Member::new(&team.id, "senior-developer", true);
+    dev.model = "slow".into();
+    s.create_team(&team, std::slice::from_ref(&dev)).unwrap();
+
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let spawns_cl = spawns.clone();
+    let fake_exe = fake();
+    let sup = Supervisor::new(
+        db.clone(),
+        dir.path().join("data"),
+        PathBuf::from("jarvis-mcp-not-used"),
+        Arc::new(move |_| {
+            spawns_cl.fetch_add(1, Ordering::SeqCst);
+            Some(CliCommand::plain(fake_exe.clone()))
+        }),
+    );
+    sup.launch(&team.id, LaunchOptions { brief: Some("Work on release 3.2".into()), ..Default::default() })
+        .unwrap();
+    // Reset after launch() preflight so we count only actual start_turn() spawns.
+    spawns.store(0, Ordering::SeqCst);
+
+    // Fire 8 concurrent tick() calls simultaneously; only ONE session may spawn.
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let sup = sup.clone();
+        let b = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let _ = sup.tick();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(sup.is_running(&dev.id), "member should be running its single turn");
+    assert_eq!(spawns.load(Ordering::SeqCst), 1, "concurrent ticks must spawn strictly one session");
+
+    // Relaunch immediately and ensure exiting old turn cannot evict the new turn's slot.
+    sup.relaunch(&team.id, LaunchOptions { brief: Some("Second turn".into()), ..Default::default() })
+        .unwrap();
+    spawns.store(0, Ordering::SeqCst);
+    sup.tick().unwrap();
+    assert!(sup.is_running(&dev.id));
+    std::thread::sleep(Duration::from_millis(300));
+    // Queue another message (from a teammate, so no quick-answer side channel) while Turn 2
+    // is still running; tick must NOT spawn a 3rd session.
+    {
+        let mut s2 = Store::open(&db).unwrap();
+        s2.send_message(&team.id, "reviewer", "senior-developer", "Extra message while busy").unwrap();
+    }
+    sup.tick().unwrap();
+    assert!(sup.is_running(&dev.id), "old turn exit must not evict new turn from running map");
+    assert_eq!(spawns.load(Ordering::SeqCst), 1, "must not spawn a duplicate session after relaunch");
+
+    sup.stop(&team.id).unwrap();
+}
+
+#[test]
+fn orphan_pid_from_previous_run_is_killed_on_recover_and_before_new_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let mut s = Store::open(&db).unwrap();
+    let team = Team {
+        id: new_id(),
+        name: "demoatlas".into(),
+        description: String::new(),
+        project_path: dir.path().display().to_string(),
+        permission_mode: PermissionMode::Auto,
+        isolate_plugins: false,
+        created_at: now_ms(),
+    };
+    let mut dev = Member::new(&team.id, "senior-developer", true);
+    dev.model = "echo".into();
+    s.create_team(&team, std::slice::from_ref(&dev)).unwrap();
+
+    // 1. Simulate a lingering child left alive by a previous Jarvis run, recorded in runtime.pid.
+    let mut orphan = std::process::Command::new(fake())
+        .args(["--model", "slow"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let orphan_pid = orphan.id();
+    assert!(jarvis_core::supervisor::process_alive(orphan_pid), "orphan process must start alive");
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Working;
+        rt.pid = Some(orphan_pid);
+    })
+    .unwrap();
+    jarvis_core::supervisor::record_pid_identity(&s, &dev.id, orphan_pid);
+
+    let fake_exe = fake();
+    let sup = Supervisor::new(
+        db.clone(),
+        dir.path().join("data"),
+        PathBuf::from("jarvis-mcp-not-used"),
+        Arc::new(move |_| Some(CliCommand::plain(fake_exe.clone()))),
+    );
+
+    // recover() kills the surviving orphan process and clears stale runtime state.
+    sup.recover().unwrap();
+    let _ = orphan.wait();
+    assert!(
+        !jarvis_core::supervisor::process_alive(orphan_pid),
+        "recover() must terminate orphaned member processes from earlier runs"
+    );
+
+    // 2. Even without recover(), start_turn / launch must kill an alive runtime.pid before spawning.
+    let mut orphan2 = std::process::Command::new(fake())
+        .args(["--model", "slow"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let orphan2_pid = orphan2.id();
+    assert!(jarvis_core::supervisor::process_alive(orphan2_pid));
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Working;
+        rt.pid = Some(orphan2_pid);
+    })
+    .unwrap();
+    jarvis_core::supervisor::record_pid_identity(&s, &dev.id, orphan2_pid);
+
+    sup.launch(&team.id, LaunchOptions { brief: Some("Start fresh turn".into()), ..Default::default() })
+        .unwrap();
+    let _ = orphan2.wait();
+    assert!(
+        !jarvis_core::supervisor::process_alive(orphan2_pid),
+        "launch() must terminate any live persisted PID before clearing runtime.pid"
+    );
+
+    sup.stop(&team.id).unwrap();
+}
+
+#[test]
+fn unrelated_process_with_reused_pid_survives_recover_launch_and_start_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let mut s = Store::open(&db).unwrap();
+    let team = Team {
+        id: new_id(),
+        name: "demoatlas".into(),
+        description: String::new(),
+        project_path: dir.path().display().to_string(),
+        permission_mode: PermissionMode::Auto,
+        isolate_plugins: false,
+        created_at: now_ms(),
+    };
+    let mut dev = Member::new(&team.id, "senior-developer", true);
+    dev.model = "echo".into();
+    s.create_team(&team, std::slice::from_ref(&dev)).unwrap();
+
+    // 1. Unrelated live process (simulating Windows PID reuse by another program).
+    #[cfg(windows)]
+    let mut bystander = std::process::Command::new("ping")
+        .args(["-n", "30", "127.0.0.1"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    #[cfg(not(windows))]
+    let mut bystander = std::process::Command::new("sleep")
+        .arg("30")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let bystander_pid = bystander.id();
+    assert!(jarvis_core::supervisor::process_alive(bystander_pid));
+
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Working;
+        rt.pid = Some(bystander_pid);
+    })
+    .unwrap();
+
+    let fake_exe = fake();
+    let sup = Supervisor::new(
+        db.clone(),
+        dir.path().join("data"),
+        PathBuf::from("jarvis-mcp-not-used"),
+        Arc::new(move |_| Some(CliCommand::plain(fake_exe.clone()))),
+    );
+
+    // Neither recover(), launch(), nor start_turn() may kill an unrelated process.
+    sup.recover().unwrap();
+    assert!(
+        jarvis_core::supervisor::process_alive(bystander_pid),
+        "recover() must NEVER kill an unrelated process whose PID was reused"
+    );
+
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Working;
+        rt.pid = Some(bystander_pid);
+    })
+    .unwrap();
+    sup.launch(&team.id, LaunchOptions { brief: Some("Run after PID reuse".into()), ..Default::default() })
+        .unwrap();
+    assert!(
+        jarvis_core::supervisor::process_alive(bystander_pid),
+        "launch() must NEVER kill an unrelated process whose PID was reused"
+    );
+
+    // Even if runtime.pid is set right before start_turn() runs, start_turn() must spare it.
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Idle;
+        rt.pid = Some(bystander_pid);
+    })
+    .unwrap();
+    sup.tick().unwrap();
+    assert!(
+        jarvis_core::supervisor::process_alive(bystander_pid),
+        "start_turn() must NEVER kill an unrelated process whose PID was reused"
+    );
+
+    // 2. A live agent-named process in runtime.pid with NO pid_born record must survive recover,
+    // launch, and tick, and recover() must clear the stale busy state instead of keeping it busy.
+    let mut other_agent = std::process::Command::new(fake())
+        .args(["--model", "slow"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let other_pid = other_agent.id();
+    s.set_meta(&format!("pid_born:{}", dev.id), "").unwrap();
+    assert!(
+        !jarvis_core::supervisor::is_owned_agent_process(&s, &dev.id, other_pid),
+        "missing pid_born record must never pass ownership check, even for an agent-named image"
+    );
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Working;
+        rt.pid = Some(other_pid);
+    })
+    .unwrap();
+    sup.recover().unwrap();
+    assert!(
+        jarvis_core::supervisor::process_alive(other_pid),
+        "recover() must NOT kill an agent-named process with no pid_born record"
+    );
+    assert_eq!(
+        s.runtime(&dev.id).status,
+        RunStatus::Offline,
+        "recover() must clear stale busy state when runtime.pid has no matching pid_born record"
+    );
+    assert_eq!(s.runtime(&dev.id).pid, None);
+
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Working;
+        rt.pid = Some(other_pid);
+    })
+    .unwrap();
+    sup.launch(&team.id, LaunchOptions { brief: Some("Run without pid_born".into()), ..Default::default() })
+        .unwrap();
+    assert!(
+        jarvis_core::supervisor::process_alive(other_pid),
+        "launch() must NOT kill an agent-named process with no pid_born record"
+    );
+
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Idle;
+        rt.pid = Some(other_pid);
+    })
+    .unwrap();
+    sup.tick().unwrap();
+    assert!(
+        jarvis_core::supervisor::process_alive(other_pid),
+        "tick() must NOT kill an agent-named process with no pid_born record"
+    );
+
+    // 3. Creation-time mismatch with a stored pid:born:stem record must also spare the process.
+    s.set_meta(&format!("pid_born:{}", dev.id), &format!("{other_pid}:1:jarvis-fake-agent")).unwrap();
+    assert!(
+        !jarvis_core::supervisor::is_owned_agent_process(&s, &dev.id, other_pid),
+        "mismatched process creation time must fail ownership check"
+    );
+    s.update_runtime(&dev.id, |rt| {
+        rt.status = RunStatus::Working;
+        rt.pid = Some(other_pid);
+    })
+    .unwrap();
+    sup.recover().unwrap();
+    assert!(
+        jarvis_core::supervisor::process_alive(other_pid),
+        "recover() must NOT kill an agent process whose creation time does not match"
+    );
+
+    // Clean up both test helper processes.
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    let _ = other_agent.kill();
+    let _ = other_agent.wait();
+    sup.stop(&team.id).unwrap();
+}
+
+#[test]
+fn unwritable_scratch_fails_closed_before_spawn_and_keeps_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut s = Store::open(&db).unwrap();
+    let team = Team {
+        id: new_id(),
+        name: "alpha".into(),
+        description: String::new(),
+        project_path: project.display().to_string(),
+        permission_mode: PermissionMode::Full,
+        isolate_plugins: true,
+        created_at: now_ms(),
+    };
+    let mut lead = Member::new(&team.id, "lead", true);
+    lead.provider = Provider::OpenCode;
+    lead.model = "deepseek/deepseek-v4-pro".into();
+    s.create_team(&team, std::slice::from_ref(&lead)).unwrap();
+
+    let data = dir.path().join("data");
+    // A file where the member's scratch folder must be makes OpenCode's config write fail.
+    let scratch = data.join("runtime").join(&team.id).join("lead");
+    std::fs::create_dir_all(scratch.parent().unwrap()).unwrap();
+    std::fs::write(&scratch, "not a folder").unwrap();
+
+    let fake_exe = fake();
+    let sup = Supervisor::new(
+        db.clone(),
+        data,
+        PathBuf::from("jarvis-mcp-not-used"),
+        Arc::new(move |_| Some(CliCommand::plain(fake_exe.clone()))),
+    );
+    sup.launch(&team.id, LaunchOptions { brief: Some("Build the renderer".into()), ..Default::default() })
+        .unwrap();
+    sup.tick().unwrap();
+
+    let rt = s.runtime(&lead.id);
+    assert_eq!(rt.status, RunStatus::Error, "turn must fail closed: {:?}", rt.last_error);
+    assert!(rt.last_error.as_deref().unwrap_or("").contains("Kunde inte"), "{:?}", rt.last_error);
+    assert_eq!(rt.pid, None, "no child may be spawned");
+    assert_eq!(rt.turns, 0);
+    assert_eq!(s.pending_inbox(&lead.id).unwrap().len(), 1, "the brief must stay queued, not consumed");
+    let logs = s.recent_logs(&team.id, 50).unwrap();
+    assert!(logs.iter().all(|l| !l.text.contains("Ny tur")), "no turn may start");
+    sup.stop(&team.id).unwrap();
+}
+
+#[test]
+fn two_teams_workers_leads_and_quick_answer_all_run_while_heavy_lease_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let project = dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut s = Store::open(&db).unwrap();
+
+    let make_team = |s: &mut Store, name: &str, lead_model: &str, worker_models: &[(&str, &str)]| -> String {
+        let team = Team {
+            id: new_id(),
+            name: name.into(),
+            description: String::new(),
+            project_path: project.to_string_lossy().to_string(),
+            permission_mode: PermissionMode::Full,
+            isolate_plugins: true,
+            created_at: now_ms(),
+        };
+        let mut ms = vec![];
+        let mut lead = Member::new(&team.id, "lead", true);
+        lead.model = lead_model.into();
+        ms.push(lead);
+        for (n, model) in worker_models {
+            let mut m = Member::new(&team.id, n, false);
+            m.model = model.to_string();
+            ms.push(m);
+        }
+        s.create_team(&team, &ms).unwrap();
+        team.id
+    };
+
+    // Two teams, each with a lead + 2 workers; alpha's lead is "slow" so we can also fire a
+    // parallel quick answer while BOTH leads and all 4 workers are active at the same time.
+    let alpha = make_team(&mut s, "alpha", "slow", &[("dev1", "slow"), ("dev2", "slow")]);
+    let beta = make_team(&mut s, "beta", "slow", &[("dev3", "slow"), ("dev4", "slow")]);
+
+    let fake_exe = fake();
+    let sup = Supervisor::new(
+        db.clone(),
+        dir.path().join("data"),
+        PathBuf::from("jarvis-mcp-not-used"),
+        Arc::new(move |_| Some(CliCommand::plain(fake_exe.clone()))),
+    );
+    assert_eq!(sup.resource_status().mode, jarvis_core::resources::ResourceMode::Balanced);
+
+    // Hold the single heavy slot (simulating an external/other-team cargo build) AND verify a
+    // second heavy request (Whisper) queues behind it — yet ZERO agent turns are blocked!
+    let heavy_lease = match sup.request_resource(
+        "demoatlas",
+        "cargo",
+        jarvis_core::resources::JobClass::CompileLink,
+        "cargo test --workspace",
+    ) {
+        jarvis_core::resources::AcquireOutcome::Granted(l) => l,
+        other => panic!("expected heavy slot granted, got {other:?}"),
+    };
+
+    sup.launch(&alpha, LaunchOptions { brief: Some("Plan alpha".into()), ..Default::default() }).unwrap();
+    sup.launch(&beta, LaunchOptions { brief: Some("Plan beta".into()), ..Default::default() }).unwrap();
+
+    for (tid, worker) in [(&alpha, "dev1"), (&alpha, "dev2"), (&beta, "dev3"), (&beta, "dev4")] {
+        s.send_message(tid, "lead", worker, "Check the code and write a summary").unwrap();
+    }
+
+    // All 6 turns (2 leads + 4 workers across 2 teams) must start concurrently, with 0 queued.
+    let alpha_lead = s.lead(&alpha).unwrap();
+    let beta_lead = s.lead(&beta).unwrap();
+    let worker_ids: Vec<String> = [(&alpha, "dev1"), (&alpha, "dev2"), (&beta, "dev3"), (&beta, "dev4")]
+        .into_iter()
+        .map(|(t, n)| s.member_by_name(t, n).unwrap().unwrap().id)
+        .collect();
+
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        sup.tick().unwrap();
+        let all_running = sup.is_running(&alpha_lead.id)
+            && sup.is_running(&beta_lead.id)
+            && worker_ids.iter().all(|id| sup.is_running(id));
+        if all_running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(sup.is_running(&alpha_lead.id), "alpha lead must run while heavy lease is held");
+    assert!(sup.is_running(&beta_lead.id), "beta lead must run concurrently with alpha lead");
+    for id in &worker_ids {
+        assert!(sup.is_running(id), "worker {id} must run concurrently while heavy lease is held");
+    }
+    let st = sup.resource_status();
+    assert!(st.queued.is_empty(), "no agent turn may queue behind heavy work: {:?}", st.queued);
+    assert!(
+        st.active.iter().filter(|l| l.class == jarvis_core::resources::JobClass::NetworkWait).count() == 4,
+        "all 4 workers must be tracked as NetworkWait (light) leases"
+    );
+    assert!(
+        st.active.iter().filter(|l| l.class == jarvis_core::resources::JobClass::Chat).count() >= 2,
+        "both leads must be tracked as Chat leases"
+    );
+
+    // Now send an owner quick question to alpha's busy lead while BOTH leads and all 4 workers are
+    // running and the heavy slot is held: quick answer must NEVER bail or queue, and must reply!
+    s.send_message(&alpha, USER, "lead", "Är ni i mål med ljudet snart?").unwrap();
+    let q_start = Instant::now();
+    while q_start.elapsed() < Duration::from_secs(15) {
+        sup.tick().unwrap();
+        if s.messages(&alpha, 50)
+            .unwrap()
+            .iter()
+            .any(|m| m.from == "lead" && m.to == USER && m.text.starts_with(jarvis_core::quick::QUICK_PREFIX))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        s.messages(&alpha, 50)
+            .unwrap()
+            .iter()
+            .any(|m| m.from == "lead" && m.to == USER && m.text.starts_with(jarvis_core::quick::QUICK_PREFIX)),
+        "quick answer must succeed while both leads think, 4 workers run, and a heavy lease is held"
+    );
+
+    sup.release_resource(&heavy_lease.id);
+    sup.stop(&alpha).unwrap();
+    sup.stop(&beta).unwrap();
+}
+
+#[test]
+fn night_assignment_waits_while_heavy_work_is_paused() {
+    let env = setup("ok", &[]);
+    let s = Store::open(&env.db).unwrap();
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    env.sup.pause_heavy();
+    jarvis_core::workday::queue(&s, &env.team, "night check", now_ms()).unwrap();
+    env.sup.tick().unwrap();
+    assert!(jarvis_core::workday::pending(&s, &env.team).unwrap().is_some());
+    assert!(s.messages(&env.team, 10).unwrap().iter().all(|m| !m.text.contains("night check")));
+}
+
+#[test]
+fn pause_heavy_throttles_cpu_cap_and_holds_heavy_work_without_blocking_turns() {
+    let env = setup("echo", &[("builder", "echo")]);
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let mut s = Store::open(&env.db).unwrap();
+    let builder = s.member_by_name(&env.team, "builder").unwrap().unwrap();
+
+    // Default mode is Balanserat (70% CPU cap, 4 build threads).
+    assert_eq!(env.sup.resource_status().mode, jarvis_core::resources::ResourceMode::Balanced);
+
+    // Owner clicks "Pausa allt tungt": drops threads to 1/1 and lowers live Job Object CPU cap.
+    env.sup.pause_heavy();
+    let paused_st = env.sup.resource_status();
+    assert!(paused_st.paused_heavy);
+    assert_eq!(paused_st.effective_build_threads, 1);
+    assert_eq!(paused_st.effective_test_threads, 1);
+    #[cfg(windows)]
+    assert_eq!(env.sup.job_cpu_cap_pct(), Some(jarvis_core::resources::PAUSED_CPU_CAP_PCT));
+
+    // A real heavy local job (Whisper) MUST queue while paused.
+    let queued_whisper = env.sup.request_resource(
+        "jarvis",
+        "whisper",
+        jarvis_core::resources::JobClass::Whisper,
+        "Lokal rösttranskribering",
+    );
+    assert!(
+        matches!(queued_whisper, jarvis_core::resources::AcquireOutcome::Queued { .. }),
+        "heavy Whisper job must queue while paused, got: {queued_whisper:?}"
+    );
+
+    // Meanwhile, agent model turns (both lead and worker) are NOT blocked by heavy pause.
+    s.send_message(&env.team, "lead", "builder", "Summarize the last diff").unwrap();
+    s.send_message(&env.team, "user", "lead", "Hej lead, läget?").unwrap();
+    wait_for(&env, "both lead and worker turns complete while heavy work is paused", |st| {
+        st.messages(&env.team, 50).unwrap().iter().any(|m| m.from == "lead" && m.to == "user")
+            && st.pending_inbox(&builder.id).unwrap().is_empty()
+            && st.runtime(&builder.id).turns >= 1
+    });
+
+    // Owner clicks "Återuppta": restores mode threads + CPU cap and promotes the queued heavy job.
+    env.sup.resume_heavy();
+    assert_eq!(env.sup.resource_status().effective_build_threads, 4);
+    #[cfg(windows)]
+    assert_eq!(env.sup.job_cpu_cap_pct(), Some(70));
+    let after = env.sup.resource_status();
+    assert!(after.queued.is_empty(), "queued heavy Whisper job must promote on resume");
+    assert!(
+        after.active.iter().any(|l| l.class == jarvis_core::resources::JobClass::Whisper),
+        "promoted Whisper lease should be active until released"
+    );
+    for l in &after.active {
+        env.sup.release_resource(&l.id);
+    }
+    env.sup.stop(&env.team).unwrap();
+}
+
+fn learning_db(env: &Env) -> PathBuf {
+    env._dir.path().join("data").join("learning").join("learn.db")
+}
+
+#[test]
+fn learning_records_turn_outcome_with_only_numbers_and_enums() {
+    let env = setup("echo", &[]);
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Build the audio engine".into()), ..Default::default() })
+        .unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "lead turn finished", |s| s.runtime(&lead.id).turns >= 1);
+    let path = learning_db(&env);
+    // The turn counter and running slot are released before telemetry is written.
+    // Wait for the committed event; never create an empty DB from the reader.
+    wait_for(&env, "committed learning turn", |_| {
+        if !path.is_file() { return false; }
+        let db = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let ready: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='learn_events')", [], |r|r.get(0)).unwrap();
+        ready && db.query_row("SELECT EXISTS(SELECT 1 FROM learn_events WHERE kind='turn')", [], |r|r.get::<_,bool>(0)).unwrap()
+    });
+    let conn = rusqlite::Connection::open(&path).expect("learning db written beside temp data dir");
+    let cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(learn_events)")
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(cols, jarvis_learning::COLUMNS);
+    for forbidden in ["prompt", "output", "text", "message", "path", "title", "description", "comment", "content"] {
+        assert!(!cols.iter().any(|c| c == forbidden), "learning schema must not store free text: {forbidden}");
+    }
+    let row = conn
+        .query_row(
+            "SELECT kind, outcome, role, provider, model, effort, tier, mode, input_tokens, output_tokens, cost_usd, latency_ms
+             FROM learn_events WHERE kind='turn' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i64>(8)?,
+                    r.get::<_, i64>(9)?,
+                    r.get::<_, f64>(10)?,
+                    r.get::<_, i64>(11)?,
+                ))
+            },
+        )
+        .expect("turn event recorded");
+    assert_eq!(row.0, "turn");
+    assert_eq!(row.1, "ok");
+    assert_eq!(row.2, "lead");
+    assert_eq!(row.3, "claude");
+    assert_eq!(row.4, "echo");
+    assert_eq!(row.7, "balanced");
+    assert_eq!((row.8, row.9), (10, 5));
+    assert!(row.10 > 0.0);
+    assert!(row.11 >= 0);
+    // The prompt text is never stored in any learning column.
+    let mut st = conn.prepare("SELECT * FROM learn_events").unwrap();
+    let mut rows = st.query([]).unwrap();
+    while let Some(r) = rows.next().unwrap() {
+        for i in 0..r.as_ref().column_count() {
+            if let Ok(v) = r.get::<_, String>(i) {
+                assert!(!v.contains("Build the audio engine"), "prompt content leaked into learning db: {v}");
+                assert!(!v.contains(env._dir.path().to_string_lossy().as_ref()), "path leaked into learning db: {v}");
+            }
+        }
+    }
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn learning_task_events_record_review_verdict_and_retries() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    let mut s = Store::open(&db).unwrap();
+    let team = Team {
+        id: new_id(),
+        name: "alpha".into(),
+        description: String::new(),
+        project_path: dir.path().display().to_string(),
+        permission_mode: PermissionMode::Auto,
+        isolate_plugins: true,
+        created_at: now_ms(),
+    };
+    let lead = Member::new(&team.id, "lead", true);
+    s.create_team(&team, std::slice::from_ref(&lead)).unwrap();
+    let task = s.create_task(&team.id, "Secret title must not leak", "Secret description", Some("lead"), "lead").unwrap();
+    s.set_task_status(&task.id, TaskStatus::InProgress).unwrap();
+    s.set_task_status(&task.id, TaskStatus::Review).unwrap();
+    s.set_task_status(&task.id, TaskStatus::InProgress).unwrap(); // rejected review
+    s.set_task_status(&task.id, TaskStatus::Review).unwrap();
+    s.set_task_status(&task.id, TaskStatus::Done).unwrap(); // approved review
+
+    // Task learning writes are asynchronous (background thread); wait for them to land.
+    let learn_path = dir.path().join("learning").join("learn.db");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let conn = loop {
+        if let Ok(c) = rusqlite::Connection::open(&learn_path) {
+            let n: i64 = c
+                .query_row("SELECT COUNT(*) FROM learn_events WHERE kind='task'", [], |r| r.get(0))
+                .unwrap_or(0);
+            if n >= 5 {
+                break c;
+            }
+        }
+        if Instant::now() >= deadline {
+            panic!("timed out waiting for async task learning events at {learn_path:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>, Option<i64>)> = conn
+        .prepare("SELECT outcome, to_status, reviewer_verdict, from_status, retries FROM learn_events WHERE kind='task' ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert!(rows.iter().any(|r| r.0 == "review_rejected" && r.2.as_deref() == Some("changes_requested") && r.4 == Some(1)), "{rows:?}");
+    assert!(rows.iter().any(|r| r.0 == "done" && r.1.as_deref() == Some("done") && r.2.as_deref() == Some("approved") && r.4 == Some(1)), "{rows:?}");
+    let leaked: i64 = conn
+        .query_row("SELECT COUNT(*) FROM learn_events WHERE outcome LIKE '%Secret%' OR from_status LIKE '%Secret%' OR reviewer_verdict LIKE '%Secret%'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(leaked, 0, "task titles/descriptions must never enter the learning db");
+}
+
+#[test]
+fn learning_non_temp_non_production_data_dir_stays_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let nonprod = dir.path().join("nonprod-learning-test-data");
+    let (path, fallback) = jarvis_core::supervisor::learning_db_path_for(&nonprod);
+    assert!(!fallback);
+    assert_eq!(path, nonprod.join("learning").join("learn.db"));
+    let shared = jarvis_core::paths::Paths::from_env();
+    assert!(!path.starts_with(shared.root()), "dev/test dirs must never use the shared storage root: {path:?}");
+}
+
+#[test]
+fn learning_write_failure_never_breaks_a_turn() {
+    let env = setup("echo", &[]);
+    // Make the fallback learning path unusable: data/learning is a file, not a directory.
+    std::fs::create_dir_all(env._dir.path().join("data")).unwrap();
+    std::fs::write(env._dir.path().join("data").join("learning"), b"blocker").unwrap();
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Ship it".into()), ..Default::default() })
+        .unwrap();
+    wait_for(&env, "turn still completes despite learning write failure", |s| {
+        s.messages(&env.team, 50).unwrap().iter().any(|m| m.from == "lead" && m.to == "user")
+    });
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    assert_eq!(s.runtime(&lead.id).status, RunStatus::Idle);
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn learning_sys_sample_is_throttled_to_one_per_minute() {
+    let env = setup("echo", &[]);
+    let snap = jarvis_core::syswatch::Snapshot {
+        drives: vec![jarvis_core::syswatch::Drive { letter: "K:".into(), free_gb: 50.0, total_gb: 100.0 }],
+        ram_used_gb: 8.0,
+        ram_total_gb: 16.0,
+        gpus: vec![jarvis_core::syswatch::Gpu {
+            name: "Test GPU".into(),
+            util_pct: 12.0,
+            mem_used_mb: 100.0,
+            mem_total_mb: 1000.0,
+            temp_c: 55.0,
+        }],
+        top: vec![],
+        hung: vec![],
+        taken_ms: now_ms(),
+    };
+    env.sup.record_learning_sys_sample(&snap);
+    env.sup.record_learning_sys_sample(&snap);
+    let conn = rusqlite::Connection::open(learning_db(&env)).unwrap();
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM learn_events WHERE kind='sys'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1, "syswatch samples are throttled to one per minute");
+    let row: (Option<i64>, Option<i64>, Option<f64>, Option<f64>, Option<f64>) = conn
+        .query_row("SELECT ram_used_mb, ram_total_mb, disk_free_gb, gpu_util_pct, gpu_temp_c FROM learn_events WHERE kind='sys'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap();
+    assert_eq!((row.0, row.1), (Some(8192), Some(16384)));
+    assert_eq!(row.2, Some(50.0));
+    assert_eq!(row.3, Some(12.0));
+    assert_eq!(row.4, Some(55.0));
+}
+
+#[test]
+fn open_circuit_breaker_does_not_pause_worker_and_runs_probe_after_backoff() {
+    let env = setup("echo", &[("dev", "echo")]);
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let mut s = Store::open(&env.db).unwrap();
+    let dev = s.member_by_name(&env.team, "dev").unwrap().unwrap();
+
+    // Trip the team circuit breaker with a future next_probe_at.
+    let now = now_ms();
+    for _ in 0..jarvis_core::org::DEFAULT_BRAKE_THRESHOLD {
+        jarvis_core::org::record_run_brake_failure(
+            &s,
+            &env.team,
+            None,
+            jarvis_core::org::DEFAULT_BRAKE_THRESHOLD,
+            60_000,
+            now,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        jarvis_core::org::get_run_brake(&s, &env.team).unwrap().state,
+        jarvis_core::org::BrakeState::Open
+    );
+
+    // Queue a worker message from lead and run more ticks than WAKE_LIMIT.
+    s.send_message(&env.team, "lead", "dev", "Implementera funktionen").unwrap();
+    for _ in 0..(jarvis_core::supervisor::WAKE_LIMIT + 5) {
+        env.sup.tick().unwrap();
+    }
+
+    assert_ne!(
+        s.runtime(&dev.id).status,
+        RunStatus::Paused,
+        "an open circuit breaker must not auto-pause a healthy worker"
+    );
+    assert_eq!(s.pending_inbox(&dev.id).unwrap().len(), 1, "worker message must remain pending while brake is open");
+    let logs = s.recent_logs(&env.team, 100).unwrap();
+    let brake_logs = logs.iter().filter(|l| l.member == "dev" && l.text.contains("Kretsbrytare öppen")).count();
+    assert_eq!(brake_logs, 1, "open breaker deferral must be logged at most once per state change");
+    assert!(
+        !logs.iter().any(|l| l.member == "dev" && l.text.contains("väckningsloop")),
+        "worker must not trigger a wake-loop pause while deferred"
+    );
+
+    // Once next_probe_at has passed, a half-open probe turn runs and closes the breaker on success.
+    rusqlite::Connection::open(&env.db)
+        .unwrap()
+        .execute("UPDATE org_run_brakes SET next_probe_at = 1 WHERE team_id = ?1", [&env.team])
+        .unwrap();
+    wait_for(&env, "probe turn completes and closes breaker", |st| {
+        st.pending_inbox(&dev.id).unwrap().is_empty()
+            && st.runtime(&dev.id).status == RunStatus::Idle
+            && st.runtime(&dev.id).turns == 1
+            && jarvis_core::org::get_run_brake(st, &env.team).unwrap().state == jarvis_core::org::BrakeState::Closed
+    });
+    assert_eq!(s.runtime(&dev.id).turns, 1);
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn budget_stop_does_not_pause_worker_or_spam_logs() {
+    let env = setup("echo", &[("dev", "echo")]);
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let mut s = Store::open(&env.db).unwrap();
+    let dev = s.member_by_name(&env.team, "dev").unwrap().unwrap();
+
+    let now = now_ms();
+    jarvis_core::org::upsert_budget(
+        &s,
+        &jarvis_core::org::OrgBudget {
+            id: "b-stop".into(),
+            scope_type: "team".into(),
+            scope_id: env.team.clone(),
+            metric: "tokens_daily".into(),
+            limit_val: 100.0,
+            used_val: 100.0,
+            window_start: now - 10_000,
+            window_end: now + 60_000,
+            updated_at: now,
+        },
+        "system",
+    )
+    .unwrap();
+
+    s.send_message(&env.team, "lead", "dev", "Fortsätt när budgeten räcker").unwrap();
+    for _ in 0..(jarvis_core::supervisor::WAKE_LIMIT + 5) {
+        env.sup.tick().unwrap();
+    }
+
+    assert_ne!(s.runtime(&dev.id).status, RunStatus::Paused);
+    assert_eq!(s.pending_inbox(&dev.id).unwrap().len(), 1);
+    let logs = s.recent_logs(&env.team, 100).unwrap();
+    let stop_logs = logs.iter().filter(|l| l.member == "dev" && l.text.contains("Budgetgräns nådd")).count();
+    assert_eq!(stop_logs, 1, "budget stop deferral must be logged once per state change");
+
+    // Raising the budget lets the pending worker turn proceed without manual resume.
+    jarvis_core::org::upsert_budget(
+        &s,
+        &jarvis_core::org::OrgBudget {
+            id: "b-stop".into(),
+            scope_type: "team".into(),
+            scope_id: env.team.clone(),
+            metric: "tokens_daily".into(),
+            limit_val: 500.0,
+            used_val: 100.0,
+            window_start: now - 10_000,
+            window_end: now + 60_000,
+            updated_at: now + 1,
+        },
+        "system",
+    )
+    .unwrap();
+    wait_for(&env, "worker runs once budget is raised", |st| {
+        st.pending_inbox(&dev.id).unwrap().is_empty()
+            && st.runtime(&dev.id).status == RunStatus::Idle
+            && st.runtime(&dev.id).turns == 1
+    });
+    assert_eq!(s.runtime(&dev.id).turns, 1);
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn unsupported_codex_model_retries_with_account_default_without_editing_config() {
+    let env = setup("gpt-6.3-unsupported", &[]);
+    let s = Store::open(&env.db).unwrap();
+    let mut lead = s.lead(&env.team).unwrap();
+    lead.provider = Provider::Codex;
+    lead.model = "gpt-6.3-unsupported".into();
+    s.update_member(&lead).unwrap();
+
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Kör uppgiften".into()), ..Default::default() })
+        .unwrap();
+
+    wait_for(&env, "fallback turn with default model completes", |st| {
+        st.runtime(&lead.id).status == RunStatus::Idle
+            && st.runtime(&lead.id).turns == 1
+            && st.messages(&env.team, 50)
+                .unwrap()
+                .iter()
+                .any(|m| m.from == "lead" && m.to == "user" && m.text.contains("echo-default:"))
+    });
+    let rt = s.runtime(&lead.id);
+    assert!(rt.last_error.is_none(), "expected no lingering error: {:?}", rt.last_error);
+    assert_eq!(
+        s.member(&lead.id).unwrap().model,
+        "gpt-6.3-unsupported",
+        "saved member config must not be mutated"
+    );
+    assert!(
+        s.recent_logs(&env.team, 50)
+            .unwrap()
+            .iter()
+            .any(|l| l.kind == LogKind::System && l.text.contains("Modellen stöds inte av kontot, använder standardmodell")),
+        "expected clear Swedish system line about default model fallback"
+    );
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn handoff_does_not_relaunch_owner_stopped_team() {
+    use jarvis_core::{assistant, delegation};
+    let env = setup("echo", &[]);
+    let mut s = Store::open(&env.db).unwrap();
+    let dir = env._dir.path().join("data");
+    assistant::ensure(&mut s, &dir).unwrap();
+    env.sup.launch(assistant::ID, LaunchOptions::default()).unwrap();
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+
+    // Owner stops the project team manually.
+    env.sup.stop(&env.team).unwrap();
+    assert!(!env.sup.is_launched(&env.team));
+    assert!(delegation::is_owner_stopped(&s, &env.team));
+
+    // Anton delegates work to the stopped team: message is queued, team stays stopped.
+    let res = delegation::delegate(&mut s, "alpha", "Kör steg 2 när du startar", None).unwrap();
+    assert!(res.contains("stopped"), "Anton must be told the team is stopped: {res}");
+    assert!(delegation::requested_starts(&s).unwrap().is_empty(), "must not queue an auto-start");
+    env.sup.tick().unwrap();
+    assert!(!env.sup.is_launched(&env.team), "handoff must never relaunch a manually stopped team");
+    let lead = s.lead(&env.team).unwrap();
+    assert_eq!(s.pending_inbox(&lead.id).unwrap().len(), 1, "request stays queued for when owner starts the team");
+
+    // Once the owner launches the team again, the manual-stop flag clears and the queued request runs.
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    assert!(!delegation::is_owner_stopped(&s, &env.team));
+    wait_for(&env, "queued request runs after owner relaunch", |st| {
+        st.pending_inbox(&lead.id).unwrap().is_empty() && st.runtime(&lead.id).turns == 1
+    });
+    env.sup.stop_all();
+}
+
+#[test]
+fn context_overflow_starts_fresh_session_with_handoff_and_completes() {
+    let env = setup("overflow-on-resume", &[]);
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Step 1: initial setup".into()), ..Default::default() })
+        .unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "turn 1 completes with session", |st| {
+        st.runtime(&lead.id).status == RunStatus::Idle
+            && st.runtime(&lead.id).turns == 1
+            && st.runtime(&lead.id).session_id.as_deref() == Some("fake-session")
+    });
+
+    // Add an active task assigned to lead so the overflow handoff carries real board context.
+    {
+        let mut s2 = Store::open(&env.db).unwrap();
+        let mut t = s2.create_task(&env.team, "Finish routing", "", Some("lead"), "user").unwrap();
+        t.status = TaskStatus::InProgress;
+        s2.update_task(&t).unwrap();
+        s2.send_message(&env.team, "user", "lead", "Step 2: finish after overflow").unwrap();
+    }
+
+    // Turn 2 resumes the old session, hits the 1M token context overflow, and must auto-recover
+    // into a fresh session with the handoff summary instead of stalling in Error.
+    wait_for(&env, "recovered turn 2 replies to user", |st| {
+        st.messages(&env.team, 50)
+            .unwrap()
+            .iter()
+            .any(|m| m.from == "lead" && m.to == "user" && m.text.contains("Step 2: finish after overflow"))
+    });
+    wait_for(&env, "idle after recovery", |st| st.runtime(&lead.id).status == RunStatus::Idle);
+    let rt = s.runtime(&lead.id);
+    assert!(rt.last_error.is_none(), "expected no lingering error: {:?}", rt.last_error);
+    assert_eq!(rt.turns, 2);
+    assert_eq!(rt.session_id.as_deref(), Some("fake-session"), "fresh session should have started without --resume");
+    let reply = s
+        .messages(&env.team, 50)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.from == "lead" && m.text.contains("Step 2: finish after overflow"))
+        .unwrap();
+    assert!(reply.text.contains("[handoff-ok]"), "fresh session must receive the handoff summary: {}", reply.text);
+    assert!(
+        s.recent_logs(&env.team, 50).unwrap().iter().any(|l| l.kind == LogKind::System && l.text.contains("Kontextfönstret blev fullt")),
+        "expected system log explaining the fresh session reset"
+    );
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn context_overflow_on_fresh_session_stops_with_error_without_looping() {
+    let env = setup("overflow-always", &[]);
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Oversized fresh request".into()), ..Default::default() })
+        .unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "fresh-session overflow fails cleanly to Error", |st| {
+        st.runtime(&lead.id).status == RunStatus::Error && st.pending_inbox(&lead.id).unwrap().len() == 1
+    });
+    assert!(s.runtime(&lead.id).last_error.unwrap().contains("maximum context length"));
+    // Another tick must not restart or loop on the errored fresh session.
+    std::thread::sleep(Duration::from_millis(200));
+    env.sup.tick().unwrap();
+    assert_eq!(s.runtime(&lead.id).status, RunStatus::Error);
+    assert_eq!(s.runtime(&lead.id).turns, 0);
+    assert_eq!(s.pending_inbox(&lead.id).unwrap().len(), 1, "message stays queued for manual retry");
+    env.sup.stop(&env.team).unwrap();
+}
+
+#[test]
+fn rejected_codex_models_are_remembered_as_a_set_across_variants() {
+    let env = setup("gpt-6.3-a-unsupported", &[]);
+    let mut s = Store::open(&env.db).unwrap();
+    let mut lead = s.lead(&env.team).unwrap();
+    lead.provider = Provider::Codex;
+    lead.model = "gpt-6.3-a-unsupported".into();
+    s.update_member(&lead).unwrap();
+
+    // Turn 1: variant A fails once, recovers to account default, and is remembered.
+    env.sup
+        .launch(&env.team, LaunchOptions { brief: Some("Kör steg 1".into()), ..Default::default() })
+        .unwrap();
+    wait_for(&env, "turn 1 completes on default model", |st| {
+        st.runtime(&lead.id).status == RunStatus::Idle
+            && st.runtime(&lead.id).turns == 1
+            && st.messages(&env.team, 50)
+                .unwrap()
+                .iter()
+                .any(|m| m.from == "lead" && m.to == "user" && m.text.contains("echo-default: Kör steg 1"))
+    });
+    let fallback_count = |st: &Store| {
+        st.recent_logs(&env.team, 100)
+            .unwrap()
+            .iter()
+            .filter(|l| l.kind == LogKind::System && l.text.contains("Modellen stöds inte av kontot, använder standardmodell"))
+            .count()
+    };
+    assert_eq!(fallback_count(&s), 1);
+
+    // Turn 2: switch to variant B -> fails once, recovers to account default, and is also remembered.
+    lead.model = "gpt-6.3-b-unsupported".into();
+    s.update_member(&lead).unwrap();
+    s.send_message(&env.team, "user", "lead", "Kör steg 2").unwrap();
+    wait_for(&env, "turn 2 completes on default model", |st| {
+        st.runtime(&lead.id).status == RunStatus::Idle
+            && st.runtime(&lead.id).turns == 2
+            && st.messages(&env.team, 50)
+                .unwrap()
+                .iter()
+                .any(|m| m.from == "lead" && m.to == "user" && m.text.contains("echo-default: Kör steg 2"))
+    });
+    assert_eq!(fallback_count(&s), 2);
+
+    // Turn 3: switch back to variant A -> must still be in the rejected set so NO third failed turn occurs.
+    lead.model = "gpt-6.3-a-unsupported".into();
+    s.update_member(&lead).unwrap();
+    s.send_message(&env.team, "user", "lead", "Kör steg 3").unwrap();
+    wait_for(&env, "turn 3 uses default model directly without another failure", |st| {
+        st.runtime(&lead.id).status == RunStatus::Idle
+            && st.runtime(&lead.id).turns == 3
+            && st.messages(&env.team, 50)
+                .unwrap()
+                .iter()
+                .any(|m| m.from == "lead" && m.to == "user" && m.text.contains("echo-default: Kör steg 3"))
+    });
+    assert_eq!(
+        fallback_count(&s),
+        2,
+        "switching back to an already-rejected variant must not cost another failed turn"
+    );
+    env.sup.stop(&env.team).unwrap();
+}

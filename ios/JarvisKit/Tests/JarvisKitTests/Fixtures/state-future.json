@@ -1,0 +1,7 @@
+{
+  "teams": [{"id": "abcabcabcabc", "name": "nytt", "launched": true, "status": "sleeping", "headline": "", "working": 0, "members": 1, "unread": 0, "jarvis": false, "activity": null, "last": null, "lead_busy": false, "color": "#fff", "extra": {"a": 1}}],
+  "needs": [{"kind": "celebrate", "team": "abcabcabcabc", "team_name": "nytt", "at": 5}],
+  "jarvis": [],
+  "now": 10,
+  "version": 2
+}

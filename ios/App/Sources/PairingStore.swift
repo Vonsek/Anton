@@ -1,0 +1,65 @@
+import Foundation
+import Security
+import JarvisKit
+
+/// The key lives in the Keychain (this device only); the address is not secret and lives in
+/// UserDefaults.
+enum PairingStore {
+    private static let service = "org.antonlocal.app.pairing"
+    private static let account = "desktop-key"
+    private static let addressKey = "pairing.baseURL"
+
+    static func load() -> Pairing? {
+        guard let address = UserDefaults.standard.string(forKey: addressKey),
+              let url = URL(string: address),
+              let key = readKey()
+        else { return nil }
+        return Pairing(baseURL: url, key: key)
+    }
+
+    static func save(_ pairing: Pairing) throws {
+        try writeKey(pairing.key)
+        UserDefaults.standard.set(pairing.baseURL.absoluteString, forKey: addressKey)
+    }
+
+    static func clear() {
+        SecItemDelete(baseQuery() as CFDictionary)
+        UserDefaults.standard.removeObject(forKey: addressKey)
+    }
+
+    private static func baseQuery() -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    private static func readKey() -> String? {
+        var query = baseQuery()
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let data = item as? Data
+        else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    struct KeychainError: Error { let status: OSStatus }
+
+    private static func writeKey(_ key: String) throws {
+        let data = Data(key.utf8)
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(baseQuery() as CFDictionary, update as CFDictionary)
+        if status == errSecSuccess { return }
+        guard status == errSecItemNotFound else { throw KeychainError(status: status) }
+        var add = baseQuery()
+        add.merge(update) { _, new in new }
+        let added = SecItemAdd(add as CFDictionary, nil)
+        guard added == errSecSuccess else { throw KeychainError(status: added) }
+    }
+}

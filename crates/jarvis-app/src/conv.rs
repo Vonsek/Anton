@@ -1,0 +1,544 @@
+//! The conversation: a transcript under a day rail, and the composer at the bottom.
+//! Used for the talk with Anton on the home page and for each team's conversation.
+
+use crate::app::JarvisApp;
+use crate::motion;
+use crate::theme::{self, *};
+use egui::{vec2, CornerRadius, Margin, RichText, Sense, Stroke};
+use jarvis_core::model::*;
+use std::path::PathBuf;
+
+/// Runs `add` in a centred reading column (at most `COLUMN_W` wide) over the full height left.
+pub fn column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let full = ui.available_rect_before_wrap();
+    ui.allocate_rect(full, Sense::hover());
+    let w = COLUMN_W.min((full.width() - 2.0 * S4).max(200.0));
+    let left = full.center().x - w / 2.0;
+    let rect = egui::Rect::from_min_max(egui::pos2(left.round(), full.top()), egui::pos2((left + w).round(), full.bottom()));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        ui.set_max_width(rect.width());
+        add(ui)
+    })
+    .inner
+}
+
+/// How tall the composer under a transcript was last frame, so the transcript can leave it room.
+pub fn reserved(ui: &egui::Ui, key: &str) -> f32 {
+    ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique(("composer-h", key)))).unwrap_or(132.0)
+}
+
+/// Draws the composer area and remembers its height for `reserved`.
+pub fn reserve<R>(ui: &mut egui::Ui, key: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let top = ui.cursor().top();
+    let r = add(ui);
+    let h = ui.min_rect().bottom() - top;
+    let id = egui::Id::unique(("composer-h", key));
+    let old = ui.ctx().data(|d| d.get_temp::<f32>(id)).unwrap_or(132.0);
+    if (old - h).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, h));
+        ui.ctx().request_repaint();
+    }
+    r
+}
+
+/// "Idag · tisdag 16 december" with a hairline and the week number in the margin.
+pub fn day_rail(ui: &mut egui::Ui, ms: i64) {
+    let (label, week) = theme::day_rail(ms);
+    ui.add_space(S3);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+    let p = ui.painter();
+    let g = p.layout_no_wrap(label, medium(12.0), pal().ink2);
+    let wk = p.layout_no_wrap(week, egui::FontId::proportional(12.0), pal().ink3);
+    let y = rect.center().y;
+    let lw = g.size().x;
+    let ww = wk.size().x;
+    p.galley(egui::pos2(rect.left(), y - g.size().y / 2.0), g, pal().ink2);
+    p.galley(egui::pos2(rect.right() - ww, y - wk.size().y / 2.0), wk, pal().ink3);
+    let a = rect.left() + lw + 12.0;
+    let b = rect.right() - ww - 12.0;
+    if b > a {
+        p.hline(a..=b, y, Stroke::new(1.0, pal().rule));
+    }
+    ui.add_space(S2);
+}
+
+/// Who wrote a message, as the owner should read it.
+pub fn speaker(m: &Message, lead_name: &str) -> String {
+    if m.from == USER {
+        "Du".into()
+    } else if m.from == "lead" {
+        lead_name.to_string()
+    } else if m.from == jarvis_core::level0::SENDER {
+        "Anton".into()
+    } else if m.from == jarvis_core::assistant::DISCORD {
+        "Discord".into()
+    } else {
+        m.from.clone()
+    }
+}
+
+/// Makes "team/member" paths in an instant answer read like Swedish:
+/// "demoatlas/tester: Bygger" becomes "tester i demoatlas: Bygger".
+pub fn humanize_answer(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for part in text.split_inclusive(|c: char| c.is_whitespace()) {
+        let word = part.trim_end();
+        out.push_str(&humanize_word(word));
+        out.push_str(&part[word.len()..]);
+    }
+    out
+}
+
+fn humanize_word(word: &str) -> String {
+    if word.is_empty() {
+        return String::new();
+    }
+    let lead_len: usize = word.chars().take_while(|c| !c.is_alphanumeric()).map(char::len_utf8).sum();
+    let tail_len: usize = word.chars().rev().take_while(|c| !c.is_alphanumeric()).map(char::len_utf8).sum();
+    if lead_len + tail_len >= word.len() {
+        return word.to_string();
+    }
+    let lead = &word[..lead_len];
+    let core = &word[lead_len..word.len() - tail_len];
+    let tail = &word[word.len() - tail_len..];
+    let valid = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_');
+    let mut parts = core.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(team), Some(member), None) if valid(team) && valid(member) => format!("{lead}{member} i {team}{tail}"),
+        _ => word.to_string(),
+    }
+}
+
+#[derive(Clone)]
+struct Selection {
+    message: Message,
+    quote: String,
+    saved: Option<String>,
+}
+
+fn select_message(ui: &mut egui::Ui, key: &str, m: &Message, name: &str) {
+    let edit = m.from == USER;
+    let label = if edit { "Redigera" } else { "Svara" };
+    let button = egui::Button::new(RichText::new(label).size(12.).color(pal().ink2)).frame(false);
+    if ui.add(button).clicked() {
+        let id = egui::Id::unique(("composer",key)).with("selection");
+        let body = jarvis_core::quick::strip_marker(&m.text).unwrap_or(&m.text);
+        let sample: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
+        ui.data_mut(|d| {
+            let saved = d.get_temp::<Selection>(id).and_then(|s| s.saved);
+            d.insert_temp(id, Selection { message:m.clone(),quote:format!("{name}: {sample}"),saved });
+            d.insert_temp(id.with("new"),true);
+        });
+    }
+}
+
+/// The transcript: one block per message, a day rail where the day changes.
+/// `lead_name` is what the lead is called here ("Anton" on the home page).
+pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, composer_key: &str) {
+    // Lay out a bounded window even when a long conversation updates many times a second.
+    const PAGE: usize = 32;
+    let Some(last) = msgs.last() else { return };
+    let key = ui.scope_id().with(("history", &last.team_id, lead_name));
+    let mut count = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(PAGE);
+    if msgs.len() > count && ui.add(ghost("Visa tidigare meddelanden")).clicked() {
+        count += PAGE;
+        ui.data_mut(|d| d.insert_temp(key, count));
+    }
+    let msgs = &msgs[msgs.len().saturating_sub(count)..];
+    let mut last_day = String::new();
+    // Only animate arrivals in this conversation. Loading older history never replays it.
+    let now = ui.input(|i| i.time);
+    let tail = key.with("tail");
+    let previous = ui.data(|d| d.get_temp::<String>(tail));
+    if previous.as_deref() != Some(&last.id) {
+        let start = previous.as_ref().and_then(|id| msgs.iter().position(|m| m.id == *id))
+            .map_or_else(|| msgs.len().saturating_sub(1), |i| i+1);
+        ui.data_mut(|d| {
+            d.insert_temp(tail,last.id.clone());
+            for (i,m) in msgs[start..].iter().enumerate() {
+                d.insert_temp(key.with(&m.id), now + i.min(3) as f64 * 0.045);
+            }
+        });
+    }
+    for m in msgs {
+        let (day, _) = theme::day_rail(m.created_at);
+        if day != last_day {
+            day_rail(ui, m.created_at);
+            last_day = day;
+        }
+        let start = ui.data(|d| d.get_temp::<f64>(key.with(&m.id)));
+        let t = if motion::reduced() { 1. } else {
+            start.map_or(1.,|s| motion::ease_out(((now-s) as f32 / 0.38).clamp(0.,1.)))
+        };
+        motion::shifted(ui,t,vec2(0.,22.*(1.-t)), |ui| message(ui, m, lead_name, composer_key));
+    }
+}
+
+fn message(ui: &mut egui::Ui, m: &Message, lead_name: &str, key: &str) {
+    let mine = m.from == USER;
+    // Approved Discord suggestions and owner-related messages in Anton's direct chat are
+    // shown in the normal reading style, not as dim internal agent chatter.
+    let internal = m.team_id != jarvis_core::assistant::ID && m.from != USER && m.to != USER && m.to != EVERYONE;
+    ui.add_space(S2);
+    if mine {
+        // The owner's own words: a quiet tinted block on the right, like a note in the margin.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            let max_w = (ui.available_width() * 0.8).max(200.0);
+            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                egui::Frame::new()
+                    .fill(pal().sunken)
+                    .corner_radius(CornerRadius { nw: 20, ne: 20, sw: 20, se: 5 })
+                    .inner_margin(Margin::symmetric(18, 12))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_w);
+                        ui.add(egui::Label::new(RichText::new(&m.text).size(16.0).color(pal().ink)).wrap().selectable(true));
+                    });
+                let to = if m.to == EVERYONE { "till hela teamet".to_string() } else if m.to == "lead" || m.team_id == jarvis_core::assistant::ID { String::new() } else { format!("till {}", m.to) };
+                let meta = [theme::ago(m.created_at), to].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    ui.label(RichText::new(meta).size(12.0).color(pal().ink3));
+                    select_message(ui,key,m,"Du");
+                });
+            });
+        });
+        return;
+    }
+    // Everyone else: name and time on one line, the text under it on the page. No bubble.
+    let who = speaker(m, lead_name);
+    // A quick answer from the side channel carries a marker; strip it from historical messages.
+    let quick = jarvis_core::quick::strip_marker(&m.text);
+    let instant = quick.is_some() || m.from == jarvis_core::level0::SENDER;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if who == "Anton" {
+            let (r,_) = ui.allocate_exact_size(vec2(42.,36.),Sense::hover());
+            crate::horizon::paint(ui.painter(),r.center(),60.);
+        }
+        let color = if m.from == "lead" || m.from == jarvis_core::level0::SENDER { pal().ink } else { name_color(&m.from) };
+        ui.label(RichText::new(&who).font(semibold(14.0)).color(color));
+        if internal || m.to == EVERYONE {
+            let to = if m.to == EVERYONE { "till alla".to_string() } else { format!("till {}", m.to) };
+            ui.label(RichText::new(to).size(12.0).color(pal().ink3));
+        }
+        ui.label(RichText::new(theme::ago(m.created_at)).size(12.0).color(pal().ink3));
+        select_message(ui,key,m,&who);
+    });
+    let (font, color) = if internal { (egui::FontId::proportional(14.0), pal().ink2) } else { (reading_font(20.0), pal().ink) };
+    let body = if instant { humanize_answer(quick.unwrap_or(&m.text)) } else { m.text.clone() };
+    ui.add(egui::Label::new(answer_layout(&body, font, color, internal)).wrap().selectable(true));
+}
+
+/// Rich text stays selectable. Only consume paired emphasis markers outside code.
+fn answer_layout(body: &str, font: egui::FontId, ink: egui::Color32, internal: bool) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let mut code = false;
+    let mut append = |text: &str, strong: bool, mono: bool| {
+        let font_id = if mono { egui::FontId::monospace(16.0) }
+            else if strong { semibold(font.size) } else { font.clone() };
+        job.append(text, 0., egui::TextFormat {
+            font_id, color: ink, line_height: (!internal).then_some(29.), ..Default::default()
+        });
+    };
+    for line in body.split_inclusive('\n') {
+        if line.trim_start().starts_with("```") {
+            code = !code;
+            continue;
+        }
+        if code {
+            append(line, false, true);
+            continue;
+        }
+        let title = ["### ", "## ", "# "].iter().find_map(|s| line.strip_prefix(s));
+        let mut rest = title.unwrap_or(line);
+        if let Some(item) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
+            append("•  ", false, false);
+            rest = item;
+        }
+        while let Some(i) = rest.find(['*', '`']) {
+            let marker = if rest[i..].starts_with("**") { "**" } else if rest[i..].starts_with('`') { "`" } else {
+                append(&rest[..i+1], title.is_some(), false);
+                rest = &rest[i+1..];
+                continue;
+            };
+            let tail = &rest[i+marker.len()..];
+            let Some((inside, after)) = tail.split_once(marker) else { break };
+            append(&rest[..i], title.is_some(), false);
+            append(inside, marker == "**", marker == "`");
+            rest = after;
+        }
+        append(rest, title.is_some(), false);
+    }
+    job
+}
+
+/// The message as it is sent: delegates to canonical `jarvis_core::uploads::with_attachments`.
+pub fn with_attachments(text: &str, files: &[PathBuf]) -> String {
+    jarvis_core::uploads::with_attachments(text.trim(), files)
+}
+
+/// What the composer wants done this frame.
+pub struct Sent {
+    pub text: String,
+    pub files: Vec<PathBuf>,
+}
+
+/// The writing field at the bottom of a conversation: attach, (mic), send.
+/// Returns the message when the owner sends it; the caller clears the draft with `clear`
+/// once the message is really on its way.
+pub fn composer(
+    app: &mut JarvisApp,
+    ui: &mut egui::Ui,
+    key: &str,
+    draft: &mut String,
+    hint: &str,
+    to: Option<&str>,
+    voice: bool,
+    voice_team: Option<&str>,
+) -> Option<Sent> {
+    let field_id = egui::Id::unique(("composer", key));
+    let id = field_id.with("selection");
+    let mut selection = ui.data(|d| d.get_temp::<Selection>(id));
+    if let Some(sel) = &mut selection {
+        if ui.data_mut(|d| d.remove_temp::<bool>(id.with("new"))).unwrap_or(false) {
+            if let Some(saved) = sel.saved.take() { *draft = saved; }
+            if sel.message.from == USER {
+                sel.saved = Some(std::mem::replace(draft,sel.message.text.clone()));
+            }
+            ui.data_mut(|d| d.insert_temp(id,sel.clone()));
+            focus(ui.ctx(),key);
+        }
+        let cancel = ui.horizontal(|ui| {
+            let cancel = ui.add(ghost("Avbryt")).clicked();
+            let caption = if sel.saved.is_some() {
+                "Redigerar historiken · Tidigare arbete körs inte om".to_owned()
+            } else { format!("Svarar på {}",sel.quote) };
+            ui.add(egui::Label::new(RichText::new(caption).size(14.).color(pal().ink2)).truncate());
+            cancel
+        }).inner;
+        if cancel {
+            if let Some(saved) = sel.saved.take() { *draft = saved; }
+            ui.data_mut(|d| d.remove::<Selection>(id));
+            return None;
+        }
+    }
+    let editing = selection.as_ref().is_some_and(|s| s.saved.is_some());
+    let files = if editing { Vec::new() } else { app.attachments.get(key).cloned().unwrap_or_default() };
+    // Files dropped on the window go with the next message (deduped via canonical uploads helper).
+    let dropped: Vec<PathBuf> = ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+    if !editing && !dropped.is_empty() {
+        jarvis_core::uploads::push_unique(app.attachments.entry(key.to_string()).or_default(), dropped);
+    }
+    let hovering_file = ui.input(|i| !i.raw.hovered_files.is_empty());
+    let focused = ui.ctx().memory(|m| m.has_focus(field_id));
+    let mut send = false;
+    let focus = motion::ease_out(motion::hover(ui.ctx(), field_id.with("focus"), focused));
+    let edge = if hovering_file { pal().blue } else { theme::mix(pal().border, pal().accent_ink, focus) };
+    egui::Frame::new()
+        .fill(pal().raised)
+        .shadow(egui::Shadow { offset: [0, 3], blur: 12, spread: 0, color: egui::Color32::from_black_alpha(14) })
+        .stroke(Stroke::new(1.0, edge))
+        .corner_radius(CornerRadius::same(30))
+        .inner_margin(Margin { left: 14, right: 10, top: 10, bottom: 8 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if hovering_file {
+                ui.label(RichText::new("Släpp filen här så följer den med meddelandet").size(14.0).color(pal().blue));
+            }
+            // Attached files as small chips, each with a way to take it back.
+            if !files.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                    let mut remove = None;
+                    for (i, f) in files.iter().enumerate() {
+                        let name = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.display().to_string());
+                        egui::Frame::new().fill(pal().sunken).corner_radius(CornerRadius::same(R_SM)).inner_margin(Margin { left: 8, right: 4, top: 2, bottom: 2 }).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new(format!("\u{E39A} {name}")).size(12.0).color(pal().ink)).on_hover_text(f.display().to_string());
+                                if ui.add(egui::Button::new(RichText::new("\u{E4F6}").size(12.0).color(pal().ink2)).frame(false)).on_hover_text("Ta bort bilagan").clicked() {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(i) = remove {
+                        if let Some(v) = app.attachments.get_mut(key) {
+                            v.remove(i);
+                        }
+                    }
+                });
+                ui.add_space(S1);
+            }
+            // Enter sends; take the key before the text box turns it into a newline.
+            if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                send = true;
+            }
+            if let Some(to) = to {
+                ui.label(RichText::new(to).size(12.0).color(pal().ink2));
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                if !editing && icon_button(ui, "\u{E39A}", "Bifoga fil").clicked() {
+                    if let Some(picked) = rfd::FileDialog::new().set_title("Bifoga filer").pick_files() {
+                        jarvis_core::uploads::push_unique(app.attachments.entry(key.to_string()).or_default(), picked);
+                    }
+                }
+                let tail = if editing { 140. } else if voice { 90.0 } else { 49.0 };
+                let field = ui.add(egui::TextEdit::multiline(draft)
+                    .id(field_id)
+                    .hint_text(RichText::new(hint).color(pal().ink3))
+                    .font(egui::FontId::proportional(16.0))
+                    .desired_rows(1)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .desired_width((ui.available_width()-tail).max(64.0))
+                    .frame(egui::Frame::NONE))
+                    .on_hover_text("Enter skickar · Shift+Enter ny rad");
+                crate::text_menu::attach(field, draft);
+                if editing {
+                    send |= ui.add_enabled(!draft.trim().is_empty(), egui::Button::new("Spara ändring")).clicked();
+                    return;
+                }
+                if voice { mic_button(app,ui,voice_team); }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can = !draft.trim().is_empty() || !files.is_empty();
+                    let ready = motion::ease_out(motion::hover(ui.ctx(), field_id.with("ready"), can));
+                    let button = egui::Button::new("")
+                        .min_size(vec2(40.0, 40.0))
+                        .corner_radius(CornerRadius::same(20))
+                        .stroke(Stroke::NONE)
+                        .fill(theme::mix(pal().accent, pal().accent_ink, ready));
+                    let response = ui.scope(|ui| {
+                        ui.visuals_mut().disabled_alpha = 0.88;
+                        ui.add_enabled(can, button)
+                    }).inner;
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, "Skicka \u{E396}"));
+                    let center = response.rect.center();
+                    let lift = motion::hover(ui.ctx(), response.id, response.hovered() && can);
+                    let ink = pal().on_accent;
+                    ui.painter().arrow(center + vec2(0.0, 7.0 - lift), vec2(0.0, -14.0), Stroke::new(2.0, ink));
+                    if response.on_hover_text("Skicka").on_disabled_hover_text("Skriv något först").clicked() {
+                        send = true;
+                    }
+
+                });
+            });
+        });
+    if send && (!draft.trim().is_empty() || !files.is_empty()) {
+        let mut text = draft.trim().to_string();
+        if let Some(sel) = selection {
+            if let Some(saved) = sel.saved {
+                let m = sel.message;
+                if app.act(app.store.edit_user_message(&m.team_id,&m.id,&m.text,&text)).is_some() {
+                    *draft = saved;
+                    ui.data_mut(|d| d.remove::<Selection>(id));
+                }
+                return None;
+            }
+            text = format!("> {}\n\n{text}",sel.quote);
+        }
+        return Some(Sent { text, files });
+    }
+    None
+}
+
+/// After a message went out: empty the field and the attachments, keep the focus.
+pub fn clear(app: &mut JarvisApp, ui: &egui::Ui, key: &str, draft: &mut String) {
+    draft.clear();
+    ui.data_mut(|d| d.remove::<Selection>(egui::Id::unique(("composer",key)).with("selection")));
+    app.attachments.remove(key);
+    ui.ctx().memory_mut(|m| m.request_focus(egui::Id::unique(("composer", key))));
+}
+
+/// Moves the keyboard to the selected composer.
+pub fn focus(ctx: &egui::Context, key: &str) {
+    ctx.memory_mut(|m| m.request_focus(egui::Id::unique(("composer", key))));
+}
+
+/// A square, quiet button with one icon and a name for the screen reader.
+pub fn icon_button(ui: &mut egui::Ui, glyph: &str, name: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    theme::accessible(ui, &resp, egui::Role::Button, name, r, R_SM);
+    let h = motion::hover(ui.ctx(), resp.id, resp.hovered());
+    let p = ui.painter();
+    if h > 0.01 {
+        p.rect_filled(r, CornerRadius::same(R_SM), theme::alpha(pal().sunken, h));
+    }
+    p.text(r.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::proportional(20.0), theme::mix(pal().ink2, pal().ink, h));
+    resp.on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Talk instead of typing: click to talk, click again to send. A ring follows your voice.
+pub fn mic_button(app: &mut JarvisApp, ui: &mut egui::Ui, target_team: Option<&str>) {
+    use crate::voice::Phase;
+    let phase = app.services.voice.phase.clone();
+    let key = app.prefs.voice_key.clone();
+    let who = if target_team.is_some() { "leaden" } else { "Anton" };
+    let tip = match phase {
+        Phase::Idle => format!("Prata med {who}: klicka, eller håll {key}"),
+        Phase::Listening(_) => "Lyssnar… klicka för att skicka".into(),
+        // The first time, the local speech model may still be downloading.
+        Phase::Transcribing => match crate::voice::download_status() {
+            crate::voice::DownloadState::Running { step, .. } => step,
+            _ => "Skriver ner det du sa…".into(),
+        },
+    };
+    let (r, resp) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+    theme::accessible(ui, &resp, egui::Role::Button, &tip, r, R_SM);
+    let h = motion::hover(ui.ctx(), resp.id, resp.hovered());
+    let p = ui.painter();
+    let live = matches!(phase, Phase::Listening(_));
+    let c = if live { pal().red } else if phase == Phase::Transcribing { pal().blue } else { theme::mix(pal().ink2, pal().ink, h) };
+    if live || h > 0.01 {
+        p.rect_filled(r, CornerRadius::same(R_SM), if live { theme::wash(pal().red) } else { theme::alpha(pal().sunken, h) });
+    }
+    if live {
+        let level = *app.services.voice.level.lock().unwrap();
+        p.circle_stroke(r.center(), 10.0 + 6.0 * level, Stroke::new(1.5, theme::alpha(pal().red, 0.6)));
+    }
+    p.text(r.center(), egui::Align2::CENTER_CENTER, "\u{E326}", egui::FontId::proportional(20.0), c);
+    if resp.on_hover_text(tip).clicked() {
+        match phase {
+            Phase::Idle => crate::services::start_listening(app, target_team.map(str::to_string)),
+            Phase::Listening(_) => crate::services::stop_listening(app),
+            Phase::Transcribing => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attachments_travel_as_paths_under_the_text() {
+        assert_eq!(with_attachments("  hej ", &[]), "hej");
+        let one = with_attachments("Titta på loggen", &[PathBuf::from(r"K:\logs\crash.txt")]);
+        assert_eq!(one, "Titta på loggen\nBifogad fil: K:\\logs\\crash.txt");
+        let two = with_attachments("", &[PathBuf::from(r"K:\logs\a.png"), PathBuf::from(r"K:\logs\b.png")]);
+        assert_eq!(two, "Bifogad fil: K:\\logs\\a.png\nBifogad fil: K:\\logs\\b.png");
+    }
+
+    #[test]
+    fn the_lead_speaks_with_the_name_of_the_place() {
+        let mut m = Message { id: "1".into(), team_id: "t".into(), from: "lead".into(), to: USER.into(), text: "Klart".into(), created_at: 0 };
+        assert_eq!(speaker(&m, "Anton"), "Anton");
+        m.from = USER.into();
+        assert_eq!(speaker(&m, "Anton"), "Du");
+        m.from = "engine".into();
+        assert_eq!(speaker(&m, "Anton"), "engine");
+    }
+
+    #[test]
+    fn instant_answers_are_from_jarvis_and_have_no_raw_paths() {
+        let mut m = Message { id: "1".into(), team_id: "t".into(), from: "jarvis".into(), to: USER.into(), text: "Status".into(), created_at: 0 };
+        assert_eq!(speaker(&m, "demoatlas"), "Anton", "the local answer is signed with a capital J");
+        m.text = "tester i demoatlas".into();
+        assert_eq!(speaker(&m, "Lead"), "Anton");
+        assert_eq!(
+            humanize_answer("demoatlas/tester: Bygger modellrouter\nnetcode/lead: väntar"),
+            "tester i demoatlas: Bygger modellrouter\nlead i netcode: väntar"
+        );
+        assert_eq!(humanize_answer("Skicka filen till K:\\Jarvis\\data eller se https://datorn/x/y"), "Skicka filen till K:\\Jarvis\\data eller se https://datorn/x/y", "file and web paths are untouched");
+        assert_eq!(humanize_answer("klart (demoatlas/tester), nästa."), "klart (tester i demoatlas), nästa.");
+    }
+}

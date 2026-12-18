@@ -1,0 +1,254 @@
+//! A read-only snapshot of everything the UI shows, rebuilt when the database changes.
+
+use jarvis_core::model::*;
+use jarvis_core::store::Store;
+use std::collections::HashMap;
+
+#[derive(Clone, Default)]
+pub struct TeamView {
+    pub team: Option<Team>,
+    pub chat_name: String,
+    pub members: Vec<Member>,
+    pub runtime: HashMap<String, MemberRuntime>,
+    pub tasks: Vec<Task>,
+    pub messages: std::sync::Arc<Vec<Message>>,
+    pub seen_user: i64,
+    pub logs: std::sync::Arc<Vec<LogEntry>>,
+    pub perms: Vec<PermissionRequest>,
+    pub inbox: HashMap<String, i64>,
+    pub launched: bool,
+    pub quick_answering: bool,
+    /// Model of each member's latest turn (the router may pick a cheaper one than configured).
+    pub used_models: HashMap<String, jarvis_core::store::LastTurnModel>,
+}
+
+impl TeamView {
+    /// The model the member actually runs on now, else the configured one.
+    pub fn model_of<'a>(&'a self, m: &'a Member) -> &'a str {
+        match self.used_models.get(&m.name) {
+            Some(last) if last.fits(m) => &last.model,
+            _ => &m.model,
+        }
+    }
+
+    /// Hover label: the used model, with the configured one when they differ.
+    pub fn model_hover(&self, m: &Member) -> String {
+        let used = self.model_of(m);
+        if used != m.model {
+            format!("{used} (inställd: {})", m.model)
+        } else {
+            used.to_string()
+        }
+    }
+
+    pub fn team(&self) -> &Team {
+        self.team.as_ref().expect("team view always has a team")
+    }
+
+    pub fn id(&self) -> &str {
+        &self.team().id
+    }
+
+    pub fn rt(&self, member_id: &str) -> MemberRuntime {
+        self.runtime.get(member_id).cloned().unwrap_or_default()
+    }
+
+    pub fn lead(&self) -> Option<&Member> {
+        self.members.iter().find(|m| m.is_lead)
+    }
+
+    /// The lead is in the middle of a turn, so the owner's chat shows it is thinking.
+    pub fn lead_busy(&self) -> bool {
+        if self.team.as_ref().is_some_and(|t| t.id == jarvis_core::assistant::ID) {
+            return self.working() > 0;
+        }
+        self.lead().is_some_and(|m| self.rt(&m.id).status.is_busy())
+    }
+
+    #[allow(dead_code)]
+    pub fn member(&self, name: &str) -> Option<&Member> {
+        self.members.iter().find(|m| m.name == name)
+    }
+
+    pub fn count(&self, s: RunStatus) -> usize {
+        self.members.iter().filter(|m| self.rt(&m.id).status == s).count()
+    }
+
+    pub fn working(&self) -> usize {
+        self.members.iter().filter(|m| self.rt(&m.id).status.is_busy()).count()
+    }
+
+    pub fn tasks_in(&self, s: TaskStatus) -> usize {
+        self.tasks.iter().filter(|t| t.status == s).count()
+    }
+
+    pub fn tokens(&self) -> i64 {
+        self.runtime.values().map(|r| r.input_tokens + r.output_tokens).sum()
+    }
+
+    /// One phrase that says what the team is doing.
+    pub fn headline(&self) -> (RunStatus, String) {
+        if self.team.as_ref().is_some_and(|t| t.id == jarvis_core::assistant::ID) {
+            let status = self.members.first().map(|m| self.rt(&m.id).status).unwrap_or(RunStatus::Idle);
+            return match status {
+                RunStatus::Error => (status, "Kunde inte svara".into()),
+                RunStatus::NeedsApproval => (status, "Väntar på ditt svar".into()),
+                RunStatus::Paused => (status, "Pausad".into()),
+                s if s.is_busy() => (s, "Tänker…".into()),
+                _ => (RunStatus::Idle, "Huvudchatt".into()),
+            };
+        }
+        if !self.launched {
+            return (RunStatus::Offline, "Avstängt".into());
+        }
+        if !self.perms.is_empty() {
+            return (RunStatus::NeedsApproval, format!("{} väntar på ditt OK", self.perms.len()));
+        }
+        let errors = self.count(RunStatus::Error);
+        if errors > 0 {
+            return (RunStatus::Error, format!("{errors} agent{} har fel", if errors == 1 { "" } else { "er" }));
+        }
+        let w = self.working();
+        if w > 0 {
+            return (RunStatus::Working, format!("{w} av {} jobbar", self.members.len()));
+        }
+        let paused = self.count(RunStatus::Paused);
+        if paused > 0 {
+            return (RunStatus::Paused, format!("{paused} pausad{}", if paused == 1 { "" } else { "e" }));
+        }
+        (RunStatus::Idle, "Redo, väntar på uppdrag".into())
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub automation_paused: bool,
+    pub roadmaps: HashMap<String,Result<jarvis_core::roadmap::Roadmap,String>>,
+    pub assistant: Option<TeamView>,
+    pub teams: Vec<TeamView>,
+    pub accounts: Vec<Account>,
+    pub templates: Vec<Template>,
+    pub secrets: Vec<SecretInfo>,
+    pub projects: Vec<Project>,
+}
+
+impl Snapshot {
+    pub fn load(store: &Store, launched: &[String], quick_answering: &[String]) -> anyhow::Result<Snapshot> {
+        let mut teams = vec![];
+        let mut assistant = None;
+        let mut roadmaps = HashMap::new();
+        for team in store.workspaces()? {
+            if let Some(result)=jarvis_core::roadmap::read(store,&team.id).transpose() {
+                roadmaps.insert(team.id.clone(),result.map_err(|e|e.to_string()));
+            }
+            let members = store.members(&team.id)?;
+            let runtime = members.iter().map(|m| (m.id.clone(), store.runtime(&m.id))).collect();
+            let view = TeamView {
+                chat_name: jarvis_core::assistant::chat_name(store, &team).to_owned(),
+                tasks: store.tasks(&team.id)?,
+                messages: store.messages(&team.id, 400)?.into(),
+                seen_user: store.get_meta(&format!("seen_user:{}", team.id))
+                    .and_then(|v| v.parse().ok()).unwrap_or_default(),
+                logs: store.recent_logs(&team.id, 600)?.into(),
+                perms: store.pending_permissions(Some(&team.id))?,
+                inbox: store.inbox_counts(&team.id)?,
+                launched: launched.contains(&team.id),
+                quick_answering: quick_answering.contains(&team.id),
+                used_models: store.last_member_models(&team.id).unwrap_or_default(),
+                members,
+                runtime,
+                team: Some(team),
+            };
+            if view.id() == jarvis_core::assistant::ID {
+                assistant = Some(view);
+            } else {
+                teams.push(view);
+            }
+        }
+        let mut templates = jarvis_core::templates::builtin_templates();
+        templates.extend(store.custom_templates()?);
+        Ok(Snapshot {
+            roadmaps,
+            automation_paused: jarvis_core::monitor::anton_paused(store)?,
+            assistant,
+            teams,
+            accounts: store.accounts()?,
+            templates,
+            secrets: store.secrets()?,
+            projects: store.projects()?,
+        })
+    }
+
+    pub fn chats(&self) -> impl Iterator<Item = &TeamView> {
+        self.assistant.iter().chain(self.teams.iter())
+    }
+
+    pub fn team(&self, id: &str) -> Option<&TeamView> {
+        self.chats().find(|t| t.id() == id)
+    }
+
+    pub fn pending_total(&self) -> usize {
+        self.chats().map(|t| t.perms.len()).sum()
+    }
+
+    pub fn any_busy(&self) -> bool {
+        self.chats().any(|t| t.working() > 0 || t.quick_answering)
+    }
+
+    pub fn account(&self, id: &Option<String>) -> Option<&Account> {
+        id.as_ref().and_then(|id| self.accounts.iter().find(|a| &a.id == id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_of_prefers_the_model_the_last_turn_ran_on() {
+        let mut m = Member::new("t", "lead", true);
+        m.model = "claude-opus-5-5".into();
+        let mut tv = TeamView::default();
+        assert_eq!(tv.model_of(&m), "claude-opus-5-5");
+        tv.used_models.insert("lead".into(), last("claude", "haiku"));
+        assert_eq!(tv.model_of(&m), "haiku");
+        assert_eq!(tv.model_hover(&m), "haiku (inställd: claude-opus-5-5)");
+    }
+
+    #[test]
+    fn model_of_ignores_a_stale_provider_or_model_change() {
+        let mut m = Member::new("t", "lead", true);
+        m.provider = Provider::Claude;
+        m.model = "claude-sonnet-5-5".into();
+        let mut tv = TeamView::default();
+        // Provider switched away from Claude: old Claude turn row must not show.
+        tv.used_models.insert("lead".into(), last("codex", "haiku"));
+        assert_eq!(tv.model_of(&m), "claude-sonnet-5-5");
+        // Claude configured model lowered from opus to sonnet: old opus row no longer fits.
+        tv.used_models.insert("lead".into(), last("claude", "opus"));
+        assert_eq!(tv.model_of(&m), "claude-sonnet-5-5");
+        // A cheaper family still fits the configured sonnet and is shown.
+        tv.used_models.insert("lead".into(), last("claude", "haiku"));
+        assert_eq!(tv.model_of(&m), "haiku");
+        // Non-Claude model changed in settings: old model must not show.
+        let mut dev = Member::new("t", "dev", false);
+        dev.provider = Provider::OpenCode;
+        dev.model = "deepseek/deepseek-v4-pro".into();
+        tv.used_models.insert("dev".into(), last("opencode", "deepseek/deepseek-flash"));
+        assert_eq!(tv.model_of(&dev), "deepseek/deepseek-v4-pro");
+        // Gemini switched down to Hydrogen Low: a stale Neon High row must not show.
+        let mut gem = Member::new("t", "gem", false);
+        gem.provider = Provider::Antigravity;
+        gem.model = "gemini-4-hydrogen-low".into();
+        tv.used_models.insert("gem".into(), last("antigravity", "gemini-4-neon-high"));
+        assert_eq!(tv.model_of(&gem), "gemini-4-hydrogen-low");
+        // The real budget fallback Neon -> Hydrogen Low still fits.
+        gem.model = "gemini-4-neon-high".into();
+        tv.used_models.insert("gem".into(), last("antigravity", "gemini-4-hydrogen-low"));
+        assert_eq!(tv.model_of(&gem), "gemini-4-hydrogen-low");
+    }
+
+    fn last(provider: &str, model: &str) -> jarvis_core::store::LastTurnModel {
+        jarvis_core::store::LastTurnModel { provider: provider.into(), model: model.into() }
+    }
+}

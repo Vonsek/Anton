@@ -1,0 +1,333 @@
+// Node harness for the phone page's conversation mode races. It loads the real script from
+// crates/jarvis-app/mobile/index.html with small DOM/audio stubs and runs the actual
+// startConv/onaudioprocess/finishConv/send paths.
+//
+// Run: node scripts/phone-voice-test.mjs
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const html = fs.readFileSync(path.join(root, 'crates/jarvis-app/mobile/index.html'), 'utf8');
+const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace('{{KEY}}', 'testkey');
+
+function el() {
+  return {
+    innerHTML: '', textContent: '', className: '', value: '', style: {}, dataset: {},
+    selectionStart: 0, scrollHeight: 0, scrollTop: 0, clientHeight: 0,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, focus() {}, setSelectionRange() {}, click() {},
+    addEventListener() {}, closest() { return null; },
+  };
+}
+
+function makeEnv(reducedMotion = false) {
+  const elements = new Map();
+  const listeners = { click: [], input: [], change: [], visibilitychange: [] };
+  const doc = {
+    hidden: false, activeElement: null,
+    querySelector: s => { if (!elements.has(s)) elements.set(s, el()); return elements.get(s); },
+    querySelectorAll: () => [],
+    getElementById: () => null,
+    addEventListener: (name, fn) => { (listeners[name] ||= []).push(fn); },
+  };
+  const speech = {
+    speaking: false, pending: false,
+    cancel() {}, getVoices: () => [], speak() {},
+  };
+  const utterances = [];
+  class Utterance { constructor(text) { this.text = text; utterances.push(this); } }
+  let proc = null;
+  class FakeAudioContext {
+    constructor() { this.sampleRate = 16000; this.destination = {}; }
+    createMediaStreamSource() { return { connect() {} }; }
+    createScriptProcessor() {
+      proc = { connect() {}, disconnect() {}, onaudioprocess: null };
+      return proc;
+    }
+    close() {}
+  }
+  const tracks = [];
+  const media = { getUserMedia: null };
+  const navigator = { mediaDevices: { getUserMedia: (...a) => media.getUserMedia(...a) } };
+  const window = { speechSynthesis: speech, AudioContext: FakeAudioContext, webkitAudioContext: FakeAudioContext };
+
+  const sent = [];
+  const requests = [];
+  let voicePending = [];
+  const state = {
+    jarvis: [], needs: [], feed: [], jarvis_team: 'jarvis', now: 1,
+    teams: [
+      { id: 'A', name: 'Alpha', jarvis: false, launched: true, unread: 0, members: 1 },
+      { id: 'B', name: 'Beta', jarvis: false, launched: true, unread: 0, members: 1 },
+    ],
+  };
+  const okJson = v => Promise.resolve({ ok: true, json: async () => v });
+  const fetchMock = (url, opts = {}) => {
+    const u = String(url);
+    requests.push({ url: u, opts });
+    if (u.startsWith('/api/voice')) {
+      return new Promise(resolve => {
+        voicePending.push((payload, ok = true) => resolve({ ok, json: async () => payload }));
+      });
+    }
+    if (u === '/api/edit') return okJson({ok:true});
+    if (u.startsWith('/api/say')) {
+      sent.push({ url: u, body: JSON.parse(opts.body || '{}') });
+      return okJson({ ok: true, message: 'Skickat' });
+    }
+    if (u.startsWith('/api/state')) return okJson(state);
+    if (u.startsWith('/api/team')) return okJson({ messages: [], perms: [], members: [], name: 'Alpha' });
+    return okJson({ ok: true, message: 'Klart' });
+  };
+
+  const sandbox = {
+    matchMedia: () => ({ matches: reducedMotion }),
+    document: doc, window, navigator, speechSynthesis: speech, SpeechSynthesisUtterance: Utterance,
+    location: { search: '' }, history: { replaceState() {} }, localStorage: { getItem: key => key === 'conv' ? '1' : null, setItem() {} },
+    fetch: fetchMock, setTimeout: (fn) => { return 0; }, clearTimeout() {}, setInterval: () => 0, scrollTo() {},
+    CSS: { escape: s => s }, Blob, Float32Array, Int16Array, ArrayBuffer, DataView, Math, Date, JSON, Promise,
+    Error, String, Number, Object, Array, RegExp, console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  const exportTail = `\n;globalThis.__phone = {
+    get conv(){return conv}, get convGen(){return convGen}, get convOn(){return convOn}, set convOn(v){convOn=v},
+    get view(){return view}, set view(v){view=v}, get teamId(){return teamId}, set teamId(v){teamId=v},
+    get drafts(){return drafts}, get attached(){return attached}, get convStarting(){return convStarting},
+    searchList(q, state) { searchQ = q; S = state; return renderList(); },
+    select(m) { chooseMessage(m); }, bubbles, openChat, finishConv, stopConv, startConv, send, sendText, convCancelPending, convTarget
+  };`;
+  vm.runInContext(script + exportTail, sandbox);
+  return {
+    doc, phone: sandbox.__phone, sent, requests, state, media, tracks, speech, utterances,
+    get proc() { return proc; },
+    voicePending,
+    resolveVoice(payload, ok = true) { const f = voicePending.shift(); assert(f, 'expected a pending /api/voice request'); f(payload, ok); },
+    makeStream() {
+      const track = { stopped: false, stop() { this.stopped = true; } };
+      tracks.push(track);
+      return { getTracks: () => [track] };
+    },
+  };
+}
+
+const tick = () => new Promise(r => setImmediate(r));
+async function settle(n = 4) { for (let i = 0; i < n; i++) await tick(); }
+
+function feedChunk(env, seconds, level) {
+  const n = Math.round(16000 * seconds);
+  const arr = new Float32Array(n);
+  if (level) arr.fill(level);
+  env.proc.onaudioprocess({ inputBuffer: { getChannelData: () => arr } });
+}
+async function startUtterance(env, seconds = 0.2) {
+  // SPEECH threshold is 120 ms: two 100 ms loud chunks start an utterance.
+  feedChunk(env, 0.1, 0.1);
+  feedChunk(env, 0.1, 0.1);
+  await settle();
+}
+async function endUtterance(env) {
+  for (let i = 0; i < 5; i++) feedChunk(env, 0.2, 0); // > 700 ms pause triggers finishConv
+  await settle();
+}
+
+async function newConversation() {
+  const env = makeEnv();
+  env.media.getUserMedia = async () => env.makeStream();
+  await env.phone.openChat('A');
+  await settle();
+  env.phone.convOn = true;
+  await env.phone.startConv();
+  await settle();
+  assert(env.proc, 'conversation start created a processor');
+  return env;
+}
+
+// 1. Switching A -> B while Whisper is delayed must not send A's speech to B (stale session
+//    is cancelled on navigation), and the bound destination was A when the utterance began.
+{
+  const env = await newConversation();
+  env.phone.drafts['A'] = 'utkast A';
+  env.phone.attached['A'] = [{ name: 'fil.txt', path: '/tmp/fil.txt' }];
+  await startUtterance(env);
+  assert.equal(env.phone.conv.target, 'A', 'destination is bound when the utterance starts');
+  await endUtterance(env);
+  assert.equal(env.voicePending.length, 1, 'finishConv asked the PC to transcribe');
+  await env.phone.openChat('B');
+  await settle();
+  env.resolveVoice({ text: 'från A' });
+  await settle();
+  assert.equal(env.sent.length, 0, 'A -> B navigation cancelled the stale send (nothing sent to B)');
+  assert.equal(env.phone.drafts['A'], 'utkast A', 'conversation did not consume the draft');
+  assert.deepEqual(env.phone.attached['A'], [{ name: 'fil.txt', path: '/tmp/fil.txt' }]);
+
+  // A new utterance in B goes to B and still leaves drafts/attachments alone.
+  env.phone.drafts['B'] = 'utkast B';
+  env.phone.attached['B'] = [{ name: 'b.txt', path: '/tmp/b.txt' }];
+  await startUtterance(env);
+  assert.equal(env.phone.conv.target, 'B', 'the next utterance binds to the new chat');
+  await endUtterance(env);
+  assert.equal(env.voicePending.length, 1);
+  env.resolveVoice({ text: 'från B' });
+  await settle();
+  assert.equal(env.sent.length, 1);
+  assert.equal(env.sent[0].body.team, 'B');
+  assert.equal(env.sent[0].body.text, 'från B');
+  assert.equal(env.phone.drafts['B'], 'utkast B', 'voice send keeps the draft');
+  assert.deepEqual(env.phone.attached['B'], [{ name: 'b.txt', path: '/tmp/b.txt' }], 'voice send keeps attachments');
+  env.phone.stopConv();
+}
+
+// 2. Stopping conversation while Whisper is pending must drop the late result.
+{
+  const env = await newConversation();
+  await startUtterance(env);
+  await endUtterance(env);
+  assert.equal(env.voicePending.length, 1);
+  env.phone.stopConv();
+  env.resolveVoice({ text: 'sent svar' });
+  await settle();
+  assert.equal(env.sent.length, 0, 'stopping while awaiting transcription must not send');
+  assert.equal(env.phone.conv, null);
+}
+
+// 3. A pending getUserMedia permission prompt must not start a session after stop/navigation.
+{
+  const env = makeEnv();
+  let resolveMedia;
+  env.media.getUserMedia = () => new Promise(r => { resolveMedia = r; });
+  await env.phone.openChat('A');
+  env.phone.convOn = true;
+  const starting = env.phone.startConv();
+  await settle();
+  assert(env.phone.convStarting !== 0, 'startConv remembers the pending request');
+  env.phone.stopConv();
+  const stream = env.makeStream();
+  resolveMedia(stream);
+  await starting;
+  await settle();
+  assert.equal(env.phone.conv, null, 'cancelled getUserMedia must not create a session');
+  assert.equal(env.tracks[0].stopped, true, 'the late microphone stream is closed');
+  assert.equal(env.proc, null, 'no audio processor was built for the cancelled stream');
+}
+
+// 4. Navigation while getUserMedia is pending also cancels the late stream.
+{
+  const env = makeEnv();
+  let resolveMedia;
+  env.media.getUserMedia = () => new Promise(r => { resolveMedia = r; });
+  await env.phone.openChat('A');
+  env.phone.convOn = true;
+  const starting = env.phone.startConv();
+  await settle();
+  await env.phone.openChat('B');
+  const stream = env.makeStream();
+  resolveMedia(stream);
+  await starting;
+  await settle();
+  assert.equal(env.phone.conv, null, 'navigation cancelled the pending microphone request');
+  assert.equal(env.phone.convOn, false, 'cancelled permission request must turn the button off');
+  assert.equal(env.tracks[0].stopped, true, 'the late stream is stopped');
+}
+
+// 5. The typed send button still clears drafts/attachments (sendText is the voice-only path).
+{
+  const env = makeEnv();
+  await env.phone.openChat('A');
+  env.phone.drafts['A'] = 'skrivet';
+  env.phone.attached['A'] = [{ name: 'x', path: '/x' }];
+  await env.phone.send('A', 'skrivet');
+  assert.equal(env.sent.length, 1);
+  assert.equal(env.sent[0].body.text, 'skrivet');
+  assert.equal(env.phone.drafts['A'], '', 'typed send still consumes the draft');
+  assert.equal(env.phone.attached['A'].length, 0, 'typed send still consumes attachments');
+}
+
+// 6. A reload cannot resume a microphone stream from an earlier page.
+assert.equal(makeEnv().phone.convOn, false, 'a stale preference cannot show a live microphone');
+// 7. Search by display name keeps the original chat ID.
+{
+  const env = makeEnv();
+  const result = env.phone.searchList('Anton', env.state);
+  assert.match(result, /data-team="jarvis"[^>]*>[^]*>Anton<\/span>/, 'search by display name must keep the original chat ID');
+}
+
+// 8. A new chat enters once. A status refresh must not replay it.
+for (const reduced of [false, true]) {
+  const { doc, phone, state } = makeEnv(reduced);
+  await settle();
+  const main = doc.querySelector('#main');
+  const lookup = doc.querySelector;
+  doc.querySelector = s => s === '#thread' && !main.innerHTML.includes('id="thread"') ? null : lookup(s);
+  let arrivals = 0;
+  main.animate = () => { arrivals++; };
+  await phone.openChat('jarvis');
+  assert.equal(arrivals, reduced ? 0 : 1);
+  state.jarvis.push({ from: 'lead', text: 'Hej', at: Date.now() });
+  await phone.openChat('jarvis');
+  assert.equal(arrivals, reduced ? 0 : 1, 'same chat should stay still');
+}
+// 9. The landing page writes to Anton without selecting a team first.
+{
+  const { doc, phone, sent } = makeEnv();
+  await settle();
+  const landing = doc.querySelector('#main').innerHTML;
+  assert.ok(landing.includes('Prata med Anton') && landing.indexOf('Prata med Anton') < landing.indexOf('Alpha'));
+  await phone.send('jarvis', 'Vad händer?');
+  assert.equal(sent[0].body.text, 'Vad händer?');
+  assert.ok(!('team' in sent[0].body));
+  assert.equal(phone.view, 'chat');
+  assert.equal(phone.teamId, 'jarvis');
+}
+// 10. The hero uses the signed-in snapshot, with a usable path to the lead and to Anton.
+{
+  const { doc, phone, state } = makeEnv();
+  state.first_name = 'Alex<';
+  state.teams[0].phase = 'Analyserar';
+  await settle();
+  const landing = doc.querySelector('#main').innerHTML;
+  assert.match(landing, /Alex&lt;/);
+  assert.ok(landing.includes('data-team="A"'));
+  assert.equal(doc.querySelector('#glod').dataset.phase, 'Analyserar');
+  await phone.openChat('jarvis');
+  assert.equal(doc.querySelector('#glod').className, 'mini');
+  await phone.openChat('A');
+  assert.equal(doc.querySelector('#glod').hidden, true);
+}
+// 11. Replies from Anton render emphasis and lists while escaping HTML.
+{
+  const {phone} = makeEnv();
+  phone.teamId = 'jarvis';
+  const reply = phone.bubbles([{from:'Anton', text:'**Resultat**\n- Test <b>ok</b>', at:Date.now()}]);
+  assert.match(reply, /<strong>Resultat<\/strong>/);
+  assert.match(reply, /• Test &lt;b&gt;ok&lt;\/b&gt;/);
+  const own = phone.bubbles([{from:'user',text:'**Test**',at:Date.now()}]);
+  assert.ok(own.includes('**Test**'));
+}
+
+{
+  const {phone, sent, requests, doc} = makeEnv();
+  await settle();
+  await phone.openChat('jarvis');
+  const mine = {id:'owner', from:'user',text:'Före',at:10};
+  const reply = {id:'anton', from:'lead',text:'Två saker',at:11};
+  const markup = phone.bubbles([mine,reply]);
+  assert.match(markup,/Redigera/);
+  assert.match(markup,/Svara/);
+  assert.doesNotMatch(phone.bubbles([{...reply,text:'⚡ Hej'}]),/Snabbsvar|⚡/);
+  phone.drafts.jarvis = 'Mitt utkast';
+  phone.select(mine);
+  assert.equal(phone.drafts.jarvis,'Före');
+  await phone.send('jarvis','Efter');
+  assert.equal(phone.drafts.jarvis,'Mitt utkast');
+  assert.equal(sent.length,0);
+  assert.equal(JSON.parse(requests.find(r=>r.url==='/api/edit').opts.body).expected,'Före');
+  phone.select(reply);
+  assert.notEqual(doc.querySelector('#toast').className,'show','save toast covers the selected quote');
+  await phone.send('jarvis','Visa mig');
+  assert.equal(sent[0].body.text,'> Anton: Två saker\n\nVisa mig');
+}
+console.log('phone tests: 12 passed');

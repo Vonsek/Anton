@@ -1,0 +1,137 @@
+name: Jarvis
+options:
+  bundleIdPrefix: org.antonlocal
+  deploymentTarget:
+    iOS: "17.0"
+  developmentLanguage: sv
+  createIntermediateGroups: true
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    # CI passes MARKETING_VERSION from the VERSION file and CURRENT_PROJECT_VERSION = run number.
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+
+packages:
+  JarvisKit:
+    path: JarvisKit
+
+targets:
+  Jarvis:
+    type: application
+    platform: iOS
+    sources:
+      - path: App/Sources
+      - path: App/Resources
+      - path: Shared
+      - path: Inbox
+    dependencies:
+      - package: JarvisKit
+      - target: AntonShare
+        embed: true
+      - target: AntonStatus
+        embed: true
+    entitlements:
+      path: App/Jarvis.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.antonlocal.app, group.org.antonlocal.inbox]
+    settings:
+      base:
+        PRODUCT_NAME: Jarvis
+        PRODUCT_BUNDLE_IDENTIFIER: org.antonlocal.app
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_PREVIEWS: YES
+        CODE_SIGN_STYLE: Manual
+        DEVELOPMENT_TEAM: ""
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Anton
+        CFBundleDevelopmentRegion: sv
+        CFBundleLocalizations: [sv]
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        NSSupportsLiveActivities: true
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        UIAppFonts: [manrope.ttf, instrumentserif.ttf]
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiredDeviceCapabilities: [arm64]
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSMicrophoneUsageDescription: "Anton använder mikrofonen när du trycker på mikrofonknappen och pratar. Ljudet skickas bara till din egen dator."
+        NSLocalNetworkUsageDescription: "Anton ansluter till din egen dator för att visa chattar och skicka meddelanden."
+        NSCameraUsageDescription: "Kameran används bara för att skanna QR-koden som Anton visar på datorn."
+
+  AntonShare:
+    type: app-extension
+    platform: iOS
+    sources: [Share, Inbox]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.antonlocal.app.share
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        CODE_SIGN_STYLE: Manual
+    entitlements:
+      path: Share/Share.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.antonlocal.inbox]
+    info:
+      path: Share/Info.plist
+      properties:
+        CFBundleDisplayName: Anton
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsFileWithMaxCount: 1
+              NSExtensionActivationSupportsImageWithMaxCount: 1
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+
+  AntonStatus:
+    type: app-extension
+    platform: iOS
+    sources: [Widget, Shared]
+    dependencies:
+      - package: JarvisKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.antonlocal.app.status
+        TARGETED_DEVICE_FAMILY: "1"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        CODE_SIGN_STYLE: Manual
+    entitlements:
+      path: Widget/Status.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.antonlocal.app]
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Anton
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+
+schemes:
+  Jarvis:
+    build:
+      targets:
+        Jarvis: all
+    archive:
+      config: Release

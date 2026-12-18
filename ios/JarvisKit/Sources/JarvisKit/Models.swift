@@ -1,0 +1,363 @@
+import Foundation
+
+/// The sender name the desktop uses for the owner.
+public let ownerName = "user"
+
+/// Decoding is lenient on purpose: a field the desktop adds, drops or sends as null must not
+/// break the whole screen, so every field falls back to a sensible default.
+extension KeyedDecodingContainer {
+    func value<T: Decodable>(_ key: Key, _ fallback: T) -> T {
+        (try? decodeIfPresent(T.self, forKey: key)) ?? fallback
+    }
+}
+
+public enum JarvisJSON {
+    public static var decoder: JSONDecoder {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }
+
+    public static var encoder: JSONEncoder {
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys]
+        return e
+    }
+}
+
+/// One line in a chat: `{"from", "to", "text", "at"}`. The chat list preview has no `to`.
+public struct ChatLine: Decodable, Equatable, Hashable, Sendable {
+    public var id: String?
+    public var from: String
+    public var to: String?
+    public var text: String
+    /// Milliseconds since 1970 on the PC's clock.
+    public var at: Int64
+
+    public init(from: String, to: String? = nil, text: String, at: Int64) {
+        self.from = from
+        self.to = to
+        self.text = text
+        self.at = at
+    }
+
+    enum CodingKeys: String, CodingKey { case id, from, to, text, at }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id)
+        from = c.value(.from, "")
+        to = c.value(.to, nil as String?)
+        text = c.value(.text, "")
+        at = c.value(.at, 0)
+    }
+
+    public var isFromOwner: Bool { from == ownerName }
+}
+
+/// A tool call waiting for a yes or no: `perm_json` in mobile.rs.
+public struct Permission: Decodable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String
+    public var team: String
+    public var member: String
+    public var tool: String
+    public var detail: String
+    public var at: Int64
+
+    public init(id: String, team: String, member: String, tool: String, detail: String, at: Int64) {
+        self.id = id
+        self.team = team
+        self.member = member
+        self.tool = tool
+        self.detail = detail
+        self.at = at
+    }
+
+    enum CodingKeys: String, CodingKey { case id, team, member, tool, detail, at }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, "")
+        team = c.value(.team, "")
+        member = c.value(.member, "")
+        tool = c.value(.tool, "")
+        detail = c.value(.detail, "")
+        at = c.value(.at, 0)
+    }
+}
+
+/// Something that needs the owner: an approval, an agent that stopped, or an unread reply.
+public struct Need: Decodable, Equatable, Identifiable, Sendable {
+    public enum Kind: String, Sendable {
+        case approve, fix, reply, unknown
+    }
+
+    public var kind: Kind
+    public var team: String
+    public var teamName: String
+    public var permission: Permission?
+    public var member: String
+    public var memberName: String
+    public var from: String
+    public var detail: String
+    public var count: Int
+    public var at: Int64
+
+    public var id: String {
+        switch kind {
+        case .approve: return "approve-\(permission?.id ?? "")"
+        case .fix: return "fix-\(member)"
+        case .reply: return "reply-\(team)"
+        case .unknown: return "unknown-\(team)-\(at)"
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, team, teamName, perm, member, memberName, from, detail, count, at
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = Kind(rawValue: c.value(.kind, "")) ?? .unknown
+        permission = c.value(.perm, nil as Permission?)
+        team = c.value(.team, permission?.team ?? "")
+        teamName = c.value(.teamName, "")
+        member = c.value(.member, "")
+        memberName = c.value(.memberName, "")
+        from = c.value(.from, "")
+        detail = c.value(.detail, "")
+        count = c.value(.count, 0)
+        at = c.value(.at, 0)
+    }
+}
+
+/// One team in `/api/state`.
+public struct TeamSummary: Decodable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var launched: Bool
+    /// working, waiting, error, idle, paused or offline.
+    public var status: String
+    public var headline: String
+    public var working: Int
+    public var members: Int
+    public var unread: Int
+    /// This is the team behind the Jarvis chat.
+    public var isJarvis: Bool
+    public var activity: String?
+    public var phase: String?
+    public var last: ChatLine?
+    /// The lead is in the middle of a turn: show that it is thinking.
+    public var leadBusy: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, launched, status, headline, working, members, unread, jarvis, activity, phase, last, leadBusy
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, "")
+        name = c.value(.name, "")
+        launched = c.value(.launched, false)
+        status = c.value(.status, "offline")
+        headline = c.value(.headline, "")
+        working = c.value(.working, 0)
+        members = c.value(.members, 0)
+        unread = c.value(.unread, 0)
+        isJarvis = c.value(.jarvis, false)
+        activity = c.value(.activity, nil as String?)
+        phase = c.value(.phase, nil as String?)
+        last = c.value(.last, nil as ChatLine?)
+        leadBusy = c.value(.leadBusy, false)
+    }
+}
+
+public struct FeedItem: Decodable, Equatable, Sendable {
+    public var teamName: String
+    public var member: String
+    public var kind: String
+    public var text: String
+    public var at: Int64
+
+    enum CodingKeys: String, CodingKey { case teamName, member, kind, text, at }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        teamName = c.value(.teamName, "")
+        member = c.value(.member, "")
+        kind = c.value(.kind, "")
+        text = c.value(.text, "")
+        at = c.value(.at, 0)
+    }
+}
+
+/// `GET /api/state`: everything the chat list needs in one poll.
+public struct JarvisState: Decodable, Equatable, Sendable {
+    public var teams: [TeamSummary]
+    public var needs: [Need]
+    public var feed: [FeedItem]
+    /// The owner's chat with Jarvis.
+    public var jarvis: [ChatLine]
+    public var jarvisTeam: String?
+    public var firstName: String?
+    public var now: Int64
+
+    enum CodingKeys: String, CodingKey { case teams, needs, feed, jarvis, jarvisTeam, firstName, now }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        teams = c.value(.teams, [])
+        needs = c.value(.needs, [])
+        feed = c.value(.feed, [])
+        jarvis = c.value(.jarvis, [])
+        jarvisTeam = c.value(.jarvisTeam, nil as String?)
+        firstName = c.value(.firstName, nil as String?)
+        now = c.value(.now, 0)
+    }
+
+    public var jarvisSummary: TeamSummary? { teams.first(where: { $0.isJarvis }) }
+
+    public func team(_ id: String) -> TeamSummary? { teams.first(where: { $0.id == id }) }
+}
+
+public struct MemberInfo: Decodable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var isLead: Bool
+    public var status: String
+    public var activity: String
+    public var error: String?
+    public var model: String
+
+    enum CodingKeys: String, CodingKey { case id, name, lead, status, activity, error, model }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, "")
+        name = c.value(.name, "")
+        isLead = c.value(.lead, false)
+        status = c.value(.status, "offline")
+        activity = c.value(.activity, "")
+        error = c.value(.error, nil as String?)
+        model = c.value(.model, "")
+    }
+}
+
+public struct TaskItem: Decodable, Equatable, Sendable {
+    public var number: Int
+    public var title: String
+    public var status: String
+    public var who: String?
+
+    enum CodingKeys: String, CodingKey { case n, title, status, who }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        number = c.value(.n, 0)
+        title = c.value(.title, "")
+        status = c.value(.status, "")
+        who = c.value(.who, nil as String?)
+    }
+}
+
+public struct LogItem: Decodable, Equatable, Sendable {
+    public var member: String
+    public var kind: String
+    public var text: String
+    public var at: Int64
+
+    enum CodingKeys: String, CodingKey { case member, kind, text, at }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        member = c.value(.member, "")
+        kind = c.value(.kind, "")
+        text = c.value(.text, "")
+        at = c.value(.at, 0)
+    }
+}
+
+/// `GET /api/team?id=…`: one team's chat and pending approvals.
+public struct NamedRoadmap: Decodable, Equatable, Sendable {
+    public struct Step: Decodable, Equatable, Sendable {
+        public let team, title, status: String
+        public let testedRevision: String?
+        public let running: Bool?
+        public let number: Int
+        public let owner: String?
+    }
+    public struct Stage: Decodable, Equatable, Sendable {
+        public let title, acceptance: String
+        public let done: Int
+        public let tasks: [Step]
+    }
+    public let title: String
+    public let done, total: Int
+    public let milestones: [Stage]
+}
+
+public struct GoalProgress: Decodable, Equatable, Sendable {
+    public let total, done, working, planned, review: Int
+    public let percent: Int?
+}
+
+public struct TeamDetail: Decodable, Equatable, Sendable {
+    public var roadmap: NamedRoadmap?
+    public var roadmapError: Bool
+    public var goal: GoalProgress?
+    public var id: String
+    public var name: String
+    public var launched: Bool
+    public var status: String
+    public var headline: String
+    public var members: [MemberInfo]
+    public var messages: [ChatLine]
+    public var tasks: [TaskItem]
+    public var logs: [LogItem]
+    public var perms: [Permission]
+
+    enum CodingKeys: String, CodingKey { case id, name, launched, status, headline, members, messages, tasks, logs, perms, goal, roadmap, roadmapError = "roadmap_error" }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.value(.id, "")
+        name = c.value(.name, "")
+        launched = c.value(.launched, false)
+        status = c.value(.status, "offline")
+        headline = c.value(.headline, "")
+        members = c.value(.members, [])
+        messages = c.value(.messages, [])
+        roadmap = c.value(.roadmap, nil as NamedRoadmap?)
+        roadmapError = c.value(.roadmapError, false)
+        goal = c.value(.goal, nil as GoalProgress?)
+        tasks = c.value(.tasks, [])
+        logs = c.value(.logs, [])
+        perms = c.value(.perms, [])
+    }
+}
+
+/// `{"ok": true, "message": "…"}` from the POST actions.
+public struct ActionReply: Decodable, Equatable, Sendable {
+    public var ok: Bool
+    public var message: String
+
+    enum CodingKeys: String, CodingKey { case ok, message }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.value(.ok, false)
+        message = c.value(.message, "")
+    }
+}
+
+/// `{"text": "…"}` from the voice endpoint.
+public struct VoiceReply: Decodable, Equatable, Sendable {
+    public var text: String
+
+    enum CodingKeys: String, CodingKey { case text }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        text = c.value(.text, "")
+    }
+}

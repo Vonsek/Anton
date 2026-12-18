@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Anton</title>
+  <rect x="5" y="5" width="246" height="246" rx="56" fill="#090a0f" stroke="#32323f" stroke-width="2"/>
+  <path fill="#f7f6f5" d="M47 194 113 62H137L155 98 101 194Z"/>
+  <path fill="#ffad84" d="M119 194 167 116 209 194H167L155 170 143 194Z"/>
+</svg>

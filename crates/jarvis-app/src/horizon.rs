@@ -1,0 +1,322 @@
+//! Glöd. All sizes share a clock and two adjacent textures per egui context.
+//! Each pixel in the strip is an index into a 224-colour plasma ramp
+//! or one of 32 cool shadow colours inside the photon ring.
+use crate::{app::JarvisApp, motion, theme, voice::Phase};
+use egui::{Color32, ColorImage, Context, Id, Painter, Pos2, Rect, TextureHandle, TextureOptions, vec2};
+use std::sync::LazyLock;
+
+const WIDTH: usize = 480;
+const HEIGHT: usize = 384;
+const COUNT: usize = 160;
+static STRIP: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let img = image::load_from_memory(include_bytes!("../../../assets/glod.png"))
+        .expect("bundled Glöd strip must decode").into_luma8();
+    assert_eq!(img.dimensions(), (WIDTH as u32, (HEIGHT * COUNT) as u32));
+    img.into_raw()
+});
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Activity { Ready, Listen, Speak, Analyse, Recall, Think, Build, Test, Wait, Error }
+
+impl Activity {
+    fn from_tool(activity: &str) -> Self {
+        let lower = activity.to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
+        if has(&["test", "verifier", "kontroll", "check"]) { Self::Test }
+        else if has(&["bygg", "skriv", "ändra", "rediger", "patch", "implement", "build", "edit", "write"]) { Self::Build }
+        else if has(&["minne", "memory", "söker", "search", "hämtar"]) { Self::Recall }
+        else if has(&["analy", "läs", "read", "inspekt", "gransk", "undersök"]) { Self::Analyse }
+        else { Self::Think }
+    }
+
+    fn current(app: &mut JarvisApp) -> Self {
+        match app.services.voice.phase {
+            Phase::Listening(_) => return Self::Listen,
+            Phase::Transcribing => return Self::Analyse,
+            Phase::Idle => {}
+        }
+        if app.services.voice.speaker_active() { return Self::Speak; }
+        if app.snap.pending_total() > 0 { return Self::Wait; }
+        let teams = &app.snap.teams;
+        let active = app.snap.chats().filter(|t| t.launched)
+            .flat_map(|t| t.runtime.values().map(move |r| (t, r)))
+            .filter(|(_,r)| r.status.is_busy())
+            .max_by_key(|(t,r)| (t.id() == jarvis_core::assistant::ID, r.updated_at));
+        if let Some((_,r)) = active { return Self::from_tool(&r.activity); }
+        if teams.iter().any(|t| t.quick_answering) { return Self::Think; }
+        if app.snap.chats().any(|t| t.launched && t.count(jarvis_core::model::RunStatus::Error) > 0) { return Self::Error; }
+        Self::Ready
+    }
+
+    fn appearance(self) -> (&'static str, Color32, f32) {
+        let rgb = Color32::from_rgb;
+        match self {
+            Self::Ready => ("Redo", rgb(255,123,46), 1.0),
+            Self::Listen => ("Lyssnar", rgb(54,225,222), 1.15),
+            Self::Speak => ("Talar", rgb(255,138,169), 1.35),
+            Self::Analyse => ("Analyserar", rgb(99,171,255), 1.38),
+            Self::Recall => ("Söker", rgb(185,136,255), 1.25),
+            Self::Think => ("Tänker", rgb(148,130,255), 1.48),
+            Self::Build => ("Arbetar", rgb(255,88,37), 1.6),
+            Self::Test => ("Kontrollerar", rgb(53,233,148), 1.12),
+            Self::Wait => ("Väntar på dig", rgb(255,156,42), 0.62),
+            Self::Error => ("Fel", rgb(255,44,55), 0.52),
+        }
+    }
+}
+
+/// Use the same activity vocabulary on both paired clients.
+pub fn team_phase(team: &crate::state::TeamView, quick: bool) -> Option<&'static str> {
+    if quick { return Some(Activity::Think.appearance().0); }
+    if !team.launched { return None; }
+    team.runtime.values().filter(|r| r.status.is_busy()).max_by_key(|r| r.updated_at)
+        .map(|r| Activity::from_tool(&r.activity).appearance().0)
+}
+
+fn palette(tint: Color32) -> [Color32; 256] {
+    let base = Activity::Ready.appearance().1;
+    std::array::from_fn(|i| {
+        if i >= 224 {
+            let b = ((i - 224) * 4) as u8;
+            return Color32::from_rgb((0.71*b as f32) as u8, (0.88*b as f32) as u8, b);
+        }
+        let e = (i as f32 / 107.0).powi(2);
+        let light = |k: f32, channel: u8, initial: u8| {
+            let value = 255.0 * (1.0 - (-e*k).exp());
+            let shift = channel as f32 - initial as f32;
+            (value + shift*(1.0 - (-e*2.7).exp())/(1.0+e*0.49)).clamp(0.0,255.0) as u8
+        };
+        let r = light(2.67,tint.r(),base.r());
+        let g = light(0.852,tint.g(),base.g());
+        let b = light(0.34,tint.b(),base.b());
+        Color32::from_rgb(r,g,b)
+    })
+}
+
+fn frame(index: usize, tint: Color32, small: bool) -> ColorImage {
+    let lut = palette(tint);
+    let stride = if small { 4 } else { 1 };
+    let start = index * WIDTH * HEIGHT;
+    let src = &STRIP[start..start + WIDTH * HEIGHT];
+    // Disk light crosses the pupil, and cool pixels also occur in the outer mist.
+    // Opacity therefore depends on radius as well as the palette index.
+    let glow = lut.map(|c| Color32::from_rgba_premultiplied(
+        c.r(), c.g(), c.b(), c.r().max(c.g()).max(c.b())
+    ));
+    // Most pixels are just a palette lookup. Only visit the narrow transition
+    // annulus individually, using cached offsets for both source resolutions.
+    struct Mask {
+        pupil: Vec<(usize,usize)>,
+        edge: Vec<(usize,u8)>,
+    }
+    static MASKS: [std::sync::OnceLock<Mask>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    let mask = MASKS[usize::from(small)].get_or_init(|| {
+        let mut mask = Mask { pupil: Vec::new(), edge: Vec::new() };
+        for y in (0..HEIGHT).step_by(stride) {
+            for x in (0..WIDTH).step_by(stride) {
+                let radius = (x as f32 - WIDTH as f32/2.).hypot(y as f32 - HEIGHT as f32/2.);
+                let src = y*WIDTH+x;
+                let dst = (y/stride)*(WIDTH/stride)+x/stride;
+                if radius <= 84. { mask.pupil.push((src,dst)); }
+                else if radius < 96. { mask.edge.push((dst,((96.-radius)*21.25) as u8)); }
+            }
+        }
+        mask
+    });
+    let mut pixels = Vec::with_capacity(WIDTH * HEIGHT / (stride * stride));
+    if small {
+        for row in src.chunks_exact(WIDTH).step_by(stride) {
+            for &i in row.iter().step_by(stride) {
+                pixels.push(glow[i as usize]);
+            }
+        }
+    } else {
+        for &i in src {
+            pixels.push(glow[i as usize]);
+        }
+    }
+    for &(pos,dst) in &mask.pupil { pixels[dst] = lut[src[pos] as usize]; }
+    for &(dst,opacity) in &mask.edge {
+        let c = pixels[dst];
+        pixels[dst] = Color32::from_rgba_premultiplied(c.r(),c.g(),c.b(),c.a().max(opacity));
+    }
+    ColorImage::new([WIDTH/stride,HEIGHT/stride], pixels)
+}
+
+#[derive(Clone)]
+struct Animation {
+    handle: TextureHandle,
+    next: TextureHandle,
+    index: usize,
+    tint: Color32,
+    time: f64,
+    phase: f64,
+    scale: f32,
+}
+
+fn key() -> Id { Id::unique("anton-glod") }
+
+pub fn update(app: &mut JarvisApp, ctx: &Context) -> &'static str {
+    let activity = Activity::current(app);
+    let (label,target,speed) = activity.appearance();
+    let small = app.welcome.is_none();
+    let reduced = motion::reduced();
+    let now = ctx.input(|i| i.time);
+    let mut anim = ctx.data(|d| d.get_temp::<Animation>(key())).unwrap_or_else(|| Animation {
+        handle: ctx.load_texture("Glöd",frame(0,target,small),TextureOptions::LINEAR),
+        next: ctx.load_texture("Glöd +1",frame(1,target,small),TextureOptions::LINEAR),
+        time: now, phase: 0.0, index: 0, tint: target, scale: 1.0,
+    });
+    let dt = (now - anim.time).clamp(0.0,0.12);
+    anim.time = now;
+    anim.phase = if reduced { 0.0 } else { advance(anim.phase, speed, dt) };
+    let index = anim.phase as usize;
+    let tint = if reduced { target } else {
+        let diff = anim.tint.r().abs_diff(target.r()).max(anim.tint.g().abs_diff(target.g())).max(anim.tint.b().abs_diff(target.b()));
+        if diff < 7 { target } else { theme::mix(anim.tint,target,1.0-(-10.0*dt as f32).exp()) }
+    };
+    let refresh = tint != anim.tint || small != (anim.handle.resolution()[0] < WIDTH);
+    if index != anim.index || refresh {
+        if !refresh && index == (anim.index + 1) % COUNT {
+            std::mem::swap(&mut anim.handle, &mut anim.next);
+        } else {
+            anim.handle.set(frame(index,tint,small),TextureOptions::LINEAR);
+        }
+        anim.next.set(frame((index+1)%COUNT,tint,small),TextureOptions::LINEAR);
+        anim.index = index;
+        anim.tint = tint;
+    }
+    let level = match activity {
+        Activity::Listen => *app.services.voice.level.lock().unwrap(),
+        Activity::Speak => 0.35 + 0.22*(now*14.0).sin() as f32,
+        _ => 0.0,
+    };
+    anim.scale = if reduced { 1.0 } else { 1.0 + 0.012*(now*1.1).sin() as f32 + 0.095*level };
+    ctx.data_mut(|d| d.insert_temp(key(),anim));
+    label
+}
+
+fn advance(phase: f64, speed: f32, seconds: f64) -> f64 {
+    // Keep the original 24 source frames per second regardless of display rate.
+    (phase + 24.0 * f64::from(speed) * seconds) % COUNT as f64
+}
+
+pub fn paint(p: &Painter, center: Pos2, width: f32) {
+    let Some(anim) = p.ctx().data(|d| d.get_temp::<Animation>(key())) else { return };
+    let w = width*anim.scale;
+    let rect = Rect::from_center_size(center,vec2(w,w*0.8));
+    // Feather the outer glow into the actual surface, including daylight mode.
+    static GRIDS: [std::sync::OnceLock<egui::Mesh>; 4] = [const { std::sync::OnceLock::new() }; 4];
+    let dark = theme::is_dark();
+    let large = width > 200.;
+    let grid = &GRIDS[2 * usize::from(dark) + usize::from(large)];
+    let grid = grid.get_or_init(|| fade_grid(if large { 30 } else { 16 }, dark));
+    let weight = anim.phase.fract();
+    // Apply the fade mask once. The second layer contributes only additive
+    // light, so blending never darkens the centre or doubles the halo.
+    for (texture, additive) in [(anim.handle.id(),false), (anim.next.id(),true)] {
+        if additive && weight == 0.0 { break; }
+        let mut mesh = grid.clone();
+        mesh.texture_id = texture;
+        for vertex in &mut mesh.vertices {
+            vertex.pos = rect.min + rect.size() * vertex.uv.to_vec2();
+            let mask = vertex.color.a();
+            let next = (f64::from(mask) * weight).round() as u8;
+            let (light, alpha) = if additive { (next, 0) } else { (mask - next, mask) };
+            vertex.color = Color32::from_rgba_premultiplied(light, light, light, alpha);
+        }
+        p.add(mesh);
+    }
+}
+
+fn fade_grid(steps: u32, dark: bool) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    for y in 0..=steps {
+        for x in 0..=steps {
+            let uv = egui::pos2(x as f32/steps as f32,y as f32/steps as f32);
+            let d = uv - egui::pos2(0.5,0.5);
+            // The outermost vertices must be transparent on all four sides.
+            let distance = d.x.hypot(d.y*1.04);
+            let a = if dark {
+                ((0.49-distance)*5.8).clamp(0.,1.)
+            } else {
+                ((0.447-distance)*4.3).clamp(0.,1.)
+            };
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: uv, uv,
+                color: Color32::from_white_alpha((255.0*a*a*(3.0-2.0*a)) as u8),
+            });
+            if x>0 && y>0 {
+                let k = y*(steps+1)+x;
+                mesh.add_triangle(k-steps-2,k-steps-1,k);
+                mesh.add_triangle(k-steps-2,k,k-1);
+            }
+        }
+    }
+    mesh
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn glod_motion_preserves_speed_and_wraps_at_every_refresh_rate() {
+        for speed in [0.52,0.62,1.0,1.15,1.35,1.38,1.6] {
+            for hz in [60,120,240] {
+                let mut phase = 159.5;
+                for _ in 0..hz {
+                    phase = advance(phase,speed,1.0/f64::from(hz));
+                }
+                assert!((phase - (24.0*f64::from(speed)-0.5)).abs() < 1e-8);
+            }
+        }
+    }
+    #[test]
+    fn cached_glow_matches_radial_opacity_pixel_for_pixel() {
+        let tint = Activity::Ready.appearance().1;
+        let lut = palette(tint);
+        for small in [true,false] {
+            let stride = if small { 4 } else { 1 };
+            for index in [0,COUNT-1] {
+                let image = frame(index,tint,small);
+                for (n,pixel) in image.pixels().iter().enumerate() {
+                    let x = n % (WIDTH/stride) * stride;
+                    let y = n / (WIDTH/stride) * stride;
+                    let c = lut[STRIP[index*WIDTH*HEIGHT+y*WIDTH+x] as usize];
+                    let radius = (x as f32 - 240.).hypot(y as f32 - 192.);
+                    let core = ((96.-radius)*21.25).clamp(0.,255.) as u8;
+                    let alpha = core.max(c.r()).max(c.g()).max(c.b());
+                    assert_eq!(*pixel,Color32::from_rgba_premultiplied(c.r(),c.g(),c.b(),alpha));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glod_has_clear_surround_and_dark_opaque_center() {
+        for small in [false,true] {
+            let image = frame(0,Activity::Ready.appearance().1,small);
+            let w = if small { WIDTH/4 } else { WIDTH };
+            let h = if small { HEIGHT/4 } else { HEIGHT };
+            let pixels=image.pixels();
+            assert_eq!(pixels[0].a(),0);
+            assert!(pixels[h/2*w+w/2].a()>245);
+            let surround = pixels[w*(h/5)+w/2];
+            println!("halo pixel {surround:?}");
+            assert!(surround.a()<250);
+        }
+    }
+
+    #[test]
+    fn glod_motion_and_activity_colours() {
+        let idle = Activity::Ready.appearance().1;
+        let first = frame(0,idle,false);
+        let next = frame(1,idle,false);
+        let blue = frame(0,Activity::Analyse.appearance().1,false);
+        assert!(first.pixels().iter().zip(next.pixels()).filter(|(a,b)| *a != *b).count() > 10000);
+        assert!(first.pixels().iter().zip(blue.pixels()).any(|(a,b)| a.r()>170 && b.b()>b.r()));
+        assert_eq!(Activity::from_tool("Läser fil"), Activity::Analyse);
+        assert_eq!(Activity::from_tool("Skriver kod"), Activity::Build);
+        assert_eq!(Activity::from_tool("Kör tester"), Activity::Test);
+    }
+}

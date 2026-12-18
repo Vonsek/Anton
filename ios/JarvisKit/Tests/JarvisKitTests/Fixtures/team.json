@@ -1,0 +1,29 @@
+{
+  "id": "a1b2c3d4e5f6",
+  "name": "spelet",
+  "launched": true,
+  "status": "waiting",
+  "headline": "1 väntar på ditt OK",
+  "members": [
+    {"id": "m00000000001", "name": "lead", "lead": true, "status": "idle", "activity": "", "error": null, "model": "stor"},
+    {"id": "m00000000003", "name": "coder", "lead": false, "status": "waiting", "activity": "Vill köra terminalen", "error": null, "model": "snabb"},
+    {"id": "m00000000002", "name": "tester", "lead": false, "status": "error", "activity": "", "error": "Agenten svarade inte i tid. Försök igen.", "model": "snabb"}
+  ],
+  "messages": [
+    {"from": "user", "to": "lead", "text": "Gör vägarna bredare", "at": 1765899000000},
+    {"from": "lead", "to": "coder", "text": "Bredda vägarna i kartan", "at": 1765899100000},
+    {"from": "coder", "to": "lead", "text": "Klart, kör testerna", "at": 1765899800000},
+    {"from": "lead", "to": "user", "text": "Klart med kartan.\nVägarna är bredare nu.", "at": 1765900000000},
+    {"from": "user", "to": "coder", "text": "Kolla även broarna", "at": 1765900001000}
+  ],
+  "tasks": [
+    {"n": 1, "title": "Bredare vägar", "status": "done", "who": "coder"},
+    {"n": 2, "title": "Testa broarna", "status": "todo", "who": null}
+  ],
+  "logs": [
+    {"member": "coder", "kind": "tool", "text": "Bash: cargo test", "at": 1765900090000}
+  ],
+  "perms": [
+    {"id": "p00000000001", "team": "a1b2c3d4e5f6", "member": "coder", "tool": "terminalen", "detail": "cargo test --release", "at": 1765900100000}
+  ]
+}

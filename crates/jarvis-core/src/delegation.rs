@@ -1,0 +1,152 @@
+//! Project handoffs sent by Anton. Reports are addressed to the assistant's
+//! inbox. They never become owner-visible messages without a turn by Anton.
+use crate::assistant::{self, ID};
+use crate::model::*;
+use crate::store::Store;
+use crate::supervisor::{budget_state, Budget};
+use anyhow::{anyhow, ensure, Result};
+use rusqlite::params;
+
+pub const REQUEST: &str = "@anton";
+pub const RESULT: &str = "@result";
+const QUEUE: &str = "anton_start:";
+const OWNER_STOPPED: &str = "owner_stopped:";
+
+#[test]
+fn flash_only_anton_creates_neon_plan_and_review() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&tmp.path().join("test.db")).unwrap();
+    delegate(&mut store, "Coding", "Build the feature", Some(&["developer".into()])).unwrap();
+    let team = store.team_by_name("Coding").unwrap().unwrap();
+    let lead = store.lead(&team.id).unwrap();
+    assert_eq!(lead.provider, Provider::Antigravity);
+    assert!(lead.prompt.starts_with(crate::templates::NEON_GATE));
+    let developer = store.member_by_name(&team.id,"developer").unwrap().unwrap();
+    assert_eq!(developer.model, crate::adaptive::FLASH);
+    assert_eq!(store.member_by_name(&team.id,"reviewer").unwrap().unwrap().provider,Provider::Antigravity);
+    assert_eq!(store.pending_inbox(&lead.id).unwrap().len(),1);
+    assert!(store.pending_inbox(&developer.id).unwrap().is_empty());
+}
+
+pub fn start_key(id: &str) -> String {
+    format!("{QUEUE}{id}")
+}
+
+pub fn owner_stopped_key(id: &str) -> String {
+    format!("{OWNER_STOPPED}{id}")
+}
+
+pub fn is_owner_stopped(store: &Store, id: &str) -> bool {
+    store.get_meta(&owner_stopped_key(id)).as_deref() == Some("1")
+}
+
+pub fn set_owner_stopped(store: &Store, id: &str, stopped: bool) -> Result<()> {
+    store.set_meta(&owner_stopped_key(id), if stopped { "1" } else { "" })
+}
+
+pub fn requested_starts(store: &Store) -> Result<Vec<String>> {
+    if crate::monitor::anton_paused(store)? { return Ok(Vec::new()); }
+    let mut q = store.conn().prepare("SELECT value FROM meta WHERE key GLOB 'anton_start:*' AND value <> ''")?;
+    let rows = q.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn create(store: &mut Store, name: &str, roles: &[String]) -> Result<Team> {
+    ensure!((1..=5).contains(&roles.len()), "Välj en till fem specialister utöver ledaren");
+    ensure!(!name.is_empty() && name.chars().count() <= 60 && name.chars().all(|c| c.is_alphanumeric() || " -_".contains(c))
+        && !matches!(name.to_lowercase().as_str(), "anton" | "jarvis"), "Välj ett eget projektnamn");
+    for role in roles {
+        ensure!(!role.trim().is_empty() && role.chars().count() <= 80 && !role.contains(['\n','\r']), "Ange en kort roll per specialist");
+    }
+    let id = new_id();
+    let coding = roles.iter().any(|role| role.to_lowercase().split(|c: char| !c.is_alphanumeric())
+        .any(|word| matches!(word, "developer" | "coder" | "programmer" | "utvecklare" | "programmerare" | "kodare")));
+    let members = if coding {
+        let template = crate::templates::builtin_templates().into_iter()
+            .find(|t| t.id == "builtin-go-review").ok_or_else(|| anyhow!("Utvecklingsmallen saknas"))?;
+        let mut lead = Member::new(&id, "lead", true);
+        lead.provider = crate::adaptive::default_service(store);
+        let (model,effort) = crate::adaptive::ceiling(lead.provider);
+        lead.model = model.into();
+        lead.effort = effort;
+        lead.prompt = template.lead_prompt;
+        let provider = lead.provider;
+        let mut members = vec![lead];
+        for (i,m) in template.members.iter().enumerate() {
+            let mut agent = m.to_member(&id,i as i64+1).0;
+            if agent.name == "reviewer" {
+                agent.provider = provider;
+                agent.model = model.into();
+                agent.effort = effort;
+            }
+            members.push(agent);
+        }
+        members
+    } else {
+        let mut lead = assistant::new_agent(store, &id, "lead", true)?;
+        lead.prompt = "You coordinate this project. Carry out Anton's decisions. Assign work to specialists, verify the outcome and return one concrete result using report_to_anton for requests from @anton.".into();
+        let mut members = vec![lead];
+        for (i, role) in roles.iter().enumerate() {
+            let mut specialist = assistant::new_agent(store, &id, &format!("specialist-{}", i + 1), false)?;
+            specialist.position = i as i64 + 1;
+            specialist.prompt = format!("Specialty: {role}. Follow your lead's scope and report verified outcomes and blockers to the lead.");
+            members.push(specialist);
+        }
+        members
+    };
+    let base = store.path().parent().ok_or_else(|| anyhow!("Ingen datamapp"))?;
+    let dir = base.join("projects").join(&id);
+    std::fs::create_dir_all(&dir)?;
+    let team = Team {
+        id, name: name.into(), description: roles.join(", "), project_path: dir.to_string_lossy().into_owned(),
+        permission_mode: PermissionMode::Auto, isolate_plugins: false, created_at: now_ms(),
+    };
+    store.create_team(&team, &members)?;
+    store.set_meta(&format!("anton_managed:{}", team.id), "1")?;
+    Ok(team)
+}
+
+pub fn delegate(store: &mut Store, name: &str, text: &str, roles: Option<&[String]>) -> Result<String> {
+    ensure!(!text.trim().is_empty(), "Uppdraget är tomt");
+    ensure!(!crate::monitor::anton_paused(store)?, "Automatisk delegering är pausad");
+    let name = name.trim();
+    let prefs = crate::prefs::Prefs::load(store);
+    ensure!(budget_state(store, &prefs) != Budget::Out, "Månadsbudgeten är slut");
+    let team = match store.team_by_name(name)? {
+        Some(t) if t.id != ID => t,
+        None if roles.is_some() => create(store, name, roles.unwrap_or_default())?,
+        _ => anyhow::bail!("Okänt projekt. Använd list_teams."),
+    };
+    let msg = store.send_message(&team.id, REQUEST, "lead", text)?;
+    if is_owner_stopped(store, &team.id) {
+        return Ok(format!(
+            "Queued request {} for {}, but the owner stopped this team manually so it was not started. Tell the owner it is stopped.",
+            msg.id, team.name
+        ));
+    }
+    store.set_meta(&start_key(&team.id), &team.id)?;
+    Ok(format!("Queued request {} for {}. Wait for its report. Do not claim completion.", msg.id, team.name))
+}
+
+pub fn report(store: &Store, team: &str, sender: &str, request: &str, text: &str) -> Result<String> {
+    ensure!(!text.trim().is_empty() && text.chars().count() <= 3000, "Skriv en kort rapport");
+    ensure!(team != ID && store.lead(team)?.name == sender, "Endast projektets ledare får rapportera");
+    let me = store.member_by_name(ID, assistant::NAME)?.ok_or_else(|| anyhow!("Anton saknas"))?;
+    // Reserve the writer before reading the request. A concurrent supervisor
+    // commit would otherwise invalidate the snapshot before the inbox insert.
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(), rusqlite::TransactionBehavior::Immediate,
+    )?;
+    let project: String = tx.query_row(
+        "SELECT t.name FROM messages m JOIN teams t ON t.id=m.team_id
+         WHERE m.id=?1 AND m.team_id=?2 AND m.sender=?3 AND m.recipient=?4",
+        params![request, team, REQUEST, sender], |r| r.get(0))?;
+    let id = format!("result-{request}");
+    let body = format!("Project: {project}. Request: {request}.\n{text}");
+    let n = tx.execute("INSERT OR IGNORE INTO messages(id,team_id,sender,recipient,text,created_at)
+        VALUES(?1,?2,?3,?4,?5,?6)", params![id, ID, RESULT, assistant::NAME, body, now_ms()])?;
+    ensure!(n == 1, "Resultatet är redan skickat");
+    tx.execute("INSERT INTO inbox(message_id,member_id,delivered_at) VALUES(?1,?2,NULL)", params![id, me.id])?;
+    tx.commit()?;
+    Ok("Anton received the result. Do not send it to the owner separately.".into())
+}

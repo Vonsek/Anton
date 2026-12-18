@@ -1,0 +1,77 @@
+//! Test double for an agent CLI. Speaks Claude's stream-json.
+//! Behaviour is picked by the model name (`--model`):
+//!   echo  -> replies with the prompt's last line
+//!   fail  -> prints an error result and exits 1
+//!   slow  -> sleeps 30 s (for stop/interrupt tests)
+use std::io::Read;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let codex = args.get(1).map(String::as_str) == Some("exec");
+    let model = args
+        .iter()
+        .position(|a| a == "--model" || a == "-m")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_default();
+    let resumed = args.iter().any(|a| a == "--resume" || a == "resume");
+    let mut prompt = String::new();
+    let _ = std::io::stdin().read_to_string(&mut prompt);
+    let last = prompt
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("Act on") && !l.starts_with('['))
+        .last()
+        .unwrap_or("")
+        .to_string();
+    if codex {
+        let sid = if resumed { "resumed-thread" } else { "fake-thread" };
+        println!(r#"{{"type":"thread.started","thread_id":"{sid}"}}"#);
+        if model.ends_with("-unsupported") {
+            let err = serde_json::json!({
+                "type": "turn.failed",
+                "error": { "message": format!("The '{model}' model is not supported when using Codex with a ChatGPT account.") }
+            });
+            println!("{err}");
+            std::process::exit(1);
+        }
+        let text = if model.is_empty() {
+            format!("echo-default: {last}")
+        } else {
+            format!("echo-{model}: {last}")
+        };
+        let msg = serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":text}});
+        println!("{msg}");
+        println!(r#"{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tokens":5}}}}"#);
+        return;
+    }
+    let sid = if resumed { "resumed-session" } else { "fake-session" };
+    println!(r#"{{"type":"system","subtype":"init","session_id":"{sid}"}}"#);
+    match model.as_str() {
+        "overflow" if resumed => {
+            println!(r#"{{"type":"result","is_error":true,"result":"prompt is too long","usage":{{}}}}"#);
+            std::process::exit(1);
+        }
+        "fail" => {
+            println!(r#"{{"type":"result","is_error":true,"result":"model overloaded","usage":{{}}}}"#);
+            std::process::exit(1);
+        }
+        "overflow-on-resume" if resumed => {
+            println!(r#"{{"type":"result","is_error":true,"result":"maximum context length is 1048576 tokens, requested 1050343","usage":{{}}}}"#);
+            std::process::exit(1);
+        }
+        "overflow-always" => {
+            println!(r#"{{"type":"result","is_error":true,"result":"maximum context length is 1048576 tokens, requested 1050343","usage":{{}}}}"#);
+            std::process::exit(1);
+        }
+        "slow" => std::thread::sleep(std::time::Duration::from_secs(30)),
+        _ => {}
+    }
+    let tag = if model == "overflow-on-resume" && prompt.contains("[System handoff:") { " [handoff-ok]" } else { "" };
+    let reply = serde_json::json!({"type":"assistant","message":{"content":[
+        {"type":"tool_use","name":"Bash","input":{"command":"echo hi"}},
+        {"type":"text","text":format!("echo: {last}{tag}")}]}});
+    println!("{reply}");
+    let result = serde_json::json!({"type":"result","is_error":false,"result":format!("echo: {last}{tag}"),
+        "total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5}});
+    println!("{result}");
+}

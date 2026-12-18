@@ -1,0 +1,1648 @@
+//! Machine-wide resource allocator, local control loop, telemetry and Windows Job Objects.
+//!
+//! Zero model calls: every admission, back-off, pause and recovery decision runs locally in Rust.
+//! Integrates directly with the existing `Global\CargoBuildGuard` mutex (no second queue, no
+//! parent/child deadlocks) and touches ONLY Jarvis's own spawned child processes — never other
+//! programs' processes.
+
+use crate::model::now_ms;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+
+/// Maximum bounded, rotated history entries kept in memory.
+pub const MAX_HISTORY: usize = 256;
+
+/// Minimum free space on the data volume before heavy jobs (compile/test/archive) are blocked.
+pub const MIN_K_FREE_GB: f64 = 15.0;
+
+/// Named Windows mutex shared by cooperating local Cargo jobs.
+pub const CARGO_GUARD_MUTEX: &str = r"Global\CargoBuildGuard";
+
+/// CPU rate cap (%) applied to Jarvis's Job Object while "Pausa allt tungt" is active.
+pub const PAUSED_CPU_CAP_PCT: u32 = 20;
+
+/// How long an auto-promoted lease may stay unclaimed before expiring so it cannot leak a slot.
+pub const UNCLAIMED_LEASE_TTL_MS: i64 = 60_000;
+
+/// Owner-selectable resource modes. Default is `Balanced` (`Balanserat`); `Quiet` (`Tyst`) is
+/// explicitly chosen by the owner when they want a hard 45 % cap on Jarvis's own build/test work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceMode {
+    Quiet,
+    #[default]
+    Balanced,
+    Performance,
+}
+
+impl ResourceMode {
+    pub const ALL: [ResourceMode; 3] = [
+        ResourceMode::Quiet,
+        ResourceMode::Balanced,
+        ResourceMode::Performance,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResourceMode::Quiet => "quiet",
+            ResourceMode::Balanced => "balanced",
+            ResourceMode::Performance => "performance",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "quiet" | "tyst" => Some(ResourceMode::Quiet),
+            "balanced" | "balanserat" => Some(ResourceMode::Balanced),
+            "performance" | "prestanda" => Some(ResourceMode::Performance),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ResourceMode::Quiet => "Tyst",
+            ResourceMode::Balanced => "Balanserat",
+            ResourceMode::Performance => "Prestanda",
+        }
+    }
+
+    pub fn help(self) -> &'static str {
+        match self {
+            ResourceMode::Quiet => "Håller datorn sval och rapp: 1 tungt jobb, 2 lätta, reserverad chattplats, 2 byggtrådar, 2 testtrådar och max 45 % CPU + låg prioritet för Jarvis egna bygg- och testprocesser (aldrig spel eller andra program).",
+            ResourceMode::Balanced => "Standardläge: bra fart i bakgrunden utan att störa (1 tungt jobb, 4 lätta, 4 byggtrådar, 4 testtrådar, max 70 % CPU för Jarvis egna processer).",
+            ResourceMode::Performance => "Full kraft när du inte sitter vid datorn: upp till 2 tunga jobb, 6 byggtrådar och 4 testtrådar (max 90 % CPU för Jarvis egna processer).",
+        }
+    }
+
+    pub fn budget(self) -> ModeBudget {
+        match self {
+            ResourceMode::Quiet => ModeBudget {
+                max_heavy: 1,
+                max_light: 2,
+                reserved_chat: 1,
+                build_threads: 2,
+                test_threads: 2,
+                cpu_cap_pct: 45,
+            },
+            ResourceMode::Balanced => ModeBudget {
+                max_heavy: 1,
+                max_light: 4,
+                reserved_chat: 1,
+                build_threads: 4,
+                test_threads: 4,
+                cpu_cap_pct: 70,
+            },
+            ResourceMode::Performance => ModeBudget {
+                max_heavy: 2,
+                max_light: 6,
+                reserved_chat: 1,
+                build_threads: 6,
+                test_threads: 4,
+                cpu_cap_pct: 90,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeBudget {
+    pub max_heavy: usize,
+    pub max_light: usize,
+    /// Minimum chat slots guaranteed against heavy/light contention (chat turns are never refused).
+    pub reserved_chat: usize,
+    pub build_threads: u32,
+    pub test_threads: u32,
+    /// Hard CPU rate cap applied to Jarvis's Windows Job Object (1..=100).
+    pub cpu_cap_pct: u32,
+}
+
+/// All nine workload classes managed by the central resource queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobClass {
+    Chat,
+    NetworkWait,
+    Indexing,
+    LocalModel,
+    Whisper,
+    CompileLink,
+    Tests,
+    Browser,
+    Archiving,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotKind {
+    Chat,
+    Light,
+    Heavy,
+}
+
+impl JobClass {
+    pub const ALL: [JobClass; 9] = [
+        JobClass::Chat,
+        JobClass::NetworkWait,
+        JobClass::Indexing,
+        JobClass::LocalModel,
+        JobClass::Whisper,
+        JobClass::CompileLink,
+        JobClass::Tests,
+        JobClass::Browser,
+        JobClass::Archiving,
+    ];
+
+    pub fn slot_kind(self) -> SlotKind {
+        match self {
+            JobClass::Chat => SlotKind::Chat,
+            JobClass::NetworkWait | JobClass::Browser => SlotKind::Light,
+            JobClass::Indexing
+            | JobClass::LocalModel
+            | JobClass::Whisper
+            | JobClass::CompileLink
+            | JobClass::Tests
+            | JobClass::Archiving => SlotKind::Heavy,
+        }
+    }
+
+    pub fn uses_cargo_guard(self) -> bool {
+        matches!(self, JobClass::CompileLink | JobClass::Tests)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            JobClass::Chat => "Chatt",
+            JobClass::NetworkWait => "Nätverk",
+            JobClass::Indexing => "Indexering",
+            JobClass::LocalModel => "Lokal modell",
+            JobClass::Whisper => "Whisper",
+            JobClass::CompileLink => "Bygge",
+            JobClass::Tests => "Tester",
+            JobClass::Browser => "Webbläsare",
+            JobClass::Archiving => "Arkivering",
+        }
+    }
+}
+
+/// Machine telemetry measured locally without spawning PowerShell or calling models.
+/// Optional fields degrade cleanly to `None` ("saknar mätvärde") when a sensor is unavailable.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub taken_ms: i64,
+    pub total_cpu_pct: Option<f32>,
+    pub jarvis_cpu_pct: Option<f32>,
+    pub free_ram_mb: Option<u64>,
+    pub total_ram_mb: Option<u64>,
+    pub gpu_util_pct: Option<f32>,
+    pub vram_free_mb: Option<u64>,
+    pub vram_total_mb: Option<u64>,
+    pub disk_busy_pct: Option<f32>,
+    pub k_free_gb: Option<f64>,
+    pub c_free_gb: Option<f64>,
+    pub queue_wait_ms: u64,
+    pub ui_latency_ms: Option<u32>,
+    /// Reliable CPU temperature only; `None` when no trustworthy unprivileged sensor exists.
+    pub cpu_temp_c: Option<f32>,
+    /// Reliable GPU temperature only (e.g. NVIDIA NVML/smi); `None` when unavailable.
+    pub gpu_temp_c: Option<f32>,
+    pub game_lock_active: bool,
+    pub owner_active: bool,
+    /// True when another shell holds `Global\CargoBuildGuard` (e.g. `cargo-guard.ps1`).
+    pub external_cargo_guard_held: bool,
+}
+
+/// Formats an optional temperature sensor in plain Swedish. Never invents values.
+pub fn format_temp(temp_c: Option<f32>) -> String {
+    match temp_c {
+        Some(t) if t.is_finite() && (5.0..=125.0).contains(&t) => format!("{t:.0} °C"),
+        _ => "saknar mätvärde".into(),
+    }
+}
+
+/// Back-off pressure level in strict order:
+/// `Normal` -> `Elevated` (stop new heavy) -> `High` (lower parallelism) -> `Critical` (pause heavy at safe points).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PressureLevel {
+    #[default]
+    Normal,
+    Elevated,
+    High,
+    Critical,
+}
+
+impl PressureLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            PressureLevel::Normal => "Lugnt",
+            PressureLevel::Elevated => "Hög last (inga nya tunga jobb)",
+            PressureLevel::High => "Tryck (sänkt parallellitet)",
+            PressureLevel::Critical => "Överbelastat (pausar tunga jobb)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRequest {
+    pub id: String,
+    pub team: String,
+    pub member: String,
+    pub class: JobClass,
+    pub label: String,
+    pub requested_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobLease {
+    pub id: String,
+    pub team: String,
+    pub member: String,
+    pub class: JobClass,
+    pub label: String,
+    pub granted_at_ms: i64,
+    pub build_threads: u32,
+    pub test_threads: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcquireOutcome {
+    Granted(JobLease),
+    Queued { id: String, position: usize, reason: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub at_ms: i64,
+    pub kind: String,
+    pub detail: String,
+    pub pressure: PressureLevel,
+    pub active_heavy: usize,
+    pub queued: usize,
+}
+
+/// Current snapshot exposed to desktop UI, phone API and status checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceStatus {
+    pub mode: ResourceMode,
+    pub paused_heavy: bool,
+    pub pressure: PressureLevel,
+    pub admit_heavy: bool,
+    pub pause_heavy_requested: bool,
+    pub effective_build_threads: u32,
+    pub effective_test_threads: u32,
+    pub reason: String,
+    pub active: Vec<JobLease>,
+    pub queued: Vec<JobRequest>,
+    pub telemetry: TelemetrySnapshot,
+    pub job_object_active: bool,
+    pub cpu_temp_label: String,
+    pub gpu_temp_label: String,
+    pub history_len: usize,
+}
+
+/// Central local resource allocator and control loop (zero model calls).
+pub struct ResourceAllocator {
+    mode: ResourceMode,
+    paused_heavy: bool,
+    pressure: PressureLevel,
+    calm_streak: u8,
+    reason: String,
+    effective_build_threads: u32,
+    effective_test_threads: u32,
+    active: HashMap<String, JobLease>,
+    /// Leases auto-promoted from the queue -> `promoted_at_ms`; expire after `UNCLAIMED_LEASE_TTL_MS`.
+    unclaimed: HashMap<String, i64>,
+    queued: VecDeque<JobRequest>,
+    telemetry: TelemetrySnapshot,
+    history: VecDeque<HistoryEntry>,
+    next_seq: u64,
+    job_object_active: bool,
+}
+
+impl Default for ResourceAllocator {
+    fn default() -> Self {
+        Self::new(ResourceMode::default())
+    }
+}
+
+impl ResourceAllocator {
+    pub fn new(mode: ResourceMode) -> Self {
+        let b = mode.budget();
+        Self {
+            mode,
+            paused_heavy: false,
+            pressure: PressureLevel::Normal,
+            calm_streak: 0,
+            reason: "Allt lugnt".into(),
+            effective_build_threads: b.build_threads,
+            effective_test_threads: b.test_threads,
+            active: HashMap::new(),
+            unclaimed: HashMap::new(),
+            queued: VecDeque::new(),
+            telemetry: TelemetrySnapshot::default(),
+            history: VecDeque::with_capacity(MAX_HISTORY),
+            next_seq: 1,
+            job_object_active: false,
+        }
+    }
+
+    pub fn mode(&self) -> ResourceMode {
+        self.mode
+    }
+
+    pub fn set_mode(&mut self, mode: ResourceMode) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.recompute_threads();
+        self.record("mode", format!("Läge ändrat till {}", mode.label()), now_ms());
+    }
+
+    pub fn set_job_object_active(&mut self, active: bool) {
+        self.job_object_active = active;
+    }
+
+    /// Owner button: "Pausa allt tungt". Blocks new heavy jobs, drops build/test threads to 1/1,
+    /// and signals safe-point throttling.
+    pub fn pause_heavy(&mut self) {
+        self.paused_heavy = true;
+        self.recompute_threads();
+        self.reason = "Pausad av dig".into();
+        self.record("pause", "Pausa allt tungt aktiverat".into(), now_ms());
+    }
+
+    /// Owner button: "Återuppta". Re-enables heavy work, restores mode threads, and drains queued jobs.
+    pub fn resume_heavy(&mut self, now: i64) -> Vec<JobLease> {
+        self.paused_heavy = false;
+        self.recompute_threads();
+        if self.pressure == PressureLevel::Normal {
+            self.reason = "Allt lugnt".into();
+        }
+        self.record("resume", "Tungt arbete återupptaget".into(), now);
+        let mut promoted = self.expire_unclaimed(now);
+        promoted.extend(self.drain_queue(now));
+        promoted
+    }
+
+    pub fn is_heavy_paused(&self) -> bool {
+        self.paused_heavy || self.pressure == PressureLevel::Critical || self.telemetry.game_lock_active
+    }
+
+    pub fn admit_heavy(&self) -> bool {
+        !self.paused_heavy
+            && self.pressure == PressureLevel::Normal
+            && !self.telemetry.game_lock_active
+            && self.telemetry.k_free_gb.map(|g| g >= MIN_K_FREE_GB).unwrap_or(true)
+    }
+
+    pub fn effective_build_threads(&self) -> u32 {
+        self.effective_build_threads
+    }
+
+    pub fn effective_test_threads(&self) -> u32 {
+        self.effective_test_threads
+    }
+
+    /// Environment variables to attach to a child process spawned under a granted lease.
+    /// Prevents nested shells from spawning unbounded threads or deadlocking on `Global\CargoBuildGuard`.
+    pub fn child_env(&self, lease: Option<&JobLease>) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("CARGO_BUILD_JOBS".into(), self.effective_build_threads.to_string()),
+            ("RUST_TEST_THREADS".into(), self.effective_test_threads.to_string()),
+            ("JARVIS_RESOURCE_MODE".into(), self.mode.as_str().into()),
+        ];
+        if let Some(l) = lease {
+            env.push(("JARVIS_RESOURCE_LEASE".into(), l.id.clone()));
+        }
+        env
+    }
+
+    /// Feeds a fresh telemetry sample into the local control loop (zero model calls) and drains
+    /// queued requests that can now run.
+    pub fn update_telemetry(&mut self, mut snap: TelemetrySnapshot) -> Vec<JobLease> {
+        let now = if snap.taken_ms > 0 { snap.taken_ms } else { now_ms() };
+        snap.taken_ms = now;
+        let mut expired_promoted = self.expire_unclaimed(now);
+        snap.queue_wait_ms = self
+            .queued
+            .iter()
+            .map(|q| (now - q.requested_at_ms).max(0) as u64)
+            .max()
+            .unwrap_or(0);
+
+        let (raw_level, raw_reason) = self.evaluate_pressure(&snap);
+        let prev = self.pressure;
+        if raw_level >= self.pressure {
+            self.pressure = raw_level;
+            self.calm_streak = 0;
+            self.reason = raw_reason;
+        } else {
+            // Hysteresis: step down only after 2 consecutive calmer samples so we never thrash.
+            self.calm_streak = self.calm_streak.saturating_add(1);
+            if self.calm_streak >= 2 {
+                self.pressure = match self.pressure {
+                    PressureLevel::Critical => raw_level.max(PressureLevel::High),
+                    PressureLevel::High => raw_level.max(PressureLevel::Elevated),
+                    PressureLevel::Elevated => raw_level,
+                    PressureLevel::Normal => PressureLevel::Normal,
+                };
+                self.calm_streak = 0;
+                self.reason = if self.pressure == PressureLevel::Normal && !self.paused_heavy {
+                    "Allt lugnt".into()
+                } else {
+                    raw_reason
+                };
+            }
+        }
+        if self.paused_heavy {
+            self.reason = "Pausad av dig".into();
+        }
+        self.telemetry = snap;
+        self.recompute_threads();
+        if self.pressure != prev {
+            self.record(
+                "pressure",
+                format!("{} -> {} ({})", prev.label(), self.pressure.label(), self.reason),
+                now,
+            );
+        }
+        expired_promoted.extend(self.drain_queue(now));
+        expired_promoted
+    }
+
+    fn evaluate_pressure(&self, s: &TelemetrySnapshot) -> (PressureLevel, String) {
+        if s.game_lock_active {
+            return (PressureLevel::Critical, "Spellåset är aktivt".into());
+        }
+        if let Some(k) = s.k_free_gb {
+            if k < MIN_K_FREE_GB {
+                return (PressureLevel::Critical, format!("Lite plats på datadisken ({k:.1} GB ledigt)"));
+            }
+        }
+        let cpu = s.total_cpu_pct;
+        let free_ram = s.free_ram_mb;
+        let gpu = s.gpu_util_pct;
+        let ui_ms = s.ui_latency_ms;
+        let gpu_temp = s.gpu_temp_c;
+        let cpu_temp = s.cpu_temp_c;
+
+        // Step 3: Critical -> pause heavy at safe points.
+        if cpu.is_some_and(|c| c >= 94.0)
+            || free_ram.is_some_and(|r| r < 2048)
+            || ui_ms.is_some_and(|u| u >= 180)
+            || gpu_temp.is_some_and(|t| t >= 88.0)
+            || cpu_temp.is_some_and(|t| t >= 92.0)
+        {
+            return (PressureLevel::Critical, "Datorn är tungt belastad".into());
+        }
+        // Step 2: High -> lower build/test parallelism.
+        if cpu.is_some_and(|c| c >= 85.0)
+            || free_ram.is_some_and(|r| r < 3072)
+            || gpu.is_some_and(|g| g >= 92.0)
+            || ui_ms.is_some_and(|u| u >= 110)
+            || gpu_temp.is_some_and(|t| t >= 82.0)
+        {
+            return (PressureLevel::High, "Hög belastning, sänker parallellitet".into());
+        }
+        // Step 1: Elevated -> stop new heavy starts.
+        let owner_quiet = self.mode == ResourceMode::Quiet && s.owner_active && cpu.is_some_and(|c| c >= 55.0);
+        if cpu.is_some_and(|c| c >= 75.0)
+            || free_ram.is_some_and(|r| r < 4096)
+            || gpu.is_some_and(|g| g >= 85.0)
+            || ui_ms.is_some_and(|u| u >= 70)
+            || owner_quiet
+        {
+            let why = if owner_quiet {
+                "Du använder datorn i Tyst läge"
+            } else {
+                "Väntar in lägre belastning"
+            };
+            return (PressureLevel::Elevated, why.into());
+        }
+        (PressureLevel::Normal, "Allt lugnt".into())
+    }
+
+    fn recompute_threads(&mut self) {
+        if self.paused_heavy {
+            self.effective_build_threads = 1;
+            self.effective_test_threads = 1;
+            return;
+        }
+        let b = self.mode.budget();
+        let (bt, tt) = match self.pressure {
+            PressureLevel::Normal | PressureLevel::Elevated => (b.build_threads, b.test_threads),
+            PressureLevel::High => ((b.build_threads / 2).max(1), (b.test_threads / 2).max(1)),
+            PressureLevel::Critical => (1, 1),
+        };
+        self.effective_build_threads = bt;
+        self.effective_test_threads = tt;
+    }
+
+    fn active_count(&self, kind: SlotKind) -> usize {
+        self.active.values().filter(|l| l.class.slot_kind() == kind).count()
+    }
+
+    fn heavy_occupied(&self) -> usize {
+        let local = self.active_count(SlotKind::Heavy);
+        // External `cargo-guard.ps1` holder counts as occupying a heavy slot unless we already hold
+        // a local cargo-guarded heavy job.
+        let local_cargo = self.active.values().any(|l| l.class.uses_cargo_guard());
+        let ext = usize::from(self.telemetry.external_cargo_guard_held && !local_cargo);
+        local + ext
+    }
+
+    fn can_admit(&self, class: JobClass) -> Result<(), String> {
+        let b = self.mode.budget();
+        match class.slot_kind() {
+            SlotKind::Chat => {
+                // Reserved chat is a guaranteed minimum, never a cap: lead turns and quick answers
+                // across all teams are never refused or queued.
+                Ok(())
+            }
+            SlotKind::Light => {
+                if self.active_count(SlotKind::Light) < b.max_light {
+                    Ok(())
+                } else {
+                    Err(format!("Max {} lätta jobb i {} läge", b.max_light, self.mode.label()))
+                }
+            }
+            SlotKind::Heavy => {
+                if self.paused_heavy {
+                    return Err("Tungt arbete är pausat".into());
+                }
+                if self.telemetry.game_lock_active {
+                    return Err("Spellåset är aktivt".into());
+                }
+                if let Some(k) = self.telemetry.k_free_gb {
+                    if k < MIN_K_FREE_GB {
+                        return Err(format!("Minst {MIN_K_FREE_GB:.0} GB krävs på datadisken ({k:.1} GB ledigt)"));
+                    }
+                }
+                if self.pressure != PressureLevel::Normal {
+                    return Err(self.reason.clone());
+                }
+                if self.heavy_occupied() >= b.max_heavy {
+                    return Err(if self.telemetry.external_cargo_guard_held {
+                        "Väntar på externt Cargo-bygge (CargoBuildGuard)".into()
+                    } else {
+                        format!("Max {} tunga jobb samtidigt i {} läge", b.max_heavy, self.mode.label())
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Expires auto-promoted leases that were never claimed within `UNCLAIMED_LEASE_TTL_MS`,
+    /// returning any newly promoted leases that take their freed slots.
+    pub fn expire_unclaimed(&mut self, now: i64) -> Vec<JobLease> {
+        let stale: Vec<String> = self
+            .unclaimed
+            .iter()
+            .filter_map(|(id, promoted_at)| {
+                (now.saturating_sub(*promoted_at) >= UNCLAIMED_LEASE_TTL_MS).then(|| id.clone())
+            })
+            .collect();
+        if stale.is_empty() {
+            return Vec::new();
+        }
+        for id in stale {
+            self.unclaimed.remove(&id);
+            if let Some(old) = self.active.remove(&id) {
+                self.record(
+                    "expire",
+                    format!("Oanvänd plats löpte ut för {} ({})", old.class.label(), old.team),
+                    now,
+                );
+            }
+        }
+        self.drain_queue(now)
+    }
+
+    /// Grants an immediate non-blocking lease for an agent model turn (`Chat` or `NetworkWait`)
+    /// so model turns and quick answers are tracked in `active` but never wait on the queue.
+    pub fn acquire_turn(
+        &mut self,
+        team: impl Into<String>,
+        member: impl Into<String>,
+        class: JobClass,
+        label: impl Into<String>,
+        now: i64,
+    ) -> JobLease {
+        debug_assert!(
+            matches!(class, JobClass::Chat | JobClass::NetworkWait),
+            "acquire_turn is only for non-heavy model turns"
+        );
+        self.expire_unclaimed(now);
+        let id = format!("job-{}", self.next_seq);
+        self.next_seq += 1;
+        let req = JobRequest {
+            id,
+            team: team.into(),
+            member: member.into(),
+            class,
+            label: label.into(),
+            requested_at_ms: now,
+        };
+        self.grant(req, now, true)
+    }
+
+    /// Polling-safe acquisition for queued heavy/light work:
+    /// - Expires stale unclaimed leases first.
+    /// - Claims an unclaimed promoted lease for `(team, member, class)` if `drain_queue` already
+    ///   promoted it.
+    /// - Reuses an existing queued entry for `(team, member, class)` instead of pushing duplicates.
+    /// - Otherwise requests a new lease immediately or queues it.
+    pub fn claim_or_request(
+        &mut self,
+        team: &str,
+        member: &str,
+        class: JobClass,
+        label: &str,
+        now: i64,
+    ) -> AcquireOutcome {
+        self.expire_unclaimed(now);
+        if let Some(id) = self
+            .active
+            .values()
+            .find(|l| l.team == team && l.member == member && l.class == class && self.unclaimed.contains_key(&l.id))
+            .map(|l| l.id.clone())
+        {
+            self.unclaimed.remove(&id);
+            let lease = self.active.get_mut(&id).unwrap();
+            lease.label = label.to_string();
+            lease.build_threads = self.effective_build_threads;
+            lease.test_threads = self.effective_test_threads;
+            return AcquireOutcome::Granted(lease.clone());
+        }
+        if let Some(pos) = self
+            .queued
+            .iter()
+            .position(|q| q.team == team && q.member == member && q.class == class)
+        {
+            self.queued[pos].label = label.to_string();
+            match self.can_admit(class) {
+                Ok(()) => {
+                    let req = self.queued.remove(pos).unwrap();
+                    let lease = self.grant(req, now, true);
+                    return AcquireOutcome::Granted(lease);
+                }
+                Err(reason) => {
+                    let id = self.queued[pos].id.clone();
+                    return AcquireOutcome::Queued { id, position: pos + 1, reason };
+                }
+            }
+        }
+        self.request(team, member, class, label, now)
+    }
+
+    /// Requests a slot for a team/member workload. Grants immediately if within budget, else queues.
+    pub fn request(
+        &mut self,
+        team: impl Into<String>,
+        member: impl Into<String>,
+        class: JobClass,
+        label: impl Into<String>,
+        now: i64,
+    ) -> AcquireOutcome {
+        self.expire_unclaimed(now);
+        let id = format!("job-{}", self.next_seq);
+        self.next_seq += 1;
+        let req = JobRequest {
+            id: id.clone(),
+            team: team.into(),
+            member: member.into(),
+            class,
+            label: label.into(),
+            requested_at_ms: now,
+        };
+        match self.can_admit(class) {
+            Ok(()) => {
+                let lease = self.grant(req, now, true);
+                AcquireOutcome::Granted(lease)
+            }
+            Err(reason) => {
+                self.queued.push_back(req);
+                let pos = self.queued.len();
+                self.record("queue", format!("Köad ({}) — {}", class.label(), reason), now);
+                AcquireOutcome::Queued { id, position: pos, reason }
+            }
+        }
+    }
+
+    fn grant(&mut self, req: JobRequest, now: i64, claimed: bool) -> JobLease {
+        let lease = JobLease {
+            id: req.id.clone(),
+            team: req.team,
+            member: req.member,
+            class: req.class,
+            label: req.label,
+            granted_at_ms: now,
+            build_threads: self.effective_build_threads,
+            test_threads: self.effective_test_threads,
+        };
+        self.active.insert(lease.id.clone(), lease.clone());
+        if !claimed {
+            self.unclaimed.insert(lease.id.clone(), now);
+        }
+        self.record("grant", format!("Startade {} ({})", lease.class.label(), lease.team), now);
+        lease
+    }
+
+    /// Releases an active lease (or cancels a queued request) and promotes queued work that fits.
+    pub fn release(&mut self, id: &str, now: i64) -> Vec<JobLease> {
+        self.unclaimed.remove(id);
+        if let Some(old) = self.active.remove(id) {
+            self.record("release", format!("Klar med {} ({})", old.class.label(), old.team), now);
+        } else if let Some(pos) = self.queued.iter().position(|q| q.id == id) {
+            self.queued.remove(pos);
+            self.record("cancel", format!("Avbröt köat jobb {id}"), now);
+        }
+        let mut promoted = self.expire_unclaimed(now);
+        promoted.extend(self.drain_queue(now));
+        promoted
+    }
+
+    /// Releases every active/queued job belonging to one member (for "Stoppa agent").
+    pub fn release_member(&mut self, team: &str, member: &str, now: i64) -> Vec<JobLease> {
+        let ids: Vec<String> = self
+            .active
+            .values()
+            .filter(|l| l.team == team && l.member == member)
+            .map(|l| l.id.clone())
+            .collect();
+        for id in ids {
+            self.unclaimed.remove(&id);
+            self.active.remove(&id);
+        }
+        self.queued.retain(|q| !(q.team == team && q.member == member));
+        self.record("stop_agent", format!("Stoppade agent {member} i {team}"), now);
+        self.drain_queue(now)
+    }
+
+    /// Releases every active/queued job belonging to a stopped team.
+    pub fn release_team(&mut self, team: &str, now: i64) -> Vec<JobLease> {
+        let ids: Vec<String> = self
+            .active
+            .values()
+            .filter(|l| l.team == team)
+            .map(|l| l.id.clone())
+            .collect();
+        for id in ids {
+            self.unclaimed.remove(&id);
+            self.active.remove(&id);
+        }
+        self.queued.retain(|q| q.team != team);
+        self.drain_queue(now)
+    }
+
+    /// Promotes queued jobs in priority order (Chat > Light > Heavy), FIFO within each class.
+    fn drain_queue(&mut self, now: i64) -> Vec<JobLease> {
+        let mut granted = Vec::new();
+        for target_kind in [SlotKind::Chat, SlotKind::Light, SlotKind::Heavy] {
+            let mut i = 0;
+            while i < self.queued.len() {
+                if self.queued[i].class.slot_kind() == target_kind && self.can_admit(self.queued[i].class).is_ok() {
+                    let req = self.queued.remove(i).unwrap();
+                    granted.push(self.grant(req, now, false));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        granted
+    }
+
+    fn record(&mut self, kind: &str, detail: String, at_ms: i64) {
+        if self.history.len() >= MAX_HISTORY {
+            self.history.pop_front();
+        }
+        self.history.push_back(HistoryEntry {
+            at_ms,
+            kind: kind.to_string(),
+            detail,
+            pressure: self.pressure,
+            active_heavy: self.active_count(SlotKind::Heavy),
+            queued: self.queued.len(),
+        });
+    }
+
+    pub fn history(&self) -> &VecDeque<HistoryEntry> {
+        &self.history
+    }
+
+    pub fn status(&self) -> ResourceStatus {
+        let mut active: Vec<JobLease> = self.active.values().cloned().collect();
+        active.sort_by_key(|a| a.granted_at_ms);
+        ResourceStatus {
+            mode: self.mode,
+            paused_heavy: self.paused_heavy,
+            pressure: self.pressure,
+            admit_heavy: self.admit_heavy(),
+            pause_heavy_requested: self.is_heavy_paused(),
+            effective_build_threads: self.effective_build_threads,
+            effective_test_threads: self.effective_test_threads,
+            reason: self.reason.clone(),
+            active,
+            queued: self.queued.iter().cloned().collect(),
+            telemetry: self.telemetry.clone(),
+            job_object_active: self.job_object_active,
+            cpu_temp_label: format_temp(self.telemetry.cpu_temp_c),
+            gpu_temp_label: format_temp(self.telemetry.gpu_temp_c),
+            history_len: self.history.len(),
+        }
+    }
+}
+
+// ---------- Telemetry source trait + Windows implementation ----------
+
+pub trait TelemetrySource: Send {
+    fn sample(&mut self, game_lock_path: Option<&std::path::Path>, job: Option<&ProcessJob>) -> TelemetrySnapshot;
+}
+
+/// Real Windows telemetry reader using `windows-sys` (zero PowerShell, zero new crates).
+pub struct WindowsTelemetry {
+    #[cfg(windows)]
+    prev_sys: Option<(u64, u64, u64)>,
+    #[cfg(windows)]
+    prev_job: Option<(u64, u64, i64)>,
+    last_gpu_ms: i64,
+    cached_gpu: Option<(f32, u64, u64, Option<f32>)>,
+}
+
+impl Default for WindowsTelemetry {
+    fn default() -> Self {
+        Self {
+            #[cfg(windows)]
+            prev_sys: None,
+            #[cfg(windows)]
+            prev_job: None,
+            last_gpu_ms: 0,
+            cached_gpu: None,
+        }
+    }
+}
+
+impl TelemetrySource for WindowsTelemetry {
+    fn sample(&mut self, game_lock_path: Option<&std::path::Path>, job: Option<&ProcessJob>) -> TelemetrySnapshot {
+        let now = now_ms();
+        let mut snap = TelemetrySnapshot {
+            taken_ms: now,
+            game_lock_active: game_lock_path.is_some_and(crate::connect::game_lock_is_active),
+            external_cargo_guard_held: is_external_cargo_guard_held(),
+            // No reliable unprivileged CPU temperature sensor on Windows desktops.
+            cpu_temp_c: None,
+            ..Default::default()
+        };
+
+        #[cfg(windows)]
+        {
+            snap.total_cpu_pct = self.sample_total_cpu();
+            if let Some((jcpu, disk_pct)) = self.sample_job_cpu_and_io(job, now) {
+                snap.jarvis_cpu_pct = Some(jcpu);
+                snap.disk_busy_pct = Some(disk_pct);
+            }
+            if let Some((free_mb, total_mb)) = sample_ram_mb() {
+                snap.free_ram_mb = Some(free_mb);
+                snap.total_ram_mb = Some(total_mb);
+            }
+            snap.k_free_gb = sample_drive_free_gb(&crate::paths::data_dir().to_string_lossy());
+            snap.c_free_gb = sample_drive_free_gb("C:\\");
+            snap.owner_active = sample_owner_active_within_ms(30_000);
+        }
+        #[cfg(not(windows))]
+        let _ = job;
+
+        // Refresh NVIDIA GPU metrics at most every 8 seconds so the loop stays light.
+        if now - self.last_gpu_ms >= 8_000 {
+            self.last_gpu_ms = now;
+            self.cached_gpu = sample_nvidia_gpu();
+        }
+        if let Some((util, free_mb, total_mb, temp)) = self.cached_gpu {
+            snap.gpu_util_pct = Some(util);
+            snap.vram_free_mb = Some(free_mb);
+            snap.vram_total_mb = Some(total_mb);
+            snap.gpu_temp_c = temp;
+        }
+        snap
+    }
+}
+
+fn sample_nvidia_gpu() -> Option<(f32, u64, u64, Option<f32>)> {
+    let mut c = std::process::Command::new("nvidia-smi");
+    c.args([
+        "--query-gpu=utilization.gpu,memory.free,memory.total,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]);
+    crate::providers::hide_window(&mut c);
+    let out = c.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let first = line.lines().next()?;
+    let cols: Vec<&str> = first.split(',').map(str::trim).collect();
+    if cols.len() < 4 {
+        return None;
+    }
+    let util = cols[0].parse::<f32>().ok()?;
+    let free = cols[1].parse::<u64>().ok()?;
+    let total = cols[2].parse::<u64>().ok()?;
+    let temp = cols[3].parse::<f32>().ok().filter(|t| (5.0..=125.0).contains(t));
+    Some((util, free, total, temp))
+}
+
+#[cfg(windows)]
+impl WindowsTelemetry {
+    fn sample_total_cpu(&mut self) -> Option<f32> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetSystemTimes;
+        let to_u64 = |ft: FILETIME| ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        let (mut idle, mut kernel, mut user) = (
+            FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+            FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+            FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 },
+        );
+        if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        let cur = (to_u64(idle), to_u64(kernel), to_u64(user));
+        let prev = self.prev_sys.replace(cur)?;
+        let d_idle = cur.0.saturating_sub(prev.0);
+        let d_kernel = cur.1.saturating_sub(prev.1);
+        let d_user = cur.2.saturating_sub(prev.2);
+        let total = d_kernel.saturating_add(d_user);
+        if total == 0 {
+            return None;
+        }
+        let busy = total.saturating_sub(d_idle);
+        Some((busy as f64 / total as f64 * 100.0).clamp(0.0, 100.0) as f32)
+    }
+
+    fn sample_job_cpu_and_io(&mut self, job: Option<&ProcessJob>, now: i64) -> Option<(f32, f32)> {
+        let acc = job?.accounting()?;
+        let cur = (acc.total_cpu_100ns, acc.io_bytes, now);
+        let prev = self.prev_job.replace(cur)?;
+        let dt_ms = cur.2.saturating_sub(prev.2).max(1) as u64;
+        let cpus = std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(1);
+        let d_cpu_100ns = cur.0.saturating_sub(prev.0);
+        let avail_100ns = dt_ms * 10_000 * cpus;
+        let cpu_pct = if avail_100ns == 0 {
+            0.0
+        } else {
+            (d_cpu_100ns as f64 / avail_100ns as f64 * 100.0).clamp(0.0, 100.0) as f32
+        };
+        // Express Jarvis job-tree I/O rate against a 250 MB/s heavy-activity baseline.
+        let d_bytes = cur.1.saturating_sub(prev.1) as f64;
+        let bytes_per_sec = d_bytes / (dt_ms as f64 / 1000.0);
+        let disk_pct = ((bytes_per_sec / (250.0 * 1024.0 * 1024.0)) * 100.0).clamp(0.0, 100.0) as f32;
+        Some((cpu_pct, disk_pct))
+    }
+}
+
+#[cfg(windows)]
+fn sample_ram_mb() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return None;
+    }
+    Some((m.ullAvailPhys / (1024 * 1024), m.ullTotalPhys / (1024 * 1024)))
+}
+
+#[cfg(windows)]
+fn sample_drive_free_gb(root: &str) -> Option<f64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+    let (mut free, mut total, mut _all) = (0u64, 0u64, 0u64);
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut _all) } == 0 || total == 0 {
+        return None;
+    }
+    Some(free as f64 / 1_073_741_824.0)
+}
+
+#[cfg(windows)]
+fn sample_owner_active_within_ms(window_ms: u32) -> bool {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) } == 0 {
+        return false;
+    }
+    let now_ticks = unsafe { GetTickCount() };
+    now_ticks.wrapping_sub(info.dwTime) <= window_ms
+}
+
+/// Non-blocking check of whether another shell currently holds `Global\CargoBuildGuard`.
+/// Never blocks and immediately releases if it happened to acquire the mutex, so it never deadlocks.
+pub fn is_external_cargo_guard_held() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{OpenMutexW, ReleaseMutex, WaitForSingleObject, SYNCHRONIZATION_ACCESS_RIGHTS};
+        const SYNCHRONIZE_FLAG: SYNCHRONIZATION_ACCESS_RIGHTS = 0x0010_0000;
+        let name: Vec<u16> = CARGO_GUARD_MUTEX.encode_utf16().chain(Some(0)).collect();
+        let h = unsafe { OpenMutexW(SYNCHRONIZE_FLAG, 0, name.as_ptr()) };
+        if h.is_null() {
+            return false;
+        }
+        let w = unsafe { WaitForSingleObject(h, 0) };
+        let held = w == WAIT_TIMEOUT;
+        if w == WAIT_OBJECT_0 || w == WAIT_ABANDONED {
+            unsafe { ReleaseMutex(h) };
+        }
+        unsafe { CloseHandle(h) };
+        held
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+// ---------- Windows Job Object wrapper (Jarvis's own child processes ONLY) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobAccounting {
+    pub total_cpu_100ns: u64,
+    pub io_bytes: u64,
+    pub active_processes: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobVerification {
+    pub active: bool,
+    pub kill_on_close: bool,
+    pub below_normal_priority: bool,
+    pub cpu_cap_pct: u32,
+    pub active_processes: u32,
+}
+
+/// Safe RAII wrapper around a Windows Job Object enforcing process-tree containment,
+/// `BelowNormal` priority, and CPU rate capping strictly on Jarvis's own child processes.
+pub struct ProcessJob {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    mode: ResourceMode,
+}
+
+#[cfg(windows)]
+unsafe impl Send for ProcessJob {}
+#[cfg(windows)]
+unsafe impl Sync for ProcessJob {}
+
+impl ProcessJob {
+    pub fn create_for_mode(mode: ResourceMode) -> anyhow::Result<Self> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
+            let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            anyhow::ensure!(!handle.is_null(), "CreateJobObjectW failed");
+            let mut job = Self { handle, mode };
+            job.apply_limits(mode.budget().cpu_cap_pct)?;
+            Ok(job)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self { mode })
+        }
+    }
+
+    pub fn update_mode(&mut self, mode: ResourceMode) -> anyhow::Result<()> {
+        self.mode = mode;
+        #[cfg(windows)]
+        self.apply_limits(mode.budget().cpu_cap_pct)?;
+        Ok(())
+    }
+
+    /// Adjusts the live Job Object hard CPU cap (e.g. drops to `PAUSED_CPU_CAP_PCT` on
+    /// "Pausa allt tungt" without killing active processes, and restores on "Återuppta").
+    pub fn set_cpu_cap_pct(&mut self, cap_pct: u32) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        self.apply_limits(cap_pct)?;
+        #[cfg(not(windows))]
+        let _ = cap_pct;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn apply_limits(&mut self, cap_pct: u32) -> anyhow::Result<()> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+        };
+        use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+
+        // Deliberately omit JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: a crash or restart of Jarvis must
+        // never abruptly kill an in-flight git merge, push, or release build (which can leave
+        // index.lock or a half-applied merge). Normal app exit stops turns gracefully via stop_all.
+        let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        ext.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        ext.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.handle,
+                JobObjectExtendedLimitInformation,
+                &ext as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        anyhow::ensure!(ok != 0, "SetInformationJobObject(ExtendedLimit) failed");
+
+        let cap = (cap_pct.clamp(10, 100)) * 100;
+        let cpu = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: cap },
+        };
+        let ok = unsafe {
+            SetInformationJobObject(
+                self.handle,
+                JobObjectCpuRateControlInformation,
+                &cpu as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        };
+        anyhow::ensure!(ok != 0, "SetInformationJobObject(CpuRateControl) failed");
+        Ok(())
+    }
+
+    /// Assigns one of Jarvis's own spawned child processes (by PID) to this Job Object.
+    pub fn assign_pid(&self, pid: u32) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::CloseHandle;
+            use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+            };
+            let proc = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            anyhow::ensure!(!proc.is_null(), "OpenProcess({pid}) failed");
+            let ok = unsafe { AssignProcessToJobObject(self.handle, proc) };
+            unsafe { CloseHandle(proc) };
+            anyhow::ensure!(ok != 0, "AssignProcessToJobObject({pid}) failed");
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pid;
+            Ok(())
+        }
+    }
+
+    /// Reads O(1) process-tree CPU time, I/O bytes, and active process count from Windows.
+    pub fn accounting(&self) -> Option<JobAccounting> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::JobObjects::{
+                JobObjectBasicAndIoAccountingInformation, QueryInformationJobObject,
+                JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+            };
+            let mut info: JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut written = 0u32;
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectBasicAndIoAccountingInformation,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of::<JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION>() as u32,
+                    &mut written,
+                )
+            };
+            if ok == 0 {
+                return None;
+            }
+            Some(JobAccounting {
+                total_cpu_100ns: (info.BasicInfo.TotalUserTime.max(0) as u64)
+                    .saturating_add(info.BasicInfo.TotalKernelTime.max(0) as u64),
+                io_bytes: info
+                    .IoInfo
+                    .ReadTransferCount
+                    .saturating_add(info.IoInfo.WriteTransferCount),
+                active_processes: info.BasicInfo.ActiveProcesses,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Queries Windows directly to verify the Job Object limits are active (used at startup/restart).
+    pub fn verify_active(&self) -> JobVerification {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::JobObjects::{
+                JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PRIORITY_CLASS,
+            };
+            use windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+
+            let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut written = 0u32;
+            let ok_ext = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectExtendedLimitInformation,
+                    &mut ext as *mut _ as *mut _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    &mut written,
+                )
+            } != 0;
+
+            let mut cpu: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok_cpu = unsafe {
+                QueryInformationJobObject(
+                    self.handle,
+                    JobObjectCpuRateControlInformation,
+                    &mut cpu as *mut _ as *mut _,
+                    std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+                    &mut written,
+                )
+            } != 0;
+
+            let flags = ext.BasicLimitInformation.LimitFlags;
+            let kill_on_close = ok_ext && (flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) != 0;
+            let below_normal = ok_ext
+                && (flags & JOB_OBJECT_LIMIT_PRIORITY_CLASS) != 0
+                && ext.BasicLimitInformation.PriorityClass == BELOW_NORMAL_PRIORITY_CLASS;
+            let cpu_cap_pct = if ok_cpu && (cpu.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE) != 0 {
+                unsafe { cpu.Anonymous.CpuRate / 100 }
+            } else {
+                0
+            };
+            let active_processes = self.accounting().map(|a| a.active_processes).unwrap_or(0);
+            JobVerification {
+                active: ok_ext && ok_cpu && below_normal && cpu_cap_pct > 0,
+                kill_on_close,
+                below_normal_priority: below_normal,
+                cpu_cap_pct,
+                active_processes,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            JobVerification {
+                active: true,
+                kill_on_close: false,
+                below_normal_priority: true,
+                cpu_cap_pct: self.mode.budget().cpu_cap_pct,
+                active_processes: 0,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.handle.is_null() {
+            unsafe { CloseHandle(self.handle) };
+        }
+    }
+}
+
+/// Persisted snapshot path helper for verifying post-restart mode restoration.
+pub fn mode_from_prefs(store: &crate::store::Store) -> ResourceMode {
+    crate::prefs::Prefs::load(store).resource_mode
+}
+
+#[allow(dead_code)]
+pub fn default_game_lock_path(store: &crate::store::Store) -> Option<PathBuf> {
+    let p = crate::prefs::Prefs::load(store).game_lock_file;
+    (!p.trim().is_empty()).then(|| PathBuf::from(p))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calm_telemetry(now: i64) -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            taken_ms: now,
+            total_cpu_pct: Some(25.0),
+            jarvis_cpu_pct: Some(5.0),
+            free_ram_mb: Some(16_384),
+            total_ram_mb: Some(32_768),
+            gpu_util_pct: Some(10.0),
+            vram_free_mb: Some(12_000),
+            vram_total_mb: Some(16_000),
+            disk_busy_pct: Some(5.0),
+            k_free_gb: Some(80.0),
+            c_free_gb: Some(200.0),
+            queue_wait_ms: 0,
+            ui_latency_ms: Some(12),
+            cpu_temp_c: None,
+            gpu_temp_c: Some(48.0),
+            game_lock_active: false,
+            owner_active: false,
+            external_cargo_guard_held: false,
+        }
+    }
+
+    #[test]
+    fn two_teams_request_build_test_indexing_and_whisper_budget_holds() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Quiet);
+        alloc.update_telemetry(calm_telemetry(1_000));
+
+        // Team A starts a build (takes the single heavy slot in Quiet mode).
+        let a_build = alloc.request("team-a", "dev", JobClass::CompileLink, "cargo build", 1_000);
+        let lease_build = match a_build {
+            AcquireOutcome::Granted(l) => l,
+            other => panic!("expected first heavy job granted, got {other:?}"),
+        };
+        assert_eq!(lease_build.build_threads, 2, "Quiet mode uses 2 build threads");
+        assert_eq!(lease_build.test_threads, 2, "Quiet mode uses 2 test threads");
+
+        // Simultaneously: Team B requests Tests, Team A requests Indexing, Team B requests Whisper.
+        // Every extra heavy job must queue — budget holds at 1 heavy job total.
+        assert!(matches!(
+            alloc.request("team-b", "qa", JobClass::Tests, "cargo test", 1_010),
+            AcquireOutcome::Queued { .. }
+        ));
+        assert!(matches!(
+            alloc.request("team-a", "indexer", JobClass::Indexing, "index repo", 1_020),
+            AcquireOutcome::Queued { .. }
+        ));
+        assert!(matches!(
+            alloc.request("team-b", "voice", JobClass::Whisper, "whisper-cli", 1_030),
+            AcquireOutcome::Queued { .. }
+        ));
+
+        // Meanwhile, Chat gets its reserved slot immediately and 2 light jobs also fit!
+        assert!(matches!(
+            alloc.request("team-a", "lead", JobClass::Chat, "reply to owner", 1_040),
+            AcquireOutcome::Granted(_)
+        ));
+        assert!(matches!(
+            alloc.request("team-a", "net", JobClass::NetworkWait, "api call", 1_045),
+            AcquireOutcome::Granted(_)
+        ));
+        assert!(matches!(
+            alloc.request("team-b", "web", JobClass::Browser, "check docs", 1_050),
+            AcquireOutcome::Granted(_)
+        ));
+        // 3rd light job queues in Quiet mode (max 2 light).
+        assert!(matches!(
+            alloc.request("team-b", "net2", JobClass::NetworkWait, "api call 2", 1_055),
+            AcquireOutcome::Queued { .. }
+        ));
+
+        let st = alloc.status();
+        assert_eq!(
+            st.active.iter().filter(|l| l.class.slot_kind() == SlotKind::Heavy).count(),
+            1,
+            "at most 1 heavy job active in Quiet mode"
+        );
+        assert_eq!(st.queued.len(), 4);
+
+        // Releasing Team A's build promotes Team B's Tests (FIFO), still keeping 1 heavy total.
+        let promoted = alloc.release(&lease_build.id, 2_000);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].team, "team-b");
+        assert_eq!(promoted[0].class, JobClass::Tests);
+        let next = alloc.release(&promoted[0].id, 3_000);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].class, JobClass::Indexing);
+        let last = alloc.release(&next[0].id, 4_000);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].class, JobClass::Whisper);
+    }
+
+    #[test]
+    fn backoff_order_under_pressure_and_recovery_with_hysteresis() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Balanced);
+        alloc.update_telemetry(calm_telemetry(1_000));
+        assert_eq!(alloc.effective_build_threads(), 4);
+        assert!(alloc.admit_heavy());
+        assert!(!alloc.is_heavy_paused());
+
+        // Step 1: Elevated pressure -> stops new heavy starts, parallelism still at base.
+        let mut s = calm_telemetry(2_000);
+        s.total_cpu_pct = Some(78.0);
+        alloc.update_telemetry(s);
+        assert_eq!(alloc.status().pressure, PressureLevel::Elevated);
+        assert!(!alloc.admit_heavy(), "step 1 stops new heavy starts");
+        assert_eq!(alloc.effective_build_threads(), 4);
+        assert!(!alloc.is_heavy_paused());
+
+        // Step 2: High pressure -> lowers parallelism.
+        let mut s = calm_telemetry(3_000);
+        s.total_cpu_pct = Some(88.0);
+        alloc.update_telemetry(s);
+        assert_eq!(alloc.status().pressure, PressureLevel::High);
+        assert!(!alloc.admit_heavy());
+        assert_eq!(alloc.effective_build_threads(), 2, "step 2 lowers build threads");
+        assert_eq!(alloc.effective_test_threads(), 2, "step 2 lowers test threads");
+        assert!(!alloc.is_heavy_paused());
+
+        // Step 3: Critical pressure -> requests safe-point pause and minimum threads.
+        let mut s = calm_telemetry(4_000);
+        s.total_cpu_pct = Some(96.0);
+        alloc.update_telemetry(s);
+        assert_eq!(alloc.status().pressure, PressureLevel::Critical);
+        assert_eq!(alloc.effective_build_threads(), 1);
+        assert!(alloc.is_heavy_paused(), "step 3 pauses heavy work at safe points");
+
+        // Recovery with hysteresis: one calm tick does NOT immediately snap back to Normal.
+        alloc.update_telemetry(calm_telemetry(5_000));
+        assert_eq!(alloc.status().pressure, PressureLevel::Critical);
+        // Step down gradually over consecutive calm ticks.
+        alloc.update_telemetry(calm_telemetry(6_000));
+        assert_eq!(alloc.status().pressure, PressureLevel::High);
+        alloc.update_telemetry(calm_telemetry(7_000));
+        alloc.update_telemetry(calm_telemetry(8_000));
+        assert_eq!(alloc.status().pressure, PressureLevel::Elevated);
+        alloc.update_telemetry(calm_telemetry(9_000));
+        alloc.update_telemetry(calm_telemetry(10_000));
+        assert_eq!(alloc.status().pressure, PressureLevel::Normal);
+        assert!(alloc.admit_heavy());
+        assert_eq!(alloc.effective_build_threads(), 4);
+    }
+
+    #[test]
+    fn game_lock_and_manual_pause_resume_block_and_unblock_heavy_work() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Quiet);
+        alloc.update_telemetry(calm_telemetry(1_000));
+
+        // Manual "Pausa allt tungt" blocks heavy jobs but preserves Chat.
+        alloc.pause_heavy();
+        assert!(alloc.is_heavy_paused());
+        assert!(matches!(
+            alloc.request("t1", "dev", JobClass::CompileLink, "build", 1_100),
+            AcquireOutcome::Queued { .. }
+        ));
+        assert!(matches!(
+            alloc.request("t1", "lead", JobClass::Chat, "reply", 1_110),
+            AcquireOutcome::Granted(_)
+        ));
+
+        // "Återuppta" drains the queued heavy job.
+        let promoted = alloc.resume_heavy(1_200);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].class, JobClass::CompileLink);
+
+        // game_lock forces Critical pause on heavy work.
+        let mut locked = calm_telemetry(1_300);
+        locked.game_lock_active = true;
+        alloc.update_telemetry(locked);
+        assert!(alloc.is_heavy_paused());
+        assert!(!alloc.admit_heavy());
+    }
+
+    #[test]
+    fn sensor_dropout_degrades_gracefully_and_shows_missing_reading() {
+        assert_eq!(format_temp(None), "saknar mätvärde");
+        assert_eq!(format_temp(Some(f32::NAN)), "saknar mätvärde");
+        assert_eq!(format_temp(Some(0.0)), "saknar mätvärde");
+        assert_eq!(format_temp(Some(52.4)), "52 °C");
+
+        let mut alloc = ResourceAllocator::new(ResourceMode::Quiet);
+        // Every optional sensor drops out at once.
+        alloc.update_telemetry(TelemetrySnapshot {
+            taken_ms: 5_000,
+            ..Default::default()
+        });
+        let st = alloc.status();
+        assert_eq!(st.cpu_temp_label, "saknar mätvärde");
+        assert_eq!(st.gpu_temp_label, "saknar mätvärde");
+        // Budget enforcement still works cleanly despite missing sensors.
+        assert!(matches!(
+            alloc.request("t1", "dev", JobClass::Whisper, "transcribe", 5_100),
+            AcquireOutcome::Granted(_)
+        ));
+        assert!(matches!(
+            alloc.request("t2", "dev", JobClass::Indexing, "index", 5_110),
+            AcquireOutcome::Queued { .. }
+        ));
+    }
+
+    #[test]
+    fn external_cargo_guard_counts_as_heavy_slot_and_history_rotates() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Quiet);
+        let mut s = calm_telemetry(1_000);
+        s.external_cargo_guard_held = true;
+        alloc.update_telemetry(s);
+
+        // External PowerShell cargo-guard.ps1 holds Global\CargoBuildGuard -> blocks a second heavy job.
+        assert!(matches!(
+            alloc.request("t1", "voice", JobClass::Whisper, "whisper", 1_100),
+            AcquireOutcome::Queued { .. }
+        ));
+
+        // When external cargo guard releases, queued Whisper is promoted automatically.
+        let promoted = alloc.update_telemetry(calm_telemetry(2_000));
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].class, JobClass::Whisper);
+
+        // Bounded history rotation check.
+        for i in 0..(MAX_HISTORY + 100) {
+            alloc.record("tick", format!("event {i}"), 3_000 + i as i64);
+        }
+        assert_eq!(alloc.history().len(), MAX_HISTORY);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_attaches_own_child_and_verifies_limits_after_recreate() {
+        assert_eq!(ResourceMode::default(), ResourceMode::Balanced, "default mode must be Balanserat");
+
+        let mut job = ProcessJob::create_for_mode(ResourceMode::Quiet).unwrap();
+        let v = job.verify_active();
+        assert!(v.active);
+        assert!(!v.kill_on_close, "KILL_ON_JOB_CLOSE must stay off so crashes never kill in-flight merges");
+        assert!(v.below_normal_priority);
+        assert_eq!(v.cpu_cap_pct, 45);
+
+        // Spawn a short-lived benign child owned by this test and assign it to the Job Object.
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "ping -n 4 127.0.0.1 >nul"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign_pid(child.id()).unwrap();
+        let v2 = job.verify_active();
+        assert!(v2.active);
+        assert!(v2.active_processes >= 1, "assigned child must appear in Job Object accounting");
+
+        // Dynamic mode update raises CPU rate cap on the live Job Object, and pause throttling drops it.
+        job.update_mode(ResourceMode::Balanced).unwrap();
+        assert_eq!(job.verify_active().cpu_cap_pct, 70);
+        job.set_cpu_cap_pct(PAUSED_CPU_CAP_PCT).unwrap();
+        assert_eq!(job.verify_active().cpu_cap_pct, PAUSED_CPU_CAP_PCT);
+
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(job);
+
+        // Simulate restart: recreate Job Object from persisted mode and verify limits stay active.
+        let reopened = ProcessJob::create_for_mode(ResourceMode::Quiet).unwrap();
+        let vr = reopened.verify_active();
+        assert!(vr.active && !vr.kill_on_close && vr.below_normal_priority && vr.cpu_cap_pct == 45);
+    }
+
+    #[test]
+    fn unclaimed_promoted_lease_expires_and_promotes_next_queued_job() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Balanced); // max_heavy = 1
+        alloc.update_telemetry(calm_telemetry(1_000));
+
+        // First heavy job holds the single heavy slot.
+        let first = match alloc.request("t1", "dev1", JobClass::CompileLink, "build 1", 1_000) {
+            AcquireOutcome::Granted(l) => l,
+            other => panic!("expected granted, got {other:?}"),
+        };
+        // Two more heavy jobs queue behind it.
+        assert!(matches!(
+            alloc.request("t1", "dev2", JobClass::Tests, "test 2", 1_100),
+            AcquireOutcome::Queued { .. }
+        ));
+        assert!(matches!(
+            alloc.request("t2", "voice", JobClass::Whisper, "whisper 3", 1_200),
+            AcquireOutcome::Queued { .. }
+        ));
+
+        // Releasing first promotes dev2 into `unclaimed` at t=2_000.
+        let promoted = alloc.release(&first.id, 2_000);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].member, "dev2");
+        assert_eq!(alloc.status().active.len(), 1);
+        assert_eq!(alloc.status().queued.len(), 1);
+
+        // Before TTL (t=30_000), dev2's promoted slot is still reserved.
+        assert!(alloc.expire_unclaimed(30_000).is_empty());
+        assert_eq!(alloc.status().active.len(), 1);
+        assert_eq!(alloc.status().active[0].member, "dev2");
+
+        // Once TTL elapses (t=2_000 + UNCLAIMED_LEASE_TTL_MS), the phantom lease expires
+        // and the next queued heavy job (voice/Whisper) is promoted automatically!
+        let next = alloc.expire_unclaimed(2_000 + UNCLAIMED_LEASE_TTL_MS);
+        assert_eq!(next.len(), 1, "expired unclaimed slot must promote next queued job");
+        assert_eq!(next[0].member, "voice");
+        assert_eq!(next[0].class, JobClass::Whisper);
+        assert_eq!(alloc.status().active.len(), 1);
+        assert_eq!(alloc.status().active[0].member, "voice");
+        assert!(alloc.status().queued.is_empty());
+
+        // Also verify Chat has no upper cap (reserved_chat is a guaranteed minimum, never a limit).
+        for i in 0..10 {
+            assert!(matches!(
+                alloc.request(format!("team-{i}"), "lead", JobClass::Chat, "chat", 70_000 + i),
+                AcquireOutcome::Granted(_)
+            ));
+        }
+    }
+}

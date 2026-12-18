@@ -1,0 +1,831 @@
+//! Settings: providers, accounts, API keys, migration, templates.
+
+use crate::app::{ConfirmAction, Dialog, JarvisApp, Route, SettingsTab};
+use crate::theme::{self, *};
+use egui::{CornerRadius, RichText};
+use jarvis_core::model::*;
+use jarvis_core::readiness::Login;
+
+#[derive(Default)]
+pub struct MigrateState {
+    pub key_file: String,
+    pub result: Vec<String>,
+    #[allow(dead_code)]
+    pub imported_teams: Vec<String>,
+}
+
+/// Helper text under a section: body size, readable line length.
+fn intro(ui: &mut egui::Ui, text: &str) {
+    ui.scope(|ui| {
+        ui.set_max_width(ui.available_width().min(720.0));
+        ui.add(egui::Label::new(RichText::new(text).size(14.0).color(pal().ink2)).wrap());
+    });
+}
+
+/// A page with nothing in it yet: one sentence and the action right under it.
+fn empty_state(ui: &mut egui::Ui, glyph: &str, text: &str, action: &str) -> bool {
+    let mut clicked = false;
+    ui.add_space(28.0);
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(glyph).size(28.0).color(pal().ink3));
+        ui.add_space(6.0);
+        ui.label(RichText::new(text).size(16.0).color(pal().ink2));
+        ui.add_space(10.0);
+        clicked = ui.add(primary(action)).clicked();
+    });
+    ui.add_space(20.0);
+    clicked
+}
+
+/// The settings in groups, in the order an owner looks for them.
+const GROUPS: [(&str, &[(SettingsTab, &str)]); 4] = [
+    ("Du och Anton", &[(SettingsTab::General, "Allmänt"), (SettingsTab::Voice, "Röst"), (SettingsTab::Memory, "Minne"), (SettingsTab::Usage, "Förbrukning"), (SettingsTab::Budget, "Budget")]),
+    ("Dator och telefon", &[(SettingsTab::Computer, "Dator"), (SettingsTab::Connections, "Kopplingar")]),
+    ("AI och konton", &[(SettingsTab::Providers, "Motorer"), (SettingsTab::Accounts, "Konton"), (SettingsTab::Keys, "API-nycklar")]),
+    ("Team och om", &[(SettingsTab::Templates, "Mallar"), (SettingsTab::Migrate, "Flytta från Agent Teams AI"), (SettingsTab::About, "Om Anton")]),
+];
+
+pub fn settings(app: &mut JarvisApp, ui: &mut egui::Ui, tab: SettingsTab) {
+    let full = ui.available_rect_before_wrap();
+    ui.allocate_rect(full, egui::Sense::hover());
+    let nav_w = if full.width() > 900. { 254.0 } else { 216.0 };
+    let nav = egui::Rect::from_min_max(full.min, egui::pos2(full.left() + nav_w, full.bottom()));
+    let body = egui::Rect::from_min_max(egui::pos2(nav.right(), full.top()), full.max);
+    ui.painter().vline(nav.right(), full.y_range(), egui::Stroke::new(1.0, pal().rule));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(nav.shrink2(egui::vec2(S3, 0.0))).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        egui::ScrollArea::vertical().id_salt("settings-nav").auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(S4);
+            ui.label(RichText::new("Inställningar").font(semibold(24.0)).color(pal().ink));
+            for (group, items) in GROUPS {
+                ui.add_space(S3);
+                ui.label(RichText::new(group).font(medium(12.0)).color(pal().ink3));
+                ui.add_space(S1);
+                for (t, label) in items {
+                    if nav_item(ui, tab == *t, *t, label).clicked() {
+                        app.go(Route::Settings(*t));
+                    }
+                }
+            }
+            ui.add_space(S4);
+        });
+    });
+    let title = GROUPS.iter().flat_map(|(_, i)| i.iter()).find(|(t, _)| *t == tab).map(|(_, l)| *l).unwrap_or("Inställningar");
+    ui.scope_builder(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+        egui::ScrollArea::vertical().id_salt(("settings-body", title)).auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::new().inner_margin(egui::Margin { left: 40, right: 40, top: 24, bottom: 40 }).show(ui, |ui| {
+                // A readable measure, never wider than the window. (set_max_width can grow a ui, so take the min.)
+                ui.set_max_width(ui.available_width().min(860.0));
+                ui.label(RichText::new(title).font(semibold(28.0)).color(pal().ink));
+                ui.add_space(S4);
+                match tab {
+                    SettingsTab::Providers => providers(app, ui),
+                    SettingsTab::Accounts => accounts(app, ui),
+                    SettingsTab::Keys => keys(app, ui),
+                    SettingsTab::Migrate => migrate(app, ui),
+                    SettingsTab::Templates => templates(app, ui),
+                    SettingsTab::About => about(app, ui),
+                    SettingsTab::General => crate::prefs_ui::general(app, ui),
+                    SettingsTab::Memory => crate::prefs_ui::memory(app, ui),
+                    SettingsTab::Voice => crate::prefs_ui::voice(app, ui),
+                    SettingsTab::Computer => crate::prefs_ui::computer(app, ui),
+                    SettingsTab::Connections => crate::prefs_ui::connections(app, ui),
+                    SettingsTab::Usage => usage(app, ui),
+                    SettingsTab::Budget => crate::prefs_ui::budget(app, ui),
+                }
+            });
+        });
+    });
+}
+
+fn nav_item(ui: &mut egui::Ui, on: bool, tab: SettingsTab, label: &str) -> egui::Response {
+    use egui_phosphor::regular as icon;
+    let glyph = match tab {
+        SettingsTab::General => icon::SLIDERS,
+        SettingsTab::Voice => icon::MICROPHONE,
+        SettingsTab::Memory => icon::DATABASE,
+        SettingsTab::Usage => icon::CHART_BAR,
+        SettingsTab::Budget => icon::WALLET,
+        SettingsTab::Computer => icon::DESKTOP,
+        SettingsTab::Connections => icon::PLUG,
+        SettingsTab::Providers => icon::CPU,
+        SettingsTab::Accounts => icon::USER,
+        SettingsTab::Keys => icon::KEY,
+        SettingsTab::Templates => icon::SQUARES_FOUR,
+        SettingsTab::Migrate => icon::DOWNLOAD,
+        SettingsTab::About => icon::INFO,
+    };
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    theme::accessible(ui, &resp, egui::Role::Tab, label, r, theme::R_SM);
+    let h = crate::motion::hover(ui.ctx(), resp.id, resp.hovered());
+    let p = ui.painter();
+    let active = crate::motion::hover(ui.ctx(), resp.id.with("active"), on);
+    let tint = theme::mix(pal().page, pal().accent_ink, 0.11);
+    let fill = theme::mix(theme::mix(pal().page, pal().sunken, h), tint, active);
+    p.rect_filled(r, egui::CornerRadius::same(theme::R_SM), fill);
+    let font = if on { medium(14.0) } else { egui::FontId::proportional(14.0) };
+    let ink = if on { pal().accent_ink } else { pal().ink2 };
+    p.text(r.left_center()+egui::vec2(19.,0.),egui::Align2::CENTER_CENTER,glyph,egui::FontId::proportional(16.),ink);
+    let visible = crate::home::trim_to(p,label,r.width()-44.,font.clone());
+    p.text(r.left_center()+egui::vec2(37.,0.),egui::Align2::LEFT_CENTER,visible,font,ink);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, label));
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn login_line(ui: &mut egui::Ui, r: Option<&jarvis_core::readiness::Readiness>, waited: f32) -> bool {
+    let mut retry = false;
+    match r {
+        None if waited > 12.0 => {
+            // A check that hangs must not look like one that is working.
+            ui.horizontal(|ui| {
+                pill(ui, pal().ochre, "Svarar inte");
+                ui.label(small("Programmet svarade inte på 12 sekunder. Det kan vara upptaget med en uppdatering eller en inloggning."));
+                retry = ui.add(secondary("\u{E036} Försök igen")).clicked();
+            });
+        }
+        None => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.0).color(pal().accent_ink));
+                ui.label(RichText::new("Kontrollerar…").size(14.0).color(pal().ink2));
+            });
+        }
+        Some(r) if !r.installed => {
+            pill(ui, pal().red, "Inte installerat");
+            ui.label(RichText::new(jarvis_core::readiness::install_hint(r.provider)).monospace().size(12.0).color(pal().ink2));
+        }
+        Some(r) => {
+            ui.horizontal_wrapped(|ui| {
+                match &r.login {
+                    Login::SignedIn(who) => {
+                        pill(ui, pal().green, "Redo");
+                        ui.label(small(format!("Inloggad: {}", jarvis_core::supervisor::one_line(who, 60))));
+                    }
+                    Login::SignedOut(why) => {
+                        pill(ui, pal().ochre, "Inte inloggad");
+                        ui.label(small(jarvis_core::supervisor::one_line(why, 80)));
+                    }
+                    Login::Unknown(why) => {
+                        pill(ui, pal().gray, "Okänd inloggning");
+                        ui.label(small(jarvis_core::supervisor::one_line(why, 80)));
+                    }
+                }
+                if let Some(v) = &r.version {
+                    ui.label(small(format!("· {v}")));
+                }
+            });
+        }
+    }
+    retry
+}
+
+fn usage(app: &mut JarvisApp, ui: &mut egui::Ui) {
+    let w = ui.available_width().min(980.0);
+    ui.set_max_width(w);
+    ui.set_width(w);
+    if !app.quotas_checked_once && !*app.checking_quotas.lock().unwrap() {
+        app.check_quotas();
+    }
+    let busy = *app.checking_quotas.lock().unwrap();
+    let mut refresh = false;
+    ui.horizontal(|ui| {
+        intro(ui, "Alla dina konton per tjänst, hur mycket av gränsen som är kvar och vad som använts den här månaden.");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.add_enabled(!busy, secondary("\u{E036} Uppdatera")).clicked() {
+                refresh = true;
+                app.check_quotas();
+            }
+            if busy {
+                ui.label(small("Hämtar kvoter…"));
+                ui.add(egui::Spinner::new().size(16.0).color(pal().accent_ink));
+            }
+        });
+    });
+    ui.add_space(10.0);
+
+    crate::subscriptions::overview(app, ui, refresh);
+    ui.add_space(10.0);
+    let month = chrono::Local::now().format("%Y-%m").to_string();
+    let spend_rows = app.store.spend(&month).unwrap_or_default();
+    let now = jarvis_core::model::now_ms();
+
+    if app.prefs.budget_month_usd > 0.0 {
+        let total_spend = jarvis_core::supervisor::month_spend(&app.store);
+        let rem = ((1.0 - total_spend / app.prefs.budget_month_usd) * 100.0).clamp(0.0, 100.0).round() as u8;
+        let synthetic = jarvis_core::quota::QuotaWindow {
+            label: format!("Total månadsbudget (alla tjänster): ${total_spend:.2} av ${:.0}", app.prefs.budget_month_usd),
+            remaining_pct: Some(rem),
+            resets_at_ms: None,
+            status: String::new(),
+        };
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            quota_bar(ui, &synthetic, now);
+        });
+        ui.add_space(10.0);
+    }
+
+    for p in Provider::ALL {
+        ui.label(heading(p.label()));
+        ui.add_space(S1);
+
+        let mut list: Vec<(Option<String>, String)> = vec![(None, "Standard".into())];
+        for a in app.snap.accounts.iter().filter(|a| a.provider == p) {
+            list.push((Some(a.id.clone()), a.name.clone()));
+        }
+
+        for (acc_id, acc_name) in list {
+            let q = app.quota_of(p, acc_id.as_deref());
+            let r = app.readiness_of(p, acc_id.as_deref());
+            let agents_using: usize = app
+                .snap
+                .teams
+                .iter()
+                .map(|t| {
+                    t.members
+                        .iter()
+                        .filter(|m| m.provider == p && m.account_id == acc_id)
+                        .count()
+                })
+                .sum();
+            let acc_key = acc_id.as_deref().unwrap_or("");
+            let month_tokens: i64 = spend_rows
+                .iter()
+                .filter(|s| s.provider == p.as_str() && s.account == acc_key)
+                .map(|s| s.tokens)
+                .sum();
+            let month_cost: f64 = spend_rows
+                .iter()
+                .filter(|s| s.provider == p.as_str() && s.account == acc_key && !s.model.starts_with("opencode-go/"))
+                .map(|s| s.cost_usd)
+                .sum();
+
+            card_frame().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(theme::title(&acc_name));
+                    if let Some(plan) = q.as_ref().and_then(|x| x.plan.as_deref()) {
+                        pill(ui, pal().accent_ink, plan);
+                    }
+                    if let Some(rd) = &r {
+                        match &rd.login {
+                            Login::SignedIn(_) => { pill(ui, pal().green, "Inloggad"); }
+                            Login::SignedOut(_) => { pill(ui, pal().ochre, "Inte inloggad"); }
+                            Login::Unknown(_) if !rd.installed => { pill(ui, pal().red, "Inte installerat"); }
+                            Login::Unknown(_) => {}
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut meta = Vec::new();
+                        if agents_using > 0 {
+                            meta.push(format!("{agents_using} agent{}", if agents_using == 1 { "" } else { "er" }));
+                        }
+                        if month_tokens > 0 {
+                            meta.push(format!("{} använt den här månaden", theme::tokens(month_tokens)));
+                        }
+                        if p == Provider::OpenCode && month_cost > 0.0001 {
+                            meta.push(format!("${month_cost:.2} den här månaden"));
+                        }
+                        if !meta.is_empty() {
+                            ui.label(small(meta.join(" · ")));
+                        }
+                    });
+                });
+
+                let windows = q.as_ref().map(|x| x.windows.as_slice()).unwrap_or(&[]);
+                if !windows.is_empty() {
+                    ui.add_space(6.0);
+                    for w in windows {
+                        quota_bar(ui, w, now);
+                    }
+                } else {
+                    let note = q
+                        .as_ref()
+                        .and_then(|x| x.note.as_deref())
+                        .unwrap_or(if p == Provider::OpenCode {
+                            "Go-kvoter visas när du har anslutit din nyckel."
+                        } else {
+                            "Visas automatiskt efter nästa tur med det här kontot."
+                        });
+                    ui.label(small(note));
+                }
+                if let Some(q) = &q {
+                    if let Some(time) = chrono::DateTime::from_timestamp_millis(q.checked_at_ms) {
+                        ui.label(small(format!("Kontrollerat {}", time.with_timezone(&chrono::Local).format("%d/%m %H:%M"))));
+                    }
+                    if jarvis_core::quota::exhausted(q, now) {
+                        ui.colored_label(pal().ochre, "Kvoten är slut. Berörda uppgifter väntar på återställning.");
+                    }
+                }
+            });
+            ui.add_space(6.0);
+        }
+        ui.add_space(8.0);
+    }
+}
+
+fn quota_bar(ui: &mut egui::Ui, w: &jarvis_core::quota::QuotaWindow, now: i64) {
+    let expired = w.resets_at_ms.is_some_and(|ts| ts <= now);
+    if expired {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&w.label).size(14.0).color(pal().ink));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(small("Återställd, uppdateras vid nästa tur"));
+            });
+        });
+        ui.add_space(6.0);
+        return;
+    }
+    let Some(pct) = w.remaining_pct else {
+        let label = jarvis_core::quota::status_label_sv(&w.status).unwrap_or(if w.status.is_empty() { "Okänd status" } else { w.status.as_str() });
+        let color = match label {
+            "Inom gränsen" => pal().green,
+            "Nära gränsen" => pal().ochre,
+            "Gränsen nådd" => pal().red,
+            _ => pal().ink2,
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&w.label).size(14.0).color(pal().ink));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(ts) = w.resets_at_ms {
+                    ui.label(small(format!("· {}", jarvis_core::quota::reset_label(ts, now))));
+                }
+                ui.label(RichText::new(label).font(semibold(14.0)).color(color));
+            });
+        });
+        ui.add_space(6.0);
+        return;
+    };
+    let color = if pct >= 40 {
+        pal().green
+    } else if pct >= 15 {
+        pal().ochre
+    } else {
+        pal().red
+    };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&w.label).size(14.0).color(pal().ink));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some(ts) = w.resets_at_ms {
+                ui.label(small(format!("· {}", jarvis_core::quota::reset_label(ts, now))));
+            }
+            ui.label(RichText::new(format!("{pct} % kvar")).font(semibold(14.0)).color(color));
+        });
+    });
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), pal().sunken);
+    let fill_w = (rect.width() * (pct as f32 / 100.0)).max(if pct > 0 { 4.0 } else { 0.0 });
+    if fill_w > 0.0 {
+        let fill = egui::Rect::from_min_size(rect.min, egui::vec2(fill_w, rect.height()));
+        p.rect_filled(fill, CornerRadius::same(4), color);
+    }
+    ui.add_space(6.0);
+}
+
+fn providers(app: &mut JarvisApp, ui: &mut egui::Ui) {
+    // Readable line length: cards do not stretch across a 4K screen.
+
+    if app.readiness.lock().unwrap().is_empty() && !*app.checking.lock().unwrap() {
+        app.check_providers();
+    }
+    ui.horizontal(|ui| {
+        intro(ui, "Anton hittar Claude Code, Codex, OpenCode och Antigravity själv. Här ser du om de är redo att användas.");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let busy = *app.checking.lock().unwrap();
+            if busy {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(16.0).color(pal().accent_ink));
+                    ui.label(RichText::new("Kontrollerar…").size(14.0).color(pal().ink2));
+                });
+            } else if ui.add(secondary("\u{E036} Kontrollera igen")).clicked() {
+                app.readiness.lock().unwrap().clear();
+                app.check_providers();
+            }
+        });
+    });
+    ui.add_space(8.0);
+    for p in Provider::ALL {
+        let r = app.readiness_of(p, None);
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").color(provider_color(p)));
+                ui.label(theme::title(p.label()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if r.as_ref().map(|r| r.installed).unwrap_or(false) && ui.add(secondary("Logga in…")).clicked() {
+                        app.login(p, None);
+                    }
+                });
+            });
+            if login_line(ui, r.as_ref(), app.check_started.elapsed().as_secs_f32()) { app.readiness.lock().unwrap().clear(); *app.checking.lock().unwrap() = false; app.check_providers(); }
+            if let Some(path) = r.as_ref().and_then(|r| r.path.clone()) {
+                ui.label(RichText::new(path).monospace().size(12.0).color(pal().ink3));
+            }
+            let note = match p {
+                Provider::Claude => "Använder ditt Claude-abonnemang. Noggrannhet, modell och behörighetsfrågor stöds fullt.",
+                Provider::Codex => "Använder ditt ChatGPT/Codex-konto. Kan inte fråga om lov i bakgrunden, så den kör i en sandlåda.",
+                Provider::OpenCode => "DeepSeek, OpenRouter och gratismodeller. Logga in via OpenCode eller lägg in en nyckel under API-nycklar.",
+                Provider::Antigravity => "Google Antigravity: Gemini 4 Neon för att planera och bygga, Hydrogen för snabba småjobb. Logga in första gången du startar det.",
+            };
+            ui.label(RichText::new(note).size(14.0).color(pal().ink2));
+        });
+        ui.add_space(6.0);
+    }
+}
+
+fn accounts(app: &mut JarvisApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        intro(ui, "Lägg till flera konton per tjänst (t.ex. tre Claude och två Codex) och välj konto per agent. Slår ett konto i taket byter Anton själv till nästa konto och fortsätter.");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !app.snap.accounts.is_empty() && ui.add(primary("+ Lägg till konto")).clicked() {
+                app.dialog = Some(Dialog::AddAccount { name: String::new(), provider: Provider::Claude });
+            }
+        });
+    });
+    ui.add_space(8.0);
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::title("Standard"));
+        intro(ui, "Din vanliga inloggning för varje AI-tjänst. Används när en agent inte har något eget konto valt.");
+    });
+    ui.add_space(6.0);
+    let list = app.snap.accounts.clone();
+    if list.is_empty() && empty_state(ui, "\u{E4C2}", "Inga extra konton än. Lägg till ett andra Claude- eller Codex-konto så byter Anton själv när ett tar slut.", "+ Lägg till konto") {
+        app.dialog = Some(Dialog::AddAccount { name: String::new(), provider: Provider::Claude });
+    }
+    for a in list {
+        let r = app.readiness_of(a.provider, Some(&a.id));
+        let used: usize = app.snap.teams.iter().map(|t| t.members.iter().filter(|m| m.account_id.as_deref() == Some(&a.id)).count()).sum();
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("\u{E4C2}").color(provider_color(a.provider)));
+                ui.label(theme::title(&a.name));
+                ui.label(RichText::new(a.provider.label()).size(12.0).color(provider_color(a.provider)));
+                ui.label(small(format!("· används av {used} agent{}", if used == 1 { "" } else { "er" })));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(ghost("\u{E4A6}")).on_hover_text("Ta bort kontot").clicked() {
+                        app.dialog = Some(Dialog::Confirm {
+                            title: format!("Ta bort {}?", a.name),
+                            body: "Agenter som använder kontot går tillbaka till Standard. Inloggningsfilerna i datamappen ligger kvar.".into(),
+                            action: ConfirmAction::DeleteAccount(a.id.clone()),
+                        });
+                    }
+                    if ui.add(secondary("Logga in…")).clicked() {
+                        app.login(a.provider, Some(&a));
+                    }
+                    if ui.add(ghost("\u{E036}")).on_hover_text("Kontrollera igen").clicked() {
+                        app.readiness.lock().unwrap().remove(&format!("{}:{}", a.provider.as_str(), a.id));
+                        app.check_providers();
+                    }
+                });
+            });
+            if login_line(ui, r.as_ref(), app.check_started.elapsed().as_secs_f32()) { app.readiness.lock().unwrap().clear(); *app.checking.lock().unwrap() = false; app.check_providers(); }
+            ui.label(RichText::new(&a.config_dir).monospace().size(12.0).color(pal().ink3));
+        });
+        ui.add_space(6.0);
+    }
+}
+
+pub fn add_account_dialog(app: &mut JarvisApp, ctx: &egui::Context, mut name: String, mut provider: Provider) -> Option<Dialog> {
+    let mut save = false;
+    let mut cancel = false;
+    let resp = egui::Modal::new(egui::Id::unique("add-account"))
+        .frame(egui::Frame::new().fill(pal().page).corner_radius(CornerRadius::same(theme::R_LG)).inner_margin(egui::Margin::same(24)))
+        .show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(heading("Lägg till konto"));
+            intro(ui, "Kontot får en egen inloggningsmapp. Efter att du sparat öppnas inloggningen i ett eget fönster.");
+            ui.add_space(6.0);
+            crate::dialogs::provider_picker(ui, &mut provider);
+            ui.label(RichText::new("Namn").size(12.0).color(pal().ink2));
+            let resp = ui.add(egui::TextEdit::singleline(&mut name).hint_text("t.ex. Jobb-Max").desired_width(f32::INFINITY));
+            crate::text_menu::attach(resp, &mut name);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ok = !name.trim().is_empty();
+                    if primary_when(ui, ok, "Spara och logga in", "Ge kontot ett namn först").clicked() {
+                        save = true;
+                    }
+                    if ui.add(secondary("Avbryt")).clicked() {
+                        cancel = true;
+                    }
+                    if !ok {
+                        ui.label(RichText::new("Ge kontot ett namn först").size(12.0).color(pal().ink2));
+                    }
+                });
+            });
+        });
+    if cancel || resp.should_close() {
+        return None;
+    }
+    if save {
+        let id = new_id();
+        let dir = app.data_dir.join("accounts").join(&id);
+        let a = Account { id, name: name.trim().to_string(), provider, config_dir: dir.display().to_string(), created_at: now_ms() };
+        if std::fs::create_dir_all(&dir).is_ok() && app.act(app.store.add_account(&a)).is_some() {
+            app.login(provider, Some(&a));
+            app.dirty = true;
+            app.refresh();
+            app.check_providers();
+            return None;
+        }
+    }
+    Some(Dialog::AddAccount { name, provider })
+}
+
+fn keys(app: &mut JarvisApp, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        intro(ui, "Nycklarna låses med ditt Windows-konto, så bara du kan läsa dem. De visas aldrig i klartext.");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !app.snap.secrets.is_empty() && ui.add(primary("+ Lägg till nyckel")).clicked() {
+                app.dialog = Some(Dialog::AddKey { name: String::new(), value: String::new(), share: true });
+            }
+        });
+    });
+    ui.add_space(8.0);
+    let list = app.snap.secrets.clone();
+    if list.is_empty() && empty_state(ui, "\u{E2D6}", "Inga nycklar sparade än. Lägg till en, eller hämta dem under \"Flytta från Agent Teams AI\".", "+ Lägg till nyckel") {
+        app.dialog = Some(Dialog::AddKey { name: String::new(), value: String::new(), share: true });
+    }
+    for k in list {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&k.name).monospace().strong());
+                ui.label(RichText::new(&k.masked).monospace().color(pal().ink2));
+                ui.label(small(format!("· från {}", k.source)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(ghost("\u{E4A6}")).clicked() {
+                        app.dialog = Some(Dialog::Confirm { title: format!("Ta bort {}?", k.name), body: "Nyckeln tas bort från Anton.".into(), action: ConfirmAction::DeleteKey(k.id.clone()) });
+                    }
+                    let mut share = k.share;
+                    if ui.checkbox(&mut share, "Ge till agenter").changed() {
+                        let r = app.store.set_secret_share(&k.id, share);
+                        app.act(r);
+                    }
+                });
+            });
+            if jarvis_core::secrets::changes_billing(&k.name) {
+                ui.label(RichText::new("Obs: den här nyckeln gör att agenter betalar via API i stället för ditt abonnemang.").size(12.0).color(pal().ochre));
+            }
+        });
+        ui.add_space(4.0);
+    }
+}
+
+pub fn add_key_dialog(app: &mut JarvisApp, ctx: &egui::Context, mut name: String, mut value: String, mut share: bool) -> Option<Dialog> {
+    let mut save = false;
+    let mut cancel = false;
+    let resp = egui::Modal::new(egui::Id::unique("add-key"))
+        .frame(egui::Frame::new().fill(pal().page).corner_radius(CornerRadius::same(theme::R_LG)).inner_margin(egui::Margin::same(24)))
+        .show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(heading("Lägg till API-nyckel"));
+            ui.label(RichText::new("Namn på nyckel").size(12.0).color(pal().ink2));
+            let resp = ui.add(egui::TextEdit::singleline(&mut name).hint_text("t.ex. DEEPSEEK_API_KEY eller EPOST_LOSENORD").desired_width(f32::INFINITY));
+            crate::text_menu::attach(resp, &mut name);
+            ui.label(RichText::new("Värde").size(12.0).color(pal().ink2));
+            let resp = ui.add(egui::TextEdit::singleline(&mut value).password(true).desired_width(f32::INFINITY));
+            crate::text_menu::attach_secret(resp, &mut value);
+            ui.checkbox(&mut share, "Ge nyckeln till agenterna när de körs");
+            if jarvis_core::secrets::changes_billing(&name) {
+                ui.colored_label(pal().ochre, "Den här nyckeln byter agenterna från abonnemang till API-betalning om den ges till dem.");
+            }
+            if let Err(e) = jarvis_core::secrets::validate_env_name(&name) {
+                if !name.is_empty() {
+                    ui.colored_label(pal().red, e.to_string());
+                }
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ok = jarvis_core::secrets::validate_env_name(&name).is_ok() && !value.trim().is_empty();
+                    let why = if name.trim().is_empty() { "Ange ett namn och värde" } else if value.trim().is_empty() { "Ange ett värde" } else { "Rätta namnet ovan först" };
+                    if primary_when(ui, ok, "Spara krypterat", why).clicked() {
+                        save = true;
+                    }
+                    if ui.add(secondary("Avbryt")).clicked() {
+                        cancel = true;
+                    }
+                    if !ok {
+                        ui.label(RichText::new(why).size(12.0).color(pal().ink2));
+                    }
+                });
+            });
+        });
+    if cancel || resp.should_close() {
+        return None;
+    }
+    if save {
+        let r = jarvis_core::secrets::seal(value.trim()).and_then(|sealed| {
+            app.store.put_secret(name.trim(), &sealed, &jarvis_core::secrets::mask(value.trim()), share, "manuellt")
+        });
+        if app.act(r).is_some() {
+            app.toast("Nyckeln är sparad krypterat");
+            return None;
+        }
+    }
+    Some(Dialog::AddKey { name, value, share })
+}
+
+fn migrate(app: &mut JarvisApp, ui: &mut egui::Ui) {
+    intro(ui, "Ta med dig allt från Agent Teams AI. Inget i Agent Teams AI ändras eller tas bort.");
+    ui.add_space(8.0);
+    // 1. Sign-ins.
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::title("1. Inloggningar"));
+        intro(ui, "Claude, Codex och OpenCode sparar inloggningen i sina egna mappar. Anton använder samma mappar via kontot Standard, så de följer med automatiskt.");
+        for l in jarvis_core::migrate::detect_logins() {
+            ui.horizontal(|ui| {
+                pill(ui, if l.found { pal().green } else { pal().gray }, if l.found { "Hittad" } else { "Saknas" });
+                ui.label(RichText::new(l.provider.label()).color(provider_color(l.provider)));
+                ui.label(RichText::new(&l.place).monospace().size(12.0).color(pal().ink3));
+            });
+        }
+    });
+    ui.add_space(8.0);
+    // 2. API keys.
+    if app.migrate.key_file.is_empty() {
+        app.migrate.key_file = jarvis_core::migrate::claude_dir().join("api-keys.json").display().to_string();
+    }
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::title("2. API-nycklar"));
+        intro(ui, "Läser Agent Teams AI:s nyckelfil, dekrypterar den lokalt och låser nycklarna med ditt Windows-konto. Värdena visas aldrig.");
+        ui.horizontal(|ui| {
+            let resp = ui.add(egui::TextEdit::singleline(&mut app.migrate.key_file).desired_width(460.0));
+            crate::text_menu::attach(resp, &mut app.migrate.key_file);
+            if ui.add(secondary("Välj fil…")).clicked() {
+                if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
+                    app.migrate.key_file = p.display().to_string();
+                }
+            }
+        });
+        let exists = std::path::Path::new(&app.migrate.key_file).exists();
+        if !exists {
+            ui.label(RichText::new("Ingen nyckelfil här. Om du inte sparat nycklar i Agent Teams AI finns inget att flytta.").size(12.0).color(pal().ink2));
+        }
+        if primary_when(ui, exists, "Importera nycklar", "Hittar ingen nyckelfil på den platsen").clicked() {
+            let src = jarvis_core::migrate::KeySources::from_machine();
+            match jarvis_core::migrate::read_agent_teams_keys(std::path::Path::new(&app.migrate.key_file), &src) {
+                Ok(r) => {
+                    let mut lines = vec![];
+                    for k in r.keys {
+                        let share = !jarvis_core::secrets::changes_billing(&k.name);
+                        let res = jarvis_core::secrets::seal(&k.value)
+                            .and_then(|s| app.store.put_secret(&k.name, &s, &jarvis_core::secrets::mask(&k.value), share, "Agent Teams AI"));
+                        lines.push(match res {
+                            Ok(()) => format!("\u{E182} {}", k.name),
+                            Err(e) => format!("\u{E4F8} {}: {e:#}", k.name),
+                        });
+                    }
+                    lines.extend(r.failed.into_iter().map(|f| format!("\u{E4F8} {f}")));
+                    if lines.is_empty() {
+                        lines.push("Filen innehöll inga nycklar.".into());
+                    }
+                    app.migrate.result = lines;
+                    app.dirty = true;
+                }
+                Err(e) => app.migrate.result = vec![format!("\u{E4F8} {e:#}")],
+            }
+        }
+        for l in &app.migrate.result {
+            ui.label(RichText::new(l).color(if l.starts_with('\u{E182}') { pal().green } else if l.starts_with('\u{E4F8}') { pal().red } else { pal().ink2 }));
+        }
+    });
+    ui.add_space(8.0);
+    // 3. Teams.
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::title("3. Team"));
+        let found = jarvis_core::migrate::find_agent_teams_teams(&jarvis_core::migrate::claude_dir());
+        if found.is_empty() {
+            ui.label(small("Hittade inga team från Agent Teams AI."));
+        }
+        for f in found {
+            let exists = app.snap.teams.iter().any(|t| t.team().name.eq_ignore_ascii_case(&f.name));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&f.name).strong());
+                ui.label(small(format!("{} medlemmar · {}", f.members.len(), if f.project_path.is_empty() { "ingen mapp" } else { &f.project_path })));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if exists {
+                        pill(ui, pal().green, "Finns i Anton");
+                    } else if ui.add(secondary("Importera")).clicked() {
+                        match import_found_team(app, &f) {
+                            Ok(id) => {
+                                app.toast(format!("{} är importerat", f.name));
+                                app.go(Route::Team(id));
+                            }
+                            Err(e) => app.toast_err(format!("{e:#}")),
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
+pub fn import_found_team(app: &mut JarvisApp, f: &jarvis_core::migrate::FoundTeam) -> anyhow::Result<String> {
+    let team = Team {
+        id: new_id(),
+        name: f.name.clone(),
+        description: "Importerat från Agent Teams AI".into(),
+        project_path: f.project_path.clone(),
+        permission_mode: PermissionMode::Auto,
+        isolate_plugins: false,
+        created_at: now_ms(),
+    };
+    let (mut lead, _) = f.lead.to_member(&team.id, 0);
+    lead.is_lead = true;
+    lead.name = "lead".into();
+    let mut members = vec![lead];
+    for (i, p) in f.members.iter().enumerate() {
+        members.push(p.to_member(&team.id, i as i64 + 1).0);
+    }
+    app.store.create_team(&team, &members)?;
+    app.store.touch_project(&team.project_path)?;
+    app.dirty = true;
+    Ok(team.id)
+}
+
+fn templates(app: &mut JarvisApp, ui: &mut egui::Ui) {
+    intro(ui, "Mallar sparar roller, modeller och instruktioner. Skapa ett team från en mall, eller spara ett team som mall från teamets Mer-meny.");
+    ui.add_space(8.0);
+    for t in app.snap.templates.clone() {
+        card_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(theme::title(&t.name));
+                if t.builtin {
+                    egui::Frame::new()
+                        .fill(pal().sunken)
+                        .corner_radius(CornerRadius::same(R_SM))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Inbyggd").size(12.0).color(pal().ink2));
+                        });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !t.builtin && ui.add(ghost("\u{E4A6}")).clicked() {
+                        app.dialog = Some(Dialog::Confirm { title: format!("Ta bort mallen {}?", t.name), body: "Team som skapats från mallen påverkas inte.".into(), action: ConfirmAction::DeleteTemplate(t.id.clone()) });
+                    }
+                    if ui.add(secondary("Skapa team")).clicked() {
+                        crate::dialogs::open_new_team_with(app, crate::dialogs::Source::Template);
+                        if let Some(Dialog::NewTeam(st)) = &mut app.dialog {
+                            st.template_id = t.id.clone();
+                            st.name = t.name.clone();
+                            st.members = t.members.clone();
+                            st.lead_prompt = t.lead_prompt.clone();
+                        }
+                    }
+                });
+            });
+            ui.label(small(&t.description));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Lead").size(12.0).color(pal().ink2));
+                for m in &t.members {
+                    ui.label(RichText::new(format!("· {}", m.name)).size(12.0).color(pal().ink2));
+                }
+            });
+        });
+        ui.add_space(6.0);
+    }
+}
+
+fn about(app: &mut JarvisApp, ui: &mut egui::Ui) {
+    card_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::title(format!("Anton {}", env!("CARGO_PKG_VERSION"))));
+        ui.label(small("Din personliga assistent för AI-team. Allt körs lokalt på din dator."));
+        ui.add_space(6.0);
+        let data = app.data_dir.display().to_string();
+        ui.horizontal(|ui| {
+            ui.label("Datamapp:");
+            ui.label(RichText::new(&data).monospace().color(pal().ink2));
+            if ui.add(ghost("Öppna")).clicked() {
+                app.open_folder(&data);
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Mapp med profiler:");
+            let kit_id = egui::Id::unique("about-kit-path");
+            let mut kit: String = ui.data_mut(|d| d.get_temp::<String>(kit_id)).unwrap_or_else(|| app.agent_kit_path());
+            let resp = ui.add(egui::TextEdit::singleline(&mut kit).desired_width(360.0));
+            let resp = crate::text_menu::attach(resp, &mut kit);
+            if resp.has_focus() || resp.changed() {
+                ui.data_mut(|d| d.insert_temp(kit_id, kit.clone()));
+            } else {
+                ui.data_mut(|d| d.remove_temp::<String>(kit_id));
+            }
+            if resp.lost_focus() || (resp.changed() && !resp.has_focus()) {
+                let r = app.store.set_meta("agent_kit_path", &kit);
+                app.act(r);
+                ui.data_mut(|d| d.remove_temp::<String>(kit_id));
+            }
+        });
+        ui.add_space(6.0);
+        intro(ui, "Så fungerar det: Anton startar varje agent lokalt på datorn bara när den har nya meddelanden. Agenterna samordnar arbetet och uppdaterar tavlan åt dig. Stänger du Anton stoppas alla agenter.");
+    });
+}
