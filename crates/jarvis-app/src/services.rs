@@ -107,12 +107,53 @@ fn start_system_sample(
     let out = services.sys.clone();
     let busy = services.sys_busy.clone();
     let sup = supervisor.clone();
-    std::thread::spawn(move || {
+    supervisor.spawn_worker(move || {
         let snap = collect();
         sup.record_learning_sys_sample(&snap);
         *out.lock().unwrap() = Some(snap);
         busy.store(false, Ordering::SeqCst);
     });
+}
+
+#[test]
+fn closing_profile_waits_for_a_pending_computer_sample() {
+    use jarvis_core::supervisor::{learning_db_path_for, Supervisor};
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("jarvis.db");
+    drop(jarvis_core::store::Store::open(&db).unwrap());
+    let sup = Supervisor::new(db, dir.path().into(), "fixture".into(), Arc::new(|_| None));
+    let services = Services::default();
+    let (release, collect) = channel();
+    let (entered, waiting) = channel();
+    let (closing, start) = channel();
+    let (done, returned) = channel();
+    let timeout = Duration::from_secs(4);
+    start_system_sample(&services, &sup, move || {
+        entered.send(()).unwrap();
+        collect.recv_timeout(timeout).unwrap();
+        Snapshot { taken_ms: 42, ..Snapshot::default() }
+    });
+    waiting.recv_timeout(timeout).unwrap();
+    let shutdown = std::thread::spawn(move || {
+        closing.send(()).unwrap();
+        sup.stop_all_and_wait(timeout);
+        done.send(()).unwrap();
+    });
+    start.recv_timeout(timeout).unwrap();
+    let early = returned.recv_timeout(Duration::from_millis(120));
+    release.send(()).unwrap();
+    shutdown.join().unwrap();
+    assert_eq!(early, Err(RecvTimeoutError::Timeout), "profile closed while sample was held");
+    returned.recv_timeout(timeout).unwrap();
+    assert_eq!(services.sys.lock().unwrap().as_ref().unwrap().taken_ms, 42);
+    let (path, _) = learning_db_path_for(dir.path());
+    let db = rusqlite::Connection::open(path).unwrap();
+    let count: i64 = db.query_row("SELECT count(*) FROM learn_events WHERE kind='sys'", [], |r| r.get(0)).unwrap();
+    assert_eq!(count, 1);
+    drop(db);
+    dir.close().unwrap();
 }
 
 fn computer(app: &mut JarvisApp) {
