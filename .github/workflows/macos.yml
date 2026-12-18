@@ -1,0 +1,36 @@
+name: macOS
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check-public.py
+      - run: python3 -m unittest discover -s scripts -p 'test_mac_bundle.py'
+      - run: swift test --package-path ios/JarvisKit
+      - run: swift test --package-path macOS
+        env:
+          ANTON_SCREENSHOTS: ${{ runner.temp }}/mac-preview
+      - run: bash scripts/build-mac.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-universal-${{ github.run_number }}
+          path: |
+            dist/Anton-macOS-universal.zip
+            dist/Anton-macOS-universal.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-preview-${{ github.run_number }}
+          path: ${{ runner.temp }}/mac-preview/*.png
+          if-no-files-found: warn
+          retention-days: 7
