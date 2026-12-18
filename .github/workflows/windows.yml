@@ -1,0 +1,31 @@
+name: Windows
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python scripts/check-public.py
+      - run: node scripts/glod-cadence.cjs
+      - run: cargo test --locked --workspace --no-fail-fast -- --test-threads=1
+      - run: cargo build --locked --release -p jarvis-app --bins
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-${{ github.run_number }}
+          path: |
+            target/release/jarvis.exe
+            target/release/jarvis-mcp.exe
+          if-no-files-found: error
+          retention-days: 7
