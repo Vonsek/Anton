@@ -1124,7 +1124,7 @@ fn phone_app_settings_show_the_code_and_renew_the_key() {
 }
 
 #[test]
-fn iphone_app_settings_show_the_build_and_the_sidestore_source() {
+fn mac_and_iphone_share_the_windows_host_even_when_an_archived_build_exists() {
     let env = seed();
     // A build as the updater leaves it.
     let dir = env.dir.join("ios").join("2");
@@ -1139,28 +1139,16 @@ fn iphone_app_settings_show_the_build_and_the_sidestore_source() {
     let key = h.state().prefs.mobile_token.clone();
     h.state_mut().go(Route::Settings(SettingsTab::Connections));
     settle(&mut h);
-    // Secondary Kopplingar sections start collapsed so the page stays compact; click to open iPhone-appen.
-    h.get_by_label_contains("iPhone-appen").click();
-    settle(&mut h);
-    save(&mut h, "19e-iphone-appen");
-    assert!(h.query_by_label("0.1.0 (bygge 2)").is_some(), "the build on this PC");
-    assert!(h.query_by_label("https://datorn.tailnet.ts.net/ios/source.json").is_some(), "the source address, without the key");
+    save(&mut h, "19e-pair-devices");
+    assert!(h.query_by_label("https://datorn.tailnet.ts.net").is_some(), "only the host name is visible");
     assert!(h.query_by_label_contains(&key).is_none(), "the key is never shown as text");
-    assert!(h.query_by_label("Kopiera källan").is_some() || h.query_by_label_contains("Kopiera källan").is_some());
-    assert!(h.query_by_label("Bygg ny version").is_some());
-    // Asking for a new version runs the updater (which never reaches GitHub in tests).
-    h.get_by_label("Leta efter ny version").click();
-    settle(&mut h);
-    for _ in 0..100 {
-        let s = crate::iphone::status().lock().unwrap().clone();
-        if s.busy.is_none() && s.error.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    settle(&mut h);
-    assert!(h.query_by_label_contains("gh används inte i testerna").is_some(), "the result shows on the page");
-    assert!(jarvis_core::ios::last_check(&env.dir).is_some(), "the daily timer restarts");
+    assert!(h.query_by_label_contains("Kopiera länken").is_some());
+    assert!(h.query_by_label_contains("Anton på Mac").is_some());
+    assert!(h.query_by_label_contains("Lägg till på hemskärmen").is_some());
+    assert!(h.query_by_label_contains("Bygg ny version").is_none());
+    assert!(h.query_by_label_contains("SideStore").is_none());
+    assert!(jarvis_core::ios::last_check(&env.dir).is_none(), "no automatic iOS update checks");
+    assert!(dir.join("Jarvis.ipa").is_file(), "do not remove a previous installation");
 }
 
 #[test]

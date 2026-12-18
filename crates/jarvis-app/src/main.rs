@@ -25,6 +25,7 @@ mod theme;
 mod text_menu;
 mod welcome;
 mod mobile;
+#[cfg(test)]
 mod iphone;
 mod services;
 mod voice;

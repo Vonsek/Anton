@@ -871,9 +871,6 @@ pub fn computer(app: &mut JarvisApp, ui: &mut egui::Ui) {
 
 pub fn connections(app: &mut JarvisApp, ui: &mut egui::Ui) {
     let team_names: Vec<String> = app.snap.teams.iter().map(|t| t.team().name.clone()).collect();
-    let data_dir = app.data_dir.clone();
-    let ios_link = crate::iphone::link(app);
-    let mut ios_check = false;
     let p = &mut app.prefs;
     let mut changed = false;
     let mut test_push = false;
@@ -923,7 +920,7 @@ pub fn connections(app: &mut JarvisApp, ui: &mut egui::Ui) {
     let mobile_sum = if p.mobile_on { "På" } else { "Av" };
     changed |= collapsible_section(ui, "mobile", "Mobilappen", mobile_sum, true, |ui| {
         let mut c = false;
-        c |= row(ui, "Styr Anton från telefonen", "Se vad teamen gör, godkänn, svara och prata med Anton var du än är. Går via Tailscale, ett gratis privat nät mellan dina enheter, så inget ligger öppet på internet.", |ui| {
+        c |= row(ui, "Anslut Mac och iPhone", "Använd samma Anton, projekt och meddelanden via Tailscale. Låt Windows-datorn vara igång.", |ui| {
             let c = toggle(ui, &mut p.mobile_on);
             if c && p.mobile_on {
                 start_phone = true;
@@ -935,13 +932,6 @@ pub fn connections(app: &mut JarvisApp, ui: &mut egui::Ui) {
         }
         c
     });
-    if p.mobile_on {
-        let ios_sum = if crate::iphone::installed(&data_dir).is_some() { "Hämtad" } else { "Ej hämtad" };
-        collapsible_section(ui, "iphone", "iPhone-appen", ios_sum, false, |ui| {
-            ios_check = iphone_app(ui, &data_dir, ios_link.as_ref());
-            false
-        });
-    }
     let push_sum = if p.phone_push { "På" } else { "Av" };
     changed |= collapsible_section(ui, "push", "Notiser till mobilen", push_sum, false, |ui| {
         let mut c = false;
@@ -1014,9 +1004,6 @@ pub fn connections(app: &mut JarvisApp, ui: &mut egui::Ui) {
     if start_phone && app.save_prefs() {
         app.start_phone_app();
     }
-    if ios_check {
-        crate::iphone::check_now(data_dir);
-    }
     if test_push {
         let topic = app.prefs.phone_topic.clone();
         match jarvis_core::connect::phone_push(&topic, "Anton", "Telefonen är kopplad. Här hamnar allt som behöver dig.", &[]) {
@@ -1071,11 +1058,13 @@ fn phone_app(ui: &mut egui::Ui, p: &mut jarvis_core::prefs::Prefs, changed: &mut
         Tailscale::Ready(url) => {
             let link = crate::mobile::phone_link(url, &p.mobile_token);
             ui.colored_label(pal().green, "Klart att koppla telefonen.");
-            step(ui, "1. Tailscale ska vara igång i telefonen.");
-            step(ui, "2. Skanna koden med kameran och öppna länken.");
-            step(ui, "3. Safari: Dela › Lägg till på hemskärmen. Nu är Anton en app.");
+            step(ui, "Mac: Öppna Anton på Mac och klistra in länken från den här datorn.");
+            step(ui, "iPhone: Starta Tailscale på telefonen.");
+            step(ui, "Skanna koden med kameran och öppna länken.");
+            step(ui, "Safari: Dela › Lägg till på hemskärmen.");
             ui.add_space(6.0);
             qr(ui, &link);
+            step(ui, "Länken och koden ger tillgång till Anton. Dela dem bara med dina egna enheter.");
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = S2;
@@ -1083,7 +1072,7 @@ fn phone_app(ui: &mut egui::Ui, p: &mut jarvis_core::prefs::Prefs, changed: &mut
                 if ui.add(secondary("\u{E196} Kopiera länken")).clicked() {
                     ui.ctx().copy_text(link.clone());
                 }
-                if ui.add(secondary("Byt nyckel")).on_hover_text("Gamla länkar och hemskärmsikoner slutar fungera").clicked() {
+                if ui.add(secondary("Byt nyckel")).on_hover_text("Alla dina enheter behöver ansluta på nytt").clicked() {
                     p.renew_mobile_token();
                     *changed = true;
                 }
@@ -1094,56 +1083,6 @@ fn phone_app(ui: &mut egui::Ui, p: &mut jarvis_core::prefs::Prefs, changed: &mut
         crate::mobile::setup_tailscale(p.mobile_port);
     }
     ui.add_space(10.0);
-}
-
-/// The native iPhone app: which build this PC has, and the SideStore source to add once.
-/// Returns true when the owner asks for a new version.
-fn iphone_app(ui: &mut egui::Ui, data_dir: &std::path::Path, link: Option<&(String, String)>) -> bool {
-    let mut check = false;
-    ui.add(egui::Label::new(RichText::new("En riktig app i stället för hemskärmslänken. Lägg till källan nedan i SideStore en gång, så hämtar telefonen nya versioner härifrån via Tailscale.").size(14.0).color(pal().ink2)).wrap());
-    ui.add_space(8.0);
-    let have = crate::iphone::installed(data_dir).unwrap_or_else(|| "Ingen hämtad än".into());
-    row(ui, "Version på datorn", "", |ui| {
-        ui.label(RichText::new(have).size(16.0).color(pal().ink));
-        false
-    });
-    let st = crate::iphone::status().lock().unwrap().clone();
-    if let Some(b) = st.busy {
-        ui.label(RichText::new(b).size(14.0).color(pal().ink2));
-    } else if let Some(e) = &st.error {
-        ui.colored_label(pal().red, e);
-    } else if let Some(m) = &st.message {
-        ui.label(RichText::new(m).size(14.0).color(pal().ink2));
-    }
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = S2;
-        check = ui.add_enabled(st.busy.is_none(), secondary("Leta efter ny version")).clicked();
-        if ui.add_enabled(st.busy.is_none(), secondary("Bygg ny version")).on_hover_text("Startar ett nytt bygge av appen på GitHub").clicked() {
-            crate::iphone::build_now();
-        }
-    });
-    ui.add_space(10.0);
-    match link {
-        Some((base, key)) => {
-            let src = jarvis_core::ios::source_url(base, key);
-            ui.label(RichText::new("Källa för SideStore: skanna eller kopiera, och lägg till under Sources.").size(14.0).color(pal().ink2));
-            ui.add_space(6.0);
-            qr(ui, &src);
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = S2;
-                // The key stays out of sight; the code and the copy button carry it.
-                ui.label(RichText::new(format!("{}/ios/source.json", base.trim_end_matches('/'))).monospace().size(14.0).color(pal().accent_ink));
-                if ui.add(secondary("\u{E196} Kopiera källan")).clicked() {
-                    ui.ctx().copy_text(src.clone());
-                }
-            });
-        }
-        None => {
-            ui.label(RichText::new("Källan visas här när Tailscale är klart ovan.").size(14.0).color(pal().ink2));
-        }
-    }
-    check
 }
 
 /// A QR code for the phone, drawn straight with the painter.

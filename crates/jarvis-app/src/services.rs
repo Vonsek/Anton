@@ -97,7 +97,6 @@ pub fn tick(app: &mut JarvisApp, ctx: &egui::Context) {
     voice(app, ctx);
     speak_replies(app);
     auto_update(app, ctx);
-    crate::iphone::tick(app);
 }
 
 fn computer(app: &mut JarvisApp) {

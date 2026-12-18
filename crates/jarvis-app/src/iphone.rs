@@ -1,27 +1,10 @@
-//! The iPhone app in settings: fetches new builds from GitHub in the background, once a day
-//! while Jarvis runs with the phone app on, and whenever the owner asks.
+//! Fixtures for archived iPhone packages. Desktop builds never check or dispatch iOS builds.
 
-use crate::app::JarvisApp;
 use jarvis_core::ios::{self, Gh};
 use jarvis_core::model::now_ms;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
-#[derive(Clone, Default)]
-pub struct Status {
-    /// What is running right now.
-    pub busy: Option<&'static str>,
-    pub message: Option<String>,
-    pub error: Option<String>,
-}
-
-pub fn status() -> Arc<Mutex<Status>> {
-    static S: OnceLock<Arc<Mutex<Status>>> = OnceLock::new();
-    S.get_or_init(Default::default).clone()
-}
-
+use std::sync::{Mutex, OnceLock};
 /// The newest build on disk per data folder, read once and again after each check,
 /// so the settings page does not scan the disk every frame.
 fn installed_cache() -> &'static Mutex<HashMap<PathBuf, Option<String>>> {
@@ -38,11 +21,6 @@ fn reload_installed(data_dir: &Path) {
     installed_cache().lock().unwrap().insert(data_dir.to_path_buf(), ios::newest(data_dir).map(|b| b.label()));
 }
 
-#[cfg(not(test))]
-fn gh() -> Box<dyn Gh + Send> {
-    Box::new(ios::GhCli)
-}
-
 /// Tests never reach GitHub.
 #[cfg(test)]
 fn gh() -> Box<dyn Gh + Send> {
@@ -55,39 +33,6 @@ fn gh() -> Box<dyn Gh + Send> {
     Box::new(NoGh)
 }
 
-/// The Tailscale address and the phone key, when the phone can reach this PC.
-pub fn link(app: &JarvisApp) -> Option<(String, String)> {
-    match &crate::mobile::status().lock().unwrap().tailscale {
-        crate::mobile::Tailscale::Ready(url) if app.prefs.mobile_token.len() >= 20 => Some((url.clone(), app.prefs.mobile_token.clone())),
-        _ => None,
-    }
-}
-
-fn run(busy: &'static str, job: impl FnOnce() -> anyhow::Result<String> + Send + 'static) {
-    let st = status();
-    {
-        let mut s = st.lock().unwrap();
-        if s.busy.is_some() {
-            return;
-        }
-        *s = Status { busy: Some(busy), ..Default::default() };
-    }
-    std::thread::spawn(move || {
-        let r = job();
-        let mut s = st.lock().unwrap();
-        s.busy = None;
-        match r {
-            Ok(m) => s.message = Some(m),
-            Err(e) => s.error = Some(format!("{e:#}")),
-        }
-    });
-}
-
-/// Looks for a newer build now.
-pub fn check_now(data_dir: PathBuf) {
-    run("Letar efter ny version…", move || check_job(&data_dir, &*gh()));
-}
-
 /// One check: ask GitHub, note the time and read the newest build again.
 fn check_job(data_dir: &Path, gh: &dyn Gh) -> anyhow::Result<String> {
     let r = ios::check(data_dir, gh);
@@ -96,33 +41,9 @@ fn check_job(data_dir: &Path, gh: &dyn Gh) -> anyhow::Result<String> {
     Ok(r?.message())
 }
 
-/// Asks GitHub Actions to build a new version.
-pub fn build_now() {
-    run("Startar ett bygge på GitHub…", || {
-        ios::dispatch(&*gh())?;
-        Ok("GitHub bygger en ny version. Det tar ett par minuter; tryck sedan Leta efter ny version.".into())
-    });
-}
-
 /// The daily look: only with the phone app on, and not more than once a day.
 fn wants_check(mobile_on: bool, last: Option<i64>, now: i64) -> bool {
     mobile_on && ios::due(last, now)
-}
-
-/// Runs every frame; reads the disk at most every ten minutes.
-pub fn tick(app: &JarvisApp) {
-    static LOOKED: Mutex<Option<Instant>> = Mutex::new(None);
-    if cfg!(test) || !app.prefs.mobile_on {
-        return;
-    }
-    let mut looked = LOOKED.lock().unwrap();
-    if looked.is_some_and(|t| t.elapsed() < Duration::from_secs(600)) {
-        return;
-    }
-    *looked = Some(Instant::now());
-    if wants_check(app.prefs.mobile_on, ios::last_check(&app.data_dir), now_ms()) {
-        check_now(app.data_dir.clone());
-    }
 }
 
 #[cfg(test)]

@@ -1079,6 +1079,21 @@ mod tests {
     }
 
     #[test]
+    fn renewed_pairing_revokes_existing_mac_and_browser_sessions() {
+        let e = env();
+        let state = format!("{}/api/state", e.base);
+        let mac = |key: &str| code(ureq::get(&state).set("X-Jarvis-Key", key).call());
+        let browser = |key: &str| code(ureq::get(&state).set("Cookie", &format!("jk={key}")).call());
+        assert_eq!((mac(&e.token), browser(&e.token)), (200, 200));
+        let mut prefs = Prefs::load(&e.store);
+        prefs.renew_mobile_token();
+        prefs.save(&e.store).unwrap();
+        assert_eq!((mac(&e.token), browser(&e.token)), (401, 401));
+        assert_eq!(code(ureq::get(&phone_link(&e.base, &e.token)).call()), 401);
+        assert_eq!((mac(&prefs.mobile_token), browser(&prefs.mobile_token)), (200, 200));
+    }
+
+    #[test]
     fn glod_assets_and_private_greeting() {
         let e = env();
         e.store.set_meta("user_name", "Alex Exempel").unwrap();

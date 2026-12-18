@@ -70,7 +70,7 @@ The Windows UI tests use fictional projects. Set `JARVIS_SHOTS` to an empty fold
 <summary>Voice and devices</summary>
 
 - Etiketter: `Röst`, `Kopplingar`, `Läs överlämningar`, `Håll inne och prata`, `Läs upp svar`, `Tillbaka`, `Skicka`
-- Sample values · `Tjänster och behörigheter`, `Discord`, `DaVinci Resolve`, `Lokal modell`, `Ladda ner`, `Redo på datorn`, `Klart att koppla telefonen.`, `Kopiera källan`, `Bygg ny version`, `0.1.0 (bygge 2)`, `https://datorn.tailnet.ts.net/ios/source.json`
-- Screenshots · `18-rost.png`, `18-rost-lokal.png`, `19-kopplingar.png`, `19c-mobilappen.png`, `19d-kopplingar-hela.png`, `19e-iphone-appen.png`
+- Sample values · `Tjänster och behörigheter`, `Discord`, `DaVinci Resolve`, `Lokal modell`, `Ladda ner`, `Redo på datorn`, `Klart att koppla telefonen.`, `Anslut Mac och iPhone`, `Kopiera länken`, `https://datorn.tailnet.ts.net`
+- Screenshots · `18-rost.png`, `18-rost-lokal.png`, `19-kopplingar.png`, `19c-mobilappen.png`, `19d-kopplingar-hela.png`, `19e-pair-devices.png`
 
 </details>
