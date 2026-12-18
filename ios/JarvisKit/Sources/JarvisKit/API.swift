@@ -61,8 +61,9 @@ public struct API: Sendable {
         return post("api/edit", ["team": team, "id": id, "expected": expected, "text": text])
     }
 
-    public func upload(_ bytes: Data, named name: String) -> URLRequest {
-        var r = request("api/upload", query: "name=\(Self.encode(name))", timeout: 120)
+    public func upload(_ bytes: Data, named name: String, to chat: ChatID = .jarvis) -> URLRequest {
+        let scope = chat.teamID.map { "team=\(Self.encode($0))&" } ?? ""
+        var r = request("api/upload", query: scope + "name=\(Self.encode(name))", timeout: 120)
         r.httpMethod = "POST"
         r.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         r.httpBody = bytes
@@ -75,6 +76,10 @@ public struct API: Sendable {
 
     public func decide(permission id: String, allow: Bool) -> URLRequest {
         post("api/decide", DecideBody(id: id, allow: allow))
+    }
+
+    public func interrupt(member: String) -> URLRequest {
+        post("api/interrupt", MemberBody(member: member))
     }
 
     public func retry(member: String) -> URLRequest {

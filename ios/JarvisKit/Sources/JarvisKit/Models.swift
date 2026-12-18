@@ -316,7 +316,7 @@ public struct TeamDetail: Decodable, Equatable, Sendable {
     public var logs: [LogItem]
     public var perms: [Permission]
 
-    enum CodingKeys: String, CodingKey { case id, name, launched, status, headline, members, messages, tasks, logs, perms, goal, roadmap, roadmapError = "roadmap_error" }
+    enum CodingKeys: String, CodingKey { case id, name, launched, status, headline, members, messages, tasks, logs, perms, goal, roadmap, roadmapError }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
