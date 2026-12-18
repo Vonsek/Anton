@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 struct Env {
-    _tmp: tempfile::TempDir,
+    tmp: Option<tempfile::TempDir>,
     dir: PathBuf,
     sup: Supervisor,
     team_id: String,
@@ -20,9 +20,21 @@ struct Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        // Background answer/quick-answer threads hold jarvis.db open; stop and wait for
-        // them before `_tmp` removes the folder (Windows refuses to delete open files).
+        // A silent TempDir drop masks file locks. Report the OS error and the
+        // remaining synthetic fixture names, without reading any file contents.
         self.sup.stop_all_and_wait(std::time::Duration::from_secs(5));
+        if let Some(tmp) = self.tmp.take() {
+            if let Err(error) = tmp.close() {
+                let left = std::fs::read_dir(&self.dir).and_then(|entries| {
+                    entries.map(|item| item.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>()
+                });
+                if std::thread::panicking() {
+                    eprintln!("Profile cleanup failed: {error}, remaining: {left:?}");
+                } else {
+                    panic!("Profile cleanup failed: {error}, remaining: {left:?}");
+                }
+            }
+        }
     }
 }
 
@@ -136,7 +148,7 @@ fn seed() -> Env {
         s.add_log(&t, who, kind, text).unwrap();
     }
     s.create_permission(&t, "netcode", "Bash", r#"{"command":"cargo bench -p net"}"#).unwrap();
-    Env { _tmp: tmp, dir, sup, team_id: t }
+    Env { tmp: Some(tmp), dir, sup, team_id: t }
 }
 
 fn shots_dir() -> PathBuf {
