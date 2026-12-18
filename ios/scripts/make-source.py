@@ -28,7 +28,7 @@ import zipfile
 SOURCE_ID = "org.antonlocal.app.source"
 BUNDLE_ID = "org.antonlocal.app"
 DEVELOPER = "Anton"
-DESCRIPTION = ("Jarvis i telefonen: chatta med Jarvis och teamens leads, svara Ja eller Nej "
+DESCRIPTION = ("Chatta med Anton, följ dina projekt, svara ja eller nej "
                "på det som behöver dig och prata in meddelanden. Ansluter bara till din egen dator.")
 TINT = "2E3B45"
 KEEP_VERSIONS = 10
@@ -68,7 +68,7 @@ def build_source(info, size, sha256, download_url, icon_url, source_url, notes, 
     versions = [version] + older[:KEEP_VERSIONS - 1]
     privacy = {k: v for k, v in sorted(info.items()) if k.endswith("UsageDescription")}
     app = {
-        "name": "Jarvis",
+        "name": "Anton",
         "bundleIdentifier": BUNDLE_ID,
         "developerName": DEVELOPER,
         "subtitle": "Dina AI-team i fickan",
@@ -87,7 +87,7 @@ def build_source(info, size, sha256, download_url, icon_url, source_url, notes, 
         "size": size,
     }
     return {
-        "name": "Jarvis",
+        "name": "Anton",
         "identifier": SOURCE_ID,
         "sourceURL": source_url,
         "iconURL": icon_url,

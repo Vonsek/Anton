@@ -70,7 +70,7 @@ public enum PairingError: Error, Equatable, Sendable {
         case .missingAddress: return "Skriv in datorns adress."
         case .badAddress: return "Adressen ser inte rätt ut. Den börjar oftast med https:// och slutar på .ts.net."
         case .missingKey: return "Nyckeln saknas. Skanna QR-koden eller skriv in nyckeln från datorn."
-        case .badKey: return "Nyckeln ser inte rätt ut. Kopiera den igen från Jarvis på datorn."
+        case .badKey: return "Nyckeln ser inte rätt ut. Kopiera den igen från Anton på datorn."
         }
     }
 }

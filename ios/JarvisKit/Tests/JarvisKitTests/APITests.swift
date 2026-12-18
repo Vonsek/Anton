@@ -119,8 +119,12 @@ final class ResponseTests: XCTestCase {
         }
     }
 
+    func testPairingPointsAtTheCurrentDesktopApp() {
+        XCTAssertEqual(PairingError.badKey.message, "Nyckeln ser inte rätt ut. Kopiera den igen från Anton på datorn.")
+    }
+
     func testNetworkErrorsAreExplained() {
-        XCTAssertEqual(JarvisError.wrap(URLError(.timedOut)), .offline("Datorn svarar inte. Är den vaken och är Jarvis igång?"))
+        XCTAssertEqual(JarvisError.wrap(URLError(.timedOut)), .offline("Datorn svarar inte. Är den vaken och är Anton igång?"))
         XCTAssertEqual(JarvisError.wrap(URLError(.cannotFindHost)), .offline("Hittar inte datorn. Är Tailscale igång i telefonen?"))
         XCTAssertEqual(JarvisError.wrap(JarvisError.unauthorized), .unauthorized)
         if case .offline = JarvisError.wrap(NSError(domain: "x", code: 1)) {} else { XCTFail("unknown errors count as offline") }

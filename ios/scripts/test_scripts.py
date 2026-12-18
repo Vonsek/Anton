@@ -102,6 +102,12 @@ class MakeSourceTests(unittest.TestCase):
         return make_source.build_source(info, size, sha, "https://x.invalid/Jarvis.ipa", "https://x.invalid/icon.png",
                                         "https://x.invalid/source.json", "Nytt", "2026-12-16T12:00:00Z", previous)
 
+    def test_installer_names_match_the_iphone_app(self):
+        manifest = self.source()
+        app = manifest["apps"][0]
+        self.assertEqual((manifest["name"], app["name"]), ("Anton", "Anton"))
+        self.assertNotIn("Jarvis", app["localizedDescription"])
+
     def test_has_every_field_altstore_and_sidestore_read(self):
         s = self.source()
         self.assertEqual(make_source.validate(s), [])
