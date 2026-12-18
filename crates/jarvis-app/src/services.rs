@@ -99,6 +99,22 @@ pub fn tick(app: &mut JarvisApp, ctx: &egui::Context) {
     auto_update(app, ctx);
 }
 
+fn start_system_sample(
+    services: &Services,
+    supervisor: &jarvis_core::supervisor::Supervisor,
+    collect: impl FnOnce() -> Snapshot + Send + 'static,
+) {
+    let out = services.sys.clone();
+    let busy = services.sys_busy.clone();
+    let sup = supervisor.clone();
+    std::thread::spawn(move || {
+        let snap = collect();
+        sup.record_learning_sys_sample(&snap);
+        *out.lock().unwrap() = Some(snap);
+        busy.store(false, Ordering::SeqCst);
+    });
+}
+
 fn computer(app: &mut JarvisApp) {
     let s = &mut app.services;
     // The Dator page sets this every frame it is open.
@@ -126,15 +142,7 @@ fn computer(app: &mut JarvisApp) {
     let every = if fast { Duration::from_secs(4) } else { Duration::from_secs(60) };
     if s.sys_at.map(|t| t.elapsed() > every).unwrap_or(true) && !s.sys_busy.swap(true, Ordering::SeqCst) {
         s.sys_at = Some(Instant::now());
-        let out = s.sys.clone();
-        let busy = s.sys_busy.clone();
-        let sup = app.sup.clone();
-        std::thread::spawn(move || {
-            let snap = syswatch::snapshot();
-            sup.record_learning_sys_sample(&snap);
-            *out.lock().unwrap() = Some(snap);
-            busy.store(false, Ordering::SeqCst);
-        });
+        start_system_sample(s, &app.sup, syswatch::snapshot);
     }
     // Each warning at most once an hour.
     let warnings = s.sys.lock().unwrap().as_ref().map(|x| x.warnings(app.prefs.disk_warn_gb, app.prefs.ram_warn_pct)).unwrap_or_default();
