@@ -25,6 +25,8 @@ En personlig assistent för Windows med en gemensam huvudchatt, projektteam och 
 
 Huvudchatten håller ihop svaren från projekten. I projektvyn kan du följa arbetet eller skriva direkt till ett team. En uppgift som är klar på tavlan kan fortfarande sakna testbevis eller bekräftad driftsättning.
 
+Se [Hitta i Anton](docs/feature-map.md) för en guide till menyer och projektvyer.
+
 ## Mobil
 
 För mobilwebben behöver du ha Anton igång på datorn. Installera Tailscale på dator och telefon och anslut dem till samma privata nätverk. Öppna **Inställningar → Kopplingar → Mobilappen** på datorn och följ anvisningarna. Behandla länken och QR-koden som en nyckel till din dator.
