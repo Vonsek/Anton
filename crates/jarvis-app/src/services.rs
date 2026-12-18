@@ -113,7 +113,7 @@ fn computer(app: &mut JarvisApp) {
         let refresh = s.observations_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(30));
         if refresh { s.observations_at = Some(Instant::now()); }
         let error = s.observations_error.clone();
-        std::thread::spawn(move || {
+        app.sup.spawn_worker(move || {
             sup.poll_resources();
             if refresh {
                 *error.lock().unwrap() = sup.update_observations().err().map(|e| e.to_string());
@@ -371,6 +371,33 @@ fn auto_update(app: &mut JarvisApp, ctx: &egui::Context) {
         app.services.idle_since = None;
         app.restart_into_update(ctx);
     }
+}
+
+#[test]
+fn closing_the_profile_waits_for_the_resource_monitor() {
+    use jarvis_core::supervisor::Supervisor;
+    let dir = tempfile::tempdir().unwrap();
+    let sup = Supervisor::new(dir.path().join("jarvis.db"), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+    let mut app = JarvisApp::headless(&egui::Context::default(), dir.path().into(), sup.clone()).unwrap();
+    // Hold the final hand-off so a fast computer cannot mask an untracked worker.
+    let errors = app.services.observations_error.clone();
+    let hold = errors.lock().unwrap();
+    let busy = app.services.res_busy.clone();
+    computer(&mut app);
+    assert!(busy.load(Ordering::SeqCst));
+    drop(app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        sup.stop_all_and_wait(Duration::from_secs(5));
+        tx.send(busy.load(Ordering::SeqCst)).unwrap();
+    });
+    let too_early = rx.recv_timeout(Duration::from_millis(250));
+    drop(hold);
+    waiter.join().unwrap();
+    assert!(matches!(too_early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "shutdown returned while the monitor could still reopen the profile: {too_early:?}");
+    assert!(!rx.recv().unwrap());
+    dir.close().unwrap();
 }
 
 #[test]

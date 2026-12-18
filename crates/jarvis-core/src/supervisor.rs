@@ -1545,7 +1545,9 @@ impl Supervisor {
         self.inner.lock().unwrap().quick_running.keys().cloned().collect()
     }
 
-    fn spawn_worker<F: FnOnce() + Send + 'static>(&self, work: F) {
+    /// Register background users of the profile before handing work to another
+    /// thread. Shutdown can then wait for the final database handle to close.
+    pub fn spawn_worker<F: FnOnce() + Send + 'static>(&self, work: F) {
         self.inner.lock().unwrap().workers += 1;
         let guard = WorkerGuard { inner: self.inner.clone() };
         std::thread::spawn(move || {
