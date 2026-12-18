@@ -809,10 +809,10 @@ fn about(app: &mut JarvisApp, ui: &mut egui::Ui) {
             }
         });
         ui.horizontal(|ui| {
-            ui.label("Mapp med profiler:");
+            let kit_label = ui.label("Mapp med profiler:");
             let kit_id = egui::Id::unique("about-kit-path");
             let mut kit: String = ui.data_mut(|d| d.get_temp::<String>(kit_id)).unwrap_or_else(|| app.agent_kit_path());
-            let resp = ui.add(egui::TextEdit::singleline(&mut kit).desired_width(360.0));
+            let resp = ui.add(egui::TextEdit::singleline(&mut kit).desired_width(360.0)).labelled_by(kit_label.id);
             let resp = crate::text_menu::attach(resp, &mut kit);
             if resp.has_focus() || resp.changed() {
                 ui.data_mut(|d| d.insert_temp(kit_id, kit.clone()));

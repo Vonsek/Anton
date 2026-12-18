@@ -2240,15 +2240,10 @@ fn typing_in_the_kit_folder_does_not_save_on_every_key() {
     settle(&mut h);
     assert!(store(&env).get_meta("agent_kit_path").is_none(), "starts unset");
     let kit_value = |h: &Harness<'static, JarvisApp>| {
-        h.get_all_by_role(Role::TextInput)
-            .find(|n| n.value().as_deref().is_some_and(|v| v.starts_with("K:")))
-            .and_then(|n| n.value())
-            .unwrap_or_default()
+        h.get_by_role_and_label(Role::TextInput, "Mapp med profiler:").value().unwrap_or_default()
     };
-    h.get_all_by_role(Role::TextInput)
-        .find(|n| n.value().as_deref().is_some_and(|v| v.starts_with("K:")))
-        .expect("kit field")
-        .focus();
+    assert_eq!(kit_value(&h), h.state().agent_kit_path());
+    h.get_by_role_and_label(Role::TextInput, "Mapp med profiler:").focus();
     settle(&mut h);
     h.input_mut().events.push(egui::Event::Text("Q".into()));
     settle(&mut h);
