@@ -11,6 +11,22 @@ public struct Pairing: Equatable, Codable, Sendable {
         self.key = key
     }
 
+    /// A desktop companion accepts only the single secure pairing link
+    /// generated in Windows settings. Do not silently drop extra parameters.
+    public static func desktopLink(address: String) -> Result<Pairing, PairingError> {
+        let link = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parts = URLComponents(string: link),
+              parts.scheme?.lowercased() == "https",
+              let host = parts.host, !host.isEmpty,
+              parts.user == nil, parts.password == nil, parts.fragment == nil,
+              parts.path.isEmpty || parts.path == "/",
+              let items = parts.queryItems, items.count == 1, items[0].name == "k",
+              let value = items[0].value, isValidKey(value),
+              !link.contains("\\")
+        else { return .failure(.badAddress) }
+        return parse(address: link)
+    }
+
     /// Reads what the owner scanned, pasted or typed. A full link carries its own key;
     /// otherwise the key comes from the separate field.
     public static func parse(address rawAddress: String, key rawKey: String = "") -> Result<Pairing, PairingError> {
