@@ -80,19 +80,32 @@ pub fn ease_out_back(t: f32) -> f32 {
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
 }
 
+#[derive(Clone, Default)]
+struct Entrances {
+    pass: u64,
+    visible: std::collections::HashMap<Id, (f64, u64)>,
+}
+
+impl Entrances {
+    fn start(&mut self, id: Id, now: f64, pass: u64) -> f64 {
+        // A notification or milestone that left the view has no active
+        // animation. Sweep once per pass so IDs can follow changing messages.
+        if self.pass != pass {
+            self.visible.retain(|_, (_, last)| pass.saturating_sub(*last) <= 1);
+            self.pass = pass;
+        }
+        let entry = self.visible.entry(id).or_insert((now, pass));
+        entry.1 = pass;
+        entry.0
+    }
+}
+
 /// 0 → 1 over `dur` seconds, starting the first frame `id` is drawn plus `delay`.
 pub fn appear_with(ctx: &Context, id: Id, delay: f32, dur: f32) -> f32 {
     let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
-    // (start time, last pass drawn). Something that was off screen for a frame starts over,
-    // so a reopened dialog or page animates in again.
     let start = ctx.data_mut(|d| {
-        let slot = d.get_temp_mut_or_insert_with(id.with("appear"), || (now, pass));
-        if pass > slot.1 + 1 {
-            slot.0 = now;
-        }
-        slot.1 = pass;
-        slot.0
+        d.get_temp_mut_or_default::<Entrances>(Id::unique("entrances")).start(id, now, pass)
     });
     // The app schedules the next animation frame for all visible views.
     (((now - start) as f32 - delay) / dur).clamp(0.0, 1.0)
@@ -177,6 +190,46 @@ pub fn think_lift(t: f32, i: usize, still: bool) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_home_notifications_release_departed_animation_keys() {
+        use egui_kittest::Harness;
+        #[derive(Default)]
+        struct View {
+            update: usize,
+            hidden: bool,
+            progress: f32,
+        }
+        let mut h = Harness::builder().build_ui_state(|ui, state: &mut View| {
+            if !state.hidden {
+                state.progress = appear_with(ui.ctx(), Id::unique("unchanged"), 0., 0.1);
+            }
+            for team in 0..4 {
+                let key = format!("reply:{team}:lead:{}", state.update);
+                enter(ui, Id::unique(("todo", key)), team, 6., |ui| {
+                    ui.label("Needs a reply");
+                });
+            }
+        }, View::default());
+        h.run_steps(45);
+        assert_eq!(h.state().progress, 1.);
+        let initial = h.ctx.data(|d| d.len());
+        for update in 1..=512 {
+            h.state_mut().update = update;
+            h.step();
+            assert_eq!(h.state().progress, 1., "a stable row started over");
+        }
+        let retained = h.ctx.data(|d| d.len());
+        eprintln!("512 updates across four teams, UI entries {initial} to {retained}");
+        assert!(retained <= initial + 8, "one-shot notifications left permanent keys");
+        let rows = h.ctx.data(|d| d.get_temp::<Entrances>(Id::unique("entrances"))).unwrap();
+        assert!(rows.visible.len() <= 9, "expired rows moved to another unbounded cache");
+        h.state_mut().hidden = true;
+        h.run_steps(2);
+        h.state_mut().hidden = false;
+        h.step();
+        assert_eq!(h.state().progress, 0., "reopened notification did not animate");
+    }
 
     #[test]
     fn click_survives_page_transition_ending_on_release() {
