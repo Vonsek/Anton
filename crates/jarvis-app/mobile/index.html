@@ -349,8 +349,9 @@ async function readReply(response) {
   return payload;
 }
 
-async function fetchReply(path, options, timeout) {
-  const request = new AbortController();
+const transcriptions = new Set();
+async function fetchReply(path, options, timeout, request = new AbortController()) {
+  if (path.startsWith('/api/voice')) transcriptions.add(request);
   const timer = setTimeout(() => request.abort(), timeout);
   try {
     const response = await fetch(path, {...options, signal:request.signal});
@@ -362,6 +363,7 @@ async function fetchReply(path, options, timeout) {
       : word('Offline'));
   } finally {
     clearTimeout(timer);
+    transcriptions.delete(request);
   }
 }
 
@@ -995,13 +997,18 @@ $('#filepick').onchange = async e => {
   const picked = [...(e.target.files || [])]; e.target.value = '';
   const box = attachTarget; attachTarget = null;
   if (!picked.length || !box) return;
-  uploads.set(box, (uploads.get(box) || 0) + 1);
+  const batch = new AbortController();
+  const active = uploads.get(box) || new Set();
+  active.add(batch);
+  uploads.set(box, active);
   try {
     render();
     for (const f of picked) {
+      if (batch.signal.aborted) break;
       try {
         toast(word('Attach file') + ' · ' + f.name + '…');
-        const j = await fetchReply('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f}, 120000);
+        const j = await fetchReply('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f}, 120000, batch);
+        if (batch.signal.aborted) break;
         if (j.ok !== true || typeof j.path !== 'string' || !j.path.trim()) {
           throw new Error(j.error || word('The server returned an unexpected response.'));
         }
@@ -1010,9 +1017,8 @@ $('#filepick').onchange = async e => {
       } catch (err) { toast(err.message, true); }
     }
   } finally {
-    const left = uploads.get(box) - 1;
-    if (left) uploads.set(box, left);
-    else uploads.delete(box);
+    active.delete(batch);
+    if (!active.size) uploads.delete(box);
     render();
   }
 };
@@ -1360,13 +1366,23 @@ function cancelPress() {
 
 function suspendMicrophones() {
   cancelPress();
+  for (const request of transcriptions) request.abort();
   if (conv || convStarting || convOn) {
     convOn = false;
     stopConv();
     setConvBtn();
   }
 }
-window.addEventListener('pagehide', suspendMicrophones);
+// Keep accepted attachments and drafts. An interrupted batch must not start
+// the next upload on its own when a suspended page reconnects.
+function suspendTransfers() {
+  suspendMicrophones();
+  for (const batches of uploads.values()) {
+    for (const batch of batches) batch.abort();
+  }
+}
+window.addEventListener('pagehide', suspendTransfers);
+window.addEventListener('offline', suspendTransfers);
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) suspendMicrophones();
 });

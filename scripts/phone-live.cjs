@@ -568,6 +568,138 @@ async function liveRoadmapPosition(browser) {
   await page.close();
 }
 
+async function interruptedUploads(browser) {
+  for (const reason of ['offline','pagehide']) {
+    const {page, errors} = await phone(browser, 'en');
+    const sent = [];
+    await page.route('**/api/say', route => {
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({json:{ok:true}});
+    });
+    await page.click('.start[data-team="jarvis"]');
+    await page.evaluate(() => {
+      const original = window.fetch;
+      window.fileTransfers = {names:[], cancelled:0};
+      window.fetch = (url, opts) => {
+        if (!url.startsWith('/api/upload?')) return original(url, opts);
+        const name = opts.body.name;
+        const log = window.fileTransfers;
+        log.names.push(name);
+        if (log.names.length !== 2) return Promise.resolve(Response.json({ok:true, path:'store/' + name, name}));
+        return new Promise((_, reject) => {
+          opts.signal.addEventListener('abort', () => {
+            log.cancelled++;
+            reject(new DOMException('Interrupted', 'AbortError'));
+          }, {once:true});
+        });
+      };
+    });
+    const choose = async names => {
+      const chooser = page.waitForEvent('filechooser');
+      await page.locator('.att').click();
+      await (await chooser).setFiles(names.map(name => ({name, mimeType:'text/plain', buffer:Buffer.from('fixture')})));
+    };
+    const editor = page.locator('#in-jarvis');
+    await editor.fill('Read the files');
+    await choose(['ready.txt','pending.txt','queued.txt']);
+    await page.waitForFunction(() => window.fileTransfers.names.length === 2, null, {timeout:3000});
+    assert.equal(await page.locator('.send').isDisabled(), true);
+    assert.equal(await page.locator('.upload-state').count(), 1);
+    await editor.fill('Keep this draft');
+    await page.locator('body').dispatchEvent(reason);
+    const interrupted = await page.evaluate(() => ({
+      ...window.fileTransfers, locked: document.querySelector('.send').disabled,
+      spinner: !!document.querySelector('.upload-state'),
+    }));
+    assert.deepEqual(interrupted, {names:['ready.txt','pending.txt'],cancelled:1,locked:false,spinner:false},
+      reason + ' left uploads locked or continued a suspended batch');
+    assert.equal(await editor.inputValue(), 'Keep this draft');
+    assert.equal(await page.locator('.chip').count(), 1);
+    assert.deepEqual(sent, []);
+    await page.locator('body').dispatchEvent(reason === 'offline' ? 'online' : 'pageshow');
+    await choose(['pending.txt','queued.txt']);
+    await page.waitForFunction(() => !document.querySelector('.send').disabled, null, {timeout:3000});
+    await page.locator('.send').click();
+    await page.waitForFunction(() => document.getElementById('in-jarvis').value === '', null, {timeout:3000});
+    assert.deepEqual(sent, [{text:'Keep this draft',files:['store/ready.txt','store/pending.txt','store/queued.txt']}]);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
+async function interruptedRecording(browser) {
+  for (const reason of ['offline','pagehide']) {
+    const {page, errors} = await phone(browser, 'en');
+    const sent = [];
+    await page.route('**/api/say', route => {
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({json:{ok:true}});
+    });
+    await page.click('.start[data-team="jarvis"]');
+    await page.evaluate(() => {
+      const mic = window.syntheticMic = {stopped:0, transcribed:0, cancelled:0};
+      Object.defineProperty(navigator, 'mediaDevices', {configurable:true, value:{
+        getUserMedia: async () => ({getTracks:() => [{stop:() => mic.stopped++}]}),
+      }});
+      window.AudioContext = class {
+        constructor() { this.sampleRate = 16000; }
+        createMediaStreamSource() { return {connect() {}}; }
+        createScriptProcessor() { return {connect() {},disconnect() {}}; }
+        close() {}
+      };
+      const original = window.fetch;
+      window.fetch = (url, opts) => {
+        if (url !== '/api/voice') return original(url, opts);
+        mic.transcribed++;
+        if (!mic.stall) return Promise.resolve(Response.json({text:'New recording'}));
+        return new Promise((resolve, reject) => {
+          mic.finish = () => resolve(Response.json({text:'Discard this'}));
+          opts.signal.addEventListener('abort', () => {
+            mic.cancelled++;
+            reject(new DOMException('Interrupted', 'AbortError'));
+          }, {once:true});
+        });
+      };
+    });
+    const editor = page.locator('#in-jarvis');
+    await editor.fill('Separate typed draft');
+    const button = page.locator('.mic');
+    const press = async () => {
+      await button.dispatchEvent('pointerdown', {pointerId:5, pointerType:'touch'});
+      await page.waitForFunction(() => !!rec, null, {timeout:3000});
+      await page.evaluate(() => {
+        rec.t0 -= 750;
+        rec.proc.onaudioprocess({inputBuffer:{getChannelData:() => new Float32Array(12000).fill(.1)}});
+      });
+    };
+    const release = () => button.dispatchEvent('pointerup', {pointerId:5, pointerType:'touch'});
+    await press();
+    await page.locator('body').dispatchEvent(reason);
+    assert.deepEqual(await page.evaluate(() => [window.syntheticMic.stopped,!!rec]), [1,false],
+      reason + ' left a microphone active');
+    await release();
+    assert.equal(await page.evaluate(() => window.syntheticMic.transcribed), 0);
+    const resume = () => page.locator('body').dispatchEvent(reason === 'offline' ? 'online' : 'pageshow');
+    await resume();
+    await page.evaluate(() => { window.syntheticMic.stall = true; });
+    await press();
+    await release();
+    assert.equal(await page.locator('.mic.busy').count(), 1);
+    await page.locator('body').dispatchEvent(reason);
+    assert.equal(await page.evaluate(() => window.syntheticMic.cancelled), 1, reason + ' left transcription running');
+    assert.equal(await page.locator('.mic.busy').count(), 0);
+    await resume();
+    await page.evaluate(() => { window.syntheticMic.finish(); window.syntheticMic.stall = false; });
+    await press();
+    await release();
+    await page.waitForFunction(() => !document.querySelector('.mic.busy'), null, {timeout:3000});
+    assert.deepEqual(sent, [{text:'New recording'}]);
+    assert.equal(await editor.inputValue(), 'Separate typed draft');
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+}
+
 async function pageThroughHistory(browser) {
   const {page, state, errors, receipts} = await phone(browser, 'en');
   const all = Array.from({length:159}, (_, i) => ({
@@ -794,6 +926,10 @@ async function main() {
       console.log(engine.name(), 'identical drafts stayed separate across a rolling message window');
       await liveRoadmapPosition(browser);
       console.log(engine.name(), 'cross-project roadmap updates preserved the visible step');
+      await interruptedUploads(browser);
+      console.log(engine.name(), 'offline and suspended uploads released the draft and preserved accepted files');
+      await interruptedRecording(browser);
+      console.log(engine.name(), 'offline and suspended microphones discarded old audio and sent only the next recording');
       await pageThroughHistory(browser);
       console.log(engine.name(), 'earlier pages preserved the draft and read position');
       await retryDisplayedFailure(browser);
