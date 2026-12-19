@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS inbox (
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
   delivered_at INTEGER, PRIMARY KEY(message_id, member_id));
+CREATE INDEX IF NOT EXISTS inbox_pending_member ON inbox(member_id,message_id) WHERE delivered_at IS NULL;
 CREATE TABLE IF NOT EXISTS logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL, member TEXT NOT NULL,
   kind TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -78,6 +79,7 @@ CREATE INDEX IF NOT EXISTS logs_team ON logs(team_id, id);
 CREATE TABLE IF NOT EXISTS permissions (
   id TEXT PRIMARY KEY, team_id TEXT NOT NULL, member TEXT NOT NULL, tool TEXT NOT NULL,
   input TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS permissions_pending_time ON permissions(created_at,team_id) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS templates (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
   lead_prompt TEXT NOT NULL, members_json TEXT NOT NULL, created_at INTEGER NOT NULL);
