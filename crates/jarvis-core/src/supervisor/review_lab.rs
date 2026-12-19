@@ -25,7 +25,9 @@ impl Supervisor {
         let Some(job) = automatic::queued(s, &team.id)? else {
             return Ok(());
         };
-        if !self.resources.lock().unwrap().admit_heavy() {
+        if !crate::delegation::can_auto_start(s, &team.id)?
+            || !self.resources.lock().unwrap().admit_heavy()
+        {
             return Ok(());
         }
         {

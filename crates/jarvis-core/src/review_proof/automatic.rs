@@ -273,11 +273,16 @@ impl Job {
         root: &Path,
         log: &Path,
         running: impl Fn() -> bool,
-    ) -> Result<PathBuf> {
+    ) -> Result<Option<PathBuf>> {
         {
             // Reserve before doing any work. A restart may report an interrupted
             // attempt, but cannot repeat a command just because the queue survived.
             let tx = Transaction::new_unchecked(s.conn(), TransactionBehavior::Immediate)?;
+            // A pause can arrive between dispatch and reservation. Only an
+            // unstarted job may stay queued for the next launch.
+            if !running() || !delegation::can_auto_start(s, team)? {
+                return Ok(None);
+            }
             self.ensure_current(s, team)?;
             let raw = serde_json::to_string(self)?;
             ensure!(
@@ -308,6 +313,7 @@ impl Job {
             Some((self, log)),
             running,
         )
+        .map(Some)
     }
 
     pub(crate) fn run(
@@ -319,7 +325,9 @@ impl Job {
     ) -> Result<()> {
         let root = home.join("lab").join(archive::sha256_hex(team.as_bytes()));
         let log = root.join(format!("auto-{}.log", new_id()));
-        let result = self.execute(s, team, &root, &log, running);
+        let Some(result) = self.execute(s, team, &root, &log, running).transpose() else {
+            return Ok(());
+        };
         let hint = if log.is_file() {
             format!(" · {}", log.display())
         } else {
