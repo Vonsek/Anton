@@ -14,6 +14,8 @@ final class MemoryVault: LinkVault {
 actor FixtureHost: HostTransport {
     var requests: [URLRequest] = []
     private var interruptStatus: Int?
+    private var pendingApproval = false
+    func offerApproval() { pendingApproval = true }
     private var waitAfterDecision = false
     func interruptsRespond(with status: Int) { interruptStatus = status }
     func holdAfterDecision() { waitAfterDecision = true }
@@ -47,6 +49,8 @@ actor FixtureHost: HostTransport {
         }
         let json: String
         switch request.url?.path {
+        case "/api/state" where pendingApproval:
+            json = #"{"jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true}],"needs":[{"kind":"approve","team":"home","perm":{"id":"decision","team":"home","tool":"test"}}],"jarvis":[]}"#
         case "/api/state":
             json = #"{"first_name":"Alex","jarvis_team":"home","supports_read_through":\#(precise),"teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
         case "/api/team":
@@ -76,6 +80,7 @@ actor FixtureHost: HostTransport {
             }
             json = #"{"ok":true}"#
         case "/api/decide":
+            pendingApproval = false
             if waitAfterDecision { delayed = true; waitAfterDecision = false }
             json = #"{"ok":true}"#
         case "/api/upload":
@@ -425,6 +430,37 @@ final class WorkspaceTests: XCTestCase {
             XCTAssertEqual(model.paired, status != 401)
             XCTAssertNotNil(model.alert)
             XCTAssertFalse(model.working)
+        }
+    }
+
+    @MainActor
+    func testNavigationDuringDecisionRefreshLoadsTheFinalConversationBeforeUnlocking() async throws {
+        for destination in [ChatID.team("p"), .jarvis] {
+            let host = FixtureHost()
+            let model = Workspace(vault: MemoryVault(), transport: host)
+            await host.offerApproval()
+            await model.pair(link)
+            let permission = try XCTUnwrap(model.state.urgentNeeds.first?.permission)
+            await host.holdAfterDecision()
+            let action = Task { await model.perform { $0.decide(permission: permission.id, allow: true) } }
+            for _ in 0..<200 {
+                if await host.waiting { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let waiting = await host.waiting
+            await model.open(.team("p"))
+            if destination == .jarvis { await model.open(.jarvis) }
+            XCTAssertTrue(model.working)
+            await host.releaseResponse()
+            await action.value
+            XCTAssertTrue(waiting)
+            XCTAssertFalse(model.working)
+            XCTAssertEqual(model.chat, destination)
+            XCTAssertFalse(model.state.isLoading(destination))
+            XCTAssertTrue(model.state.urgentNeeds.isEmpty)
+            XCTAssertEqual(model.lines.map(\.id), destination == .jarvis ? ["l1"] : ["l2"])
+            let decisions = await host.requests.filter { $0.url?.path == "/api/decide" }
+            XCTAssertEqual(decisions.count, 1)
         }
     }
 
