@@ -305,7 +305,7 @@ fn phone_answers(app: &mut JarvisApp) {
     }
 }
 
-fn voice(app: &mut JarvisApp, ctx: &egui::Context) {
+pub(crate) fn voice(app: &mut JarvisApp, ctx: &egui::Context) {
     if app.services.voice.is_conversation() && !app.prefs.voice_conversation {
         app.services.voice.stop_conversation();
     }

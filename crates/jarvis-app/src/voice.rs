@@ -1397,6 +1397,177 @@ mod tests {
         assert!(q.finish(new_gen));
     }
 
+    fn headless_voice() -> (tempfile::TempDir, egui::Context, crate::app::JarvisApp) {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let sup = jarvis_core::supervisor::Supervisor::new(
+            dir.path().join("jarvis.db"), dir.path().into(), "fixture".into(), Arc::new(|_| None),
+        );
+        let mut app = crate::app::JarvisApp::headless(&ctx, dir.path().into(), sup).unwrap();
+        app.prefs.voice_input = true;
+        app.prefs.voice_conversation = false;
+        (dir, ctx, app)
+    }
+
+    #[test]
+    fn voice_lifecycle_disabling_input_discards_a_live_capture() {
+        let (_dir, ctx, mut app) = headless_voice();
+        app.services.voice.phase = Phase::Listening(Instant::now());
+        app.services.voice.samples.lock().unwrap().extend([0.3; 320]);
+        *app.services.voice.level.lock().unwrap() = 0.3;
+        app.services.voice_target = Some("original".into());
+        app.prefs.voice_input = false;
+        crate::services::voice(&mut app, &ctx);
+        assert_eq!(app.services.voice.phase, Phase::Idle);
+        assert!(app.services.voice.samples.lock().unwrap().is_empty());
+        assert_eq!(*app.services.voice.level.lock().unwrap(), 0.0);
+        assert!(app.services.voice_target.is_none());
+    }
+
+    #[test]
+    fn voice_lifecycle_reenabling_input_cannot_deliver_a_late_transcript() {
+        let (_dir, ctx, mut app) = headless_voice();
+        app.services.voice.phase = Phase::Transcribing;
+        let worker = app.services.voice.results.clone();
+        app.prefs.voice_input = false;
+        crate::services::voice(&mut app, &ctx);
+        worker.lock().unwrap().push(Ok("discard".into()));
+        app.prefs.voice_input = true;
+        assert_eq!(app.services.voice.take_result(), None);
+        assert_eq!(app.services.voice.phase, Phase::Idle);
+    }
+
+    #[test]
+    fn voice_lifecycle_second_press_cannot_redirect_a_recording_or_transcript() {
+        let (_dir, _ctx, mut app) = headless_voice();
+        for phase in [Phase::Listening(Instant::now()), Phase::Transcribing] {
+            app.services.voice.phase = phase.clone();
+            app.services.voice_target = Some("original".into());
+            crate::services::start_listening(&mut app, Some("other".into()));
+            assert_eq!(app.services.voice_target.as_deref(), Some("original"));
+            assert_eq!(app.services.voice.phase, phase);
+        }
+    }
+
+    #[test]
+    fn voice_lifecycle_hotkey_release_cannot_finish_a_click_started_recording() {
+        let (_dir, ctx, mut app) = headless_voice();
+        app.prefs.voice_key = "F9".into();
+        let phase = Phase::Listening(Instant::now() + Duration::from_secs(3600));
+        app.services.voice.phase = phase.clone();
+        app.services.voice_target = Some("original".into());
+        ctx.input_mut(|input| input.keys_down.insert(egui::Key::F9));
+        crate::services::voice(&mut app, &ctx);
+        ctx.input_mut(|input| input.keys_down.remove(&egui::Key::F9));
+        crate::services::voice(&mut app, &ctx);
+        assert_eq!(app.services.voice.phase, phase);
+        assert_eq!(app.services.voice_target.as_deref(), Some("original"));
+    }
+
+    #[test]
+    fn voice_lifecycle_short_tap_discards_samples_and_destination() {
+        let (_dir, _ctx, mut app) = headless_voice();
+        app.services.voice_target = Some("original".into());
+        // Saturating elapsed time guarantees a short tap even on a suspended test host.
+        app.services.voice.phase = Phase::Listening(Instant::now() + Duration::from_secs(3600));
+        app.services.voice.samples.lock().unwrap().extend([0.3; 320]);
+        crate::services::stop_listening(&mut app);
+        assert_eq!(app.services.voice.phase, Phase::Idle);
+        assert!(app.services.voice.samples.lock().unwrap().is_empty());
+        assert!(app.services.voice_target.is_none());
+    }
+
+    #[test]
+    fn voice_lifecycle_stopping_hands_free_discards_ready_text_and_partial_audio() {
+        let mut voice = Voice::default();
+        voice.conversation = true;
+        voice.phase = Phase::Listening(Instant::now());
+        for _ in 0..8 {
+            voice.chunker.push_frame(&[0.3; 320], VAD_FRAME_MS);
+        }
+        assert!(!voice.chunker.utterance.is_empty());
+        voice.conv_jobs.enqueue(vec![1]);
+        let (generation, _) = voice.conv_jobs.next_job().unwrap();
+        voice.conv_in_flight = Some((generation, Arc::new(Mutex::new(Some(Ok("discard".into()))))));
+        voice.poll_conv_results();
+        assert_eq!(voice.results.lock().unwrap().len(), 1);
+        voice.stop_conversation();
+        assert_eq!(voice.take_result(), None);
+        assert!(voice.chunker.utterance.is_empty());
+        assert!(voice.chunker.preroll.is_empty());
+        assert!(!voice.chunker.vad.in_speech());
+    }
+
+    fn simulated_speaker() -> (std::process::Child, std::process::ChildStdin, std::process::ChildStderr) {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", "voice::tests::voice_lifecycle_speaker_ends_on_stop_and_exit", "--nocapture"])
+            .env("ANTON_TEST_VOICE_PIPE", "1").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+        jarvis_core::providers::hide_window(&mut command);
+        let mut child = command.spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = child.stderr.take().unwrap();
+        let mut ready = [0];
+        output.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, [b'R']);
+        (child, input, output)
+    }
+
+    #[test]
+    fn voice_lifecycle_only_sustained_speech_interrupts_a_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let (child, _input, _output) = simulated_speaker();
+        let mut voice = Voice::default();
+        voice.conversation = true;
+        voice.phase = Phase::Listening(Instant::now());
+        voice.speaker = Some(child);
+        let prefs = Prefs::default();
+        let mut frame = |value| {
+            voice.samples.lock().unwrap().extend([value; 320]);
+            voice.tick_conversation_with_sup(&prefs, dir.path(), None)
+        };
+        for _ in 0..12 { assert!(!frame(0.3)); }
+        assert!(!frame(0.0), "quiet resets the interruption timer");
+        for _ in 0..12 { assert!(!frame(0.3)); }
+        assert!(frame(0.3), "260 ms of speech should stop the speaker");
+        assert!(!voice.speaker_active());
+        assert_eq!(voice.conv_jobs.queued(), 0);
+        assert!(voice.conv_in_flight.is_none());
+    }
+
+    // The test process stands in for speech synthesis. It announces readiness
+    // and waits for a byte. An orphaned speaker can still reply after shutdown.
+    #[test]
+    fn voice_lifecycle_speaker_ends_on_stop_and_exit() {
+        const CHILD: &str = "ANTON_TEST_VOICE_PIPE";
+        if std::env::var_os(CHILD).is_some() {
+            std::io::stderr().write_all(b"R").unwrap();
+            let mut input = [0];
+            if std::io::stdin().read(&mut input).unwrap() == 1 {
+                std::io::stderr().write_all(b"S").unwrap();
+            }
+            return;
+        }
+        let mut responses = Vec::new();
+        for stop in [true, false] {
+            let (child, mut input, mut output) = simulated_speaker();
+            let mut voice = Voice::default();
+            voice.conversation = true;
+            voice.speaker = Some(child);
+            if stop { voice.stop_conversation(); }
+            let retained = stop && voice.speaker.is_some();
+            drop(voice);
+            // The input may be closed as soon as the process exits.
+            if let Err(error) = input.write_all(b"?") {
+                assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+            }
+            drop(input);
+            let mut reply = Vec::new();
+            output.read_to_end(&mut reply).unwrap();
+            responses.push((retained, reply));
+        }
+        assert_eq!(responses, [(false, Vec::<u8>::new()), (false, Vec::<u8>::new())]);
+    }
+
     #[test]
     fn late_conversation_result_is_not_delivered_after_stop() {
         let mut v = Voice::default();
