@@ -143,11 +143,31 @@ fn frame(index: usize, tint: Color32, small: bool) -> ColorImage {
     ColorImage::new([WIDTH/stride,HEIGHT/stride], pixels)
 }
 
+fn samples(index: usize, tint: Color32, small: bool, _paper: Color32, _reduced: bool) -> (ColorImage, Option<ColorImage>) {
+    (frame(index, tint, small), Some(frame((index + 1) % COUNT, tint, small)))
+}
+
+#[derive(Clone, Copy)]
+struct Tint(Color32);
+
+impl Tint {
+    fn new(color: Color32) -> Self {
+        Self(color)
+    }
+
+    fn advance(&mut self, target: Color32, dt: f64, reduced: bool) -> Color32 {
+        let diff = self.0.r().abs_diff(target.r()).max(self.0.g().abs_diff(target.g())).max(self.0.b().abs_diff(target.b()));
+        self.0 = if reduced || diff < 7 { target } else { theme::mix(self.0,target,1.0-(-10.0*dt as f32).exp()) };
+        self.0
+    }
+}
+
 #[derive(Clone)]
 struct Animation {
     handle: TextureHandle,
     next: TextureHandle,
     index: usize,
+    transition: Tint,
     tint: Color32,
     time: f64,
     phase: f64,
@@ -162,19 +182,20 @@ pub fn update(app: &mut JarvisApp, ctx: &Context) -> &'static str {
     let small = app.welcome.is_none();
     let reduced = motion::reduced();
     let now = ctx.input(|i| i.time);
-    let mut anim = ctx.data(|d| d.get_temp::<Animation>(key())).unwrap_or_else(|| Animation {
-        handle: ctx.load_texture("Glöd",frame(0,target,small),TextureOptions::LINEAR),
-        next: ctx.load_texture("Glöd +1",frame(1,target,small),TextureOptions::LINEAR),
-        time: now, phase: 0.0, index: 0, tint: target, scale: 1.0,
+    let mut anim = ctx.data(|d| d.get_temp::<Animation>(key())).unwrap_or_else(|| {
+        let (first, next) = samples(0, target, small, theme::pal().page, reduced);
+        Animation {
+            handle: ctx.load_texture("Glöd", first, TextureOptions::LINEAR),
+            next: ctx.load_texture("Glöd +1", next.expect("two source frames"), TextureOptions::LINEAR),
+            transition: Tint::new(target),
+            time: now, phase: 0.0, index: 0, tint: target, scale: 1.0,
+        }
     });
     let dt = (now - anim.time).clamp(0.0,0.12);
     anim.time = now;
     anim.phase = if reduced { 0.0 } else { advance(anim.phase, speed, dt) };
     let index = anim.phase as usize;
-    let tint = if reduced { target } else {
-        let diff = anim.tint.r().abs_diff(target.r()).max(anim.tint.g().abs_diff(target.g())).max(anim.tint.b().abs_diff(target.b()));
-        if diff < 7 { target } else { theme::mix(anim.tint,target,1.0-(-10.0*dt as f32).exp()) }
-    };
+    let tint = anim.transition.advance(target, dt, reduced);
     let refresh = tint != anim.tint || small != (anim.handle.resolution()[0] < WIDTH);
     if index != anim.index || refresh {
         if !refresh && index == (anim.index + 1) % COUNT {
@@ -305,6 +326,97 @@ mod tests {
             println!("halo pixel {surround:?}");
             assert!(surround.a()<250);
         }
+    }
+
+    #[test]
+    fn glod_crossfade_matches_both_frames_over_the_page() {
+        // With the first layer providing alpha for both, every interpolated
+        // pixel must equal the same mix of the two independently drawn frames.
+        // This endpoint test also covers bilinear samples between source pixels.
+        for (small, index, state) in [
+            (false, 0, Activity::Ready),
+            (true, COUNT - 1, Activity::Build),
+            (true, 23, Activity::Analyse),
+        ] {
+            let tint = state.appearance().1;
+            let a = frame(index, tint, small);
+            let b = frame((index + 1) % COUNT, tint, small);
+            for paper in [theme::LIGHT.page, theme::DARK.page] {
+                let (left, right) = samples(index, tint, small, paper, false);
+                let right = right.expect("animation requires two source frames");
+                for (p, (&first, &second)) in a.pixels().iter().zip(b.pixels()).enumerate() {
+                    let coverage = first.a().max(second.a());
+                    for (raw, image) in [(first, &left), (second, &right)] {
+                        let encoded = image.pixels()[p];
+                        assert_eq!(encoded.a(), coverage, "pixel {p} has stale alpha");
+                        for (src, dst, bg) in [
+                            (raw.r(), encoded.r(), paper.r()),
+                            (raw.g(), encoded.g(), paper.g()),
+                            (raw.b(), encoded.b(), paper.b()),
+                        ] {
+                            let original = u16::from(src) * 255 + u16::from(255 - raw.a()) * u16::from(bg);
+                            let blended = u16::from(dst) * 255 + u16::from(255 - coverage) * u16::from(bg);
+                            assert!(original.abs_diff(blended) <= 127, "channel drift at pixel {p}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glod_reduced_motion_only_prepares_the_still_image() {
+        let tint = Activity::Listen.appearance().1;
+        let (still, next) = samples(0, tint, true, theme::LIGHT.page, true);
+        assert!(next.is_none(), "a static logo needs no second texture");
+        assert_eq!(still.pixels(), frame(0, tint, true).pixels());
+    }
+
+    #[test]
+    fn glod_activity_reaches_the_requested_tint_at_every_refresh_rate() {
+        let idle = Activity::Ready.appearance().1;
+        for activity in [
+            Activity::Listen, Activity::Speak, Activity::Analyse, Activity::Recall,
+            Activity::Think, Activity::Build, Activity::Test, Activity::Wait, Activity::Error,
+        ] {
+            let target = activity.appearance().1;
+            for hz in [60, 120, 144] {
+                let mut tint = Tint::new(idle);
+                let mut color = idle;
+                for _ in 0..hz {
+                    color = tint.advance(target, 1.0 / f64::from(hz), false);
+                }
+                assert_eq!(color, target, "{activity:?} stalled at {hz} Hz");
+                assert_eq!(tint.advance(idle, 0.0, true), idle, "reduced motion is immediate");
+            }
+        }
+    }
+
+    #[test]
+    fn glod_only_builds_meshes_for_visible_chat_rows() {
+        let ctx = Context::default();
+        let texture = ctx.load_texture(
+            "test avatar", ColorImage::new([1, 1], vec![Color32::WHITE]), TextureOptions::LINEAR,
+        );
+        let id = texture.id();
+        let animation = Animation {
+            handle: texture.clone(), next: texture, index: 0,
+            transition: Tint::new(Color32::WHITE), tint: Color32::WHITE,
+            time: 0.0, phase: 0.0, scale: 1.0,
+        };
+        ctx.data_mut(|d| d.insert_temp(key(), animation));
+        let out = ctx.run_ui(Default::default(), |ui| {
+            let clip = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(60.0, 60.0));
+            let painter = ui.painter().with_clip_rect(clip);
+            // The first avatar overlaps the bottom edge. The others are off screen.
+            for row in 0..100 {
+                paint(&painter, egui::pos2(30.0, 72.0 + row as f32 * 60.0), 60.0);
+            }
+        });
+        let count = out.shapes.iter().filter(|s| {
+            matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == id)
+        }).count();
+        assert_eq!(count, 1, "off-screen avatars should not produce meshes");
     }
 
     #[test]
