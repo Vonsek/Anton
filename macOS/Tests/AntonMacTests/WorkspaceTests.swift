@@ -13,6 +13,10 @@ final class MemoryVault: LinkVault {
 
 actor FixtureHost: HostTransport {
     var requests: [URLRequest] = []
+    private var interruptStatus: Int?
+    private var waitAfterDecision = false
+    func interruptsRespond(with status: Int) { interruptStatus = status }
+    func holdAfterDecision() { waitAfterDecision = true }
     private var projectStatus = 200
     func projectResponds(with status: Int) { projectStatus = status }
     private var echoUpload = false
@@ -41,11 +45,24 @@ actor FixtureHost: HostTransport {
             json = #"{"first_name":"Alex","jarvis_team":"home","supports_read_through":\#(precise),"teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
         case "/api/team":
             if projectStatus != 200 { return (projectStatus, Data()) }
+            if interruptStatus != nil {
+                json = #"{"id":"p","name":"Atlas","launched":true,"members":[{"id":"first","status":"working"},{"id":"idle","status":"idle"},{"id":"second","status":"working"}]}"#
+                break
+            }
             if echoUpload {
                 json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"upload1","from":"user","to":"lead","text":"See note\nBifogad fil: uploads/p/note.txt","at":77}]}"#
                 break
             }
             json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
+        case "/api/interrupt":
+            if let status = interruptStatus {
+                interruptStatus = 200
+                if status != 200 { return (status, Data()) }
+            }
+            json = #"{"ok":true}"#
+        case "/api/decide":
+            if waitAfterDecision { delayed = true; waitAfterDecision = false }
+            json = #"{"ok":true}"#
         case "/api/upload":
             json = #"{"ok":true,"path":"uploads/p/note.txt"}"#
         default:
@@ -224,6 +241,50 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNil(vault.value)
         XCTAssertTrue(model.draft.text.isEmpty)
         XCTAssertFalse(model.paired)
+    }
+
+    @MainActor
+    func testStopReachesEveryBusyMemberAndKeepsTheFirstFailureVisible() async throws {
+        for status in [409, 401] {
+            let host = FixtureHost()
+            let model = Workspace(vault: MemoryVault(), transport: host)
+            await model.pair(link)
+            await model.open(.team("p"))
+            await host.interruptsRespond(with: status)
+            await model.stopWork()
+            let requests = await host.requests.filter { $0.url?.path == "/api/interrupt" }
+            let members = try requests.map { request -> String in
+                let body = try XCTUnwrap(request.httpBody)
+                return try XCTUnwrap(JSONDecoder().decode([String: String].self, from: body)["member"])
+            }
+            XCTAssertEqual(members, status == 401 ? ["first"] : ["first", "second"])
+            XCTAssertEqual(model.paired, status != 401)
+            XCTAssertNotNil(model.alert)
+            XCTAssertFalse(model.working)
+        }
+    }
+
+    @MainActor
+    func testDecisionRemainsLockedWhileRefreshingAfterAcknowledgment() async throws {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await host.holdAfterDecision()
+        let first = Task { await model.perform { $0.decide(permission: "request", allow: true) } }
+        for _ in 0..<200 {
+            if await host.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await host.waiting
+        let busy = model.working
+        await model.perform { $0.decide(permission: "request", allow: false) }
+        await host.releaseResponse()
+        await first.value
+        let writes = await host.requests.filter { $0.url?.path == "/api/decide" }
+        XCTAssertTrue(waiting)
+        XCTAssertTrue(busy)
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertFalse(model.working)
     }
 
     @MainActor
