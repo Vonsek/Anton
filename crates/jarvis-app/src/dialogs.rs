@@ -1215,13 +1215,13 @@ fn task(app: &mut JarvisApp, ctx: &egui::Context, mut d: TaskDraft) -> Option<Di
             crate::prefs_ui::segmented(ui, &mut d.task.status, &options);
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Ägare").color(pal().ink2));
+            let owner = ui.label(RichText::new("Ägare").color(pal().ink2));
             egui::ComboBox::from_id_salt("task-owner").selected_text(d.task.assignee.clone().unwrap_or_else(|| "Ingen".into())).show_ui(ui, |ui| {
                 ui.selectable_value(&mut d.task.assignee, None, "Ingen");
                 for m in &members {
                     ui.selectable_value(&mut d.task.assignee, Some(m.clone()), m);
                 }
-            });
+            }).response.labelled_by(owner.id);
             if d.is_new {
                 ui.label(small("Ägaren får ett meddelande om uppgiften."));
             }
