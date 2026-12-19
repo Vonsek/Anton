@@ -121,6 +121,24 @@ pub fn is_stored_upload(data_dir: &Path, path: &Path) -> bool {
     clean.starts_with(root)
 }
 
+/// The phone attaches the absolute path returned by this conversation's upload.
+pub fn check_attachment(data_dir: &Path, team: &str, path: &Path) -> Result<()> {
+    let dir = absolute(&uploads_dir(data_dir, team));
+    if !path.is_absolute() || path.parent() != Some(&dir) || !is_stored_upload(data_dir, path) {
+        bail!("Filen hör inte till det här samtalet.");
+    }
+    let file = std::fs::symlink_metadata(path).context("Filen finns inte")?;
+    if !file.is_file() || file.len() > MAX_UPLOAD_BYTES {
+        bail!("Ogiltig bilaga.");
+    }
+    let folder = dir.canonicalize()?;
+    let root = uploads_root(data_dir).canonicalize()?;
+    if folder.parent() != Some(&root) || path.canonicalize()?.parent() != Some(&folder) {
+        bail!("Filen hör inte till det här samtalet.");
+    }
+    Ok(())
+}
+
 fn uploads_root(data_dir: &Path) -> PathBuf {
     data_dir.join("uploads")
 }

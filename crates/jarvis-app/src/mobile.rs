@@ -688,18 +688,21 @@ fn action(ctx: &mut Ctx, what: &str, v: &Value) -> anyhow::Result<String> {
             Ok("Ändringen sparades i historiken".into())
         }
         "say" => {
+            let team = s(v, "team");
+            let destination = if team.is_empty() || team == "jarvis" {
+                jarvis_core::assistant::ID
+            } else {
+                &team
+            };
             let mut files: Vec<PathBuf> = vec![];
             for f in v["files"].as_array().into_iter().flatten() {
                 let p = PathBuf::from(f.as_str().unwrap_or(""));
-                anyhow::ensure!(jarvis_core::uploads::is_stored_upload(&ctx.data_dir, &p), "Ogiltig fil");
-                anyhow::ensure!(p.is_file(), "Filen finns inte");
+                jarvis_core::uploads::check_attachment(&ctx.data_dir, destination, &p)?;
                 files.push(p);
             }
             let raw = s(v, "text");
-            let text = jarvis_core::uploads::with_attachments(&raw, &files);
-            anyhow::ensure!(!text.is_empty(), "Skriv något först");
-            let team = s(v, "team");
-            if team.is_empty() || team == "jarvis" || team == jarvis_core::assistant::ID {
+            anyhow::ensure!(!raw.trim().is_empty() || !files.is_empty(), "Skriv något först");
+            if destination == jarvis_core::assistant::ID {
                 let reply = jarvis_core::assistant::send(&mut ctx.store, &ctx.sup, &ctx.data_dir, &raw, &files)?;
                 Ok(reply.unwrap_or_else(|| "Anton har fått det".into()))
             } else {
@@ -1242,6 +1245,21 @@ mod tests {
         assert_eq!(receipt(&later.id), 200);
         assert_eq!(receipt(&first.id), 200);
         assert_eq!(e.store.get_meta(&key).as_deref(), Some("2000"));
+    }
+
+    #[test]
+    fn phone_delivery_keeps_personal_uploads_out_of_project_chats() {
+        let e = env();
+        let reply: Value = ureq::post(&format!("{}/api/upload?team=jarvis&name=personal.txt", e.base))
+            .set("X-Jarvis-Key", &e.token).send_bytes(b"fixture").unwrap().into_json().unwrap();
+        assert_eq!(reply["ok"], true);
+        let before = e.store.messages(&e.team, 10).unwrap().len();
+        let body = json!({"team":e.team,"text":"Project draft","files":[reply["path"]]}).to_string();
+        let request = ureq::post(&format!("{}/api/say", e.base))
+            .set("X-Jarvis-Key", &e.token).send_string(&body);
+        assert_eq!(code(request), 400, "a project accepted an attachment from another conversation");
+        assert_eq!(e.store.messages(&e.team, 10).unwrap().len(), before);
+        assert!(PathBuf::from(reply["path"].as_str().unwrap()).is_file());
     }
 
     #[test]
