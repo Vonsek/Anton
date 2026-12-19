@@ -82,3 +82,36 @@ class TeamLabels(unittest.TestCase):
             body = text.format(tasks=71, messages=853) + location.format(path=path)
             for value in ("71", "853", path):
                 self.assertEqual(body.count(value), 1)
+
+    def test_log_filters_and_clear_confirmation_keep_their_scope(self) -> None:
+        source = (APP / "logs.rs").read_text(encoding="utf-8")
+        labels = self.labels(source)
+        for key in ("All agents", "Tools", "Text", "Errors", "Thinking", "Clear log",
+                    "Clear the team log?", "Diagnostics", "No entries match the current filters."):
+            self.assertIn(key, labels)
+        warning = "This deletes the log entries for this team. Chat and tasks stay in place."
+        self.assertIn(warning, labels)
+        self.assertIn("ConfirmAction::ClearLogs(id.clone())", source)
+        for option in ("log_tools", "log_text", "log_errors", "log_thinking"):
+            self.assertIn(f"ui.checkbox(&mut u.{option},", source)
+        self.assertIn("LogKind::System => true", source)
+        self.assertIn("Show ({count} of {total})", labels)
+        for template in self.messages["Show ({count} of {total})"]:
+            result = template.format(count=2, total=4)
+            self.assertIn("2", result)
+            self.assertIn("4", result)
+
+    def test_tool_labels_keep_raw_details_and_known_provider_errors(self) -> None:
+        source = (APP / "logs.rs").read_text(encoding="utf-8")
+        labels = self.labels(source)
+        for key in ("Original error", "Tool output", "Sent a message to {recipient}",
+                    "Created task", "Updated task", "Commented on task",
+                    "The request timed out.", "Could not reach the service. Check your connection."):
+            self.assertIn(key, labels)
+        self.assertIn("Words::new(&app.prefs.ui_language)", source)
+        self.assertIn("jarvis_core::supervisor::humanize_error(raw)", source)
+        self.assertIn("return raw.to_string()", source)
+        self.assertIn("tool_log_text(words, &l.text)", source)
+        recipient = "QA · {β}"
+        for template in self.messages["Sent a message to {recipient}"]:
+            self.assertEqual(template.format(recipient=recipient).count(recipient), 1)
