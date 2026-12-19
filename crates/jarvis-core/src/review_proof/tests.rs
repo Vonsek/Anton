@@ -118,6 +118,28 @@ impl Fixture {
 }
 
 #[test]
+fn same_files_on_a_new_git_commit_need_new_tests_and_new_approval() {
+    let f = Fixture::new();
+    let source = Path::new(&f.team.project_path);
+    f.run("original").unwrap();
+    let original = archive::source_digest(source).unwrap();
+    git(source, &["commit", "--allow-empty", "-m", "New revision of #1"]);
+    let head = git(source, &["rev-parse", "HEAD"]);
+    assert_ne!(f.head, head);
+    assert_eq!(archive::source_digest(source).unwrap(), original);
+    assert!(f.approval().is_err(), "a pass for another commit approved the new HEAD");
+    assert_eq!(f.store.task(&f.task.id).unwrap().status, TaskStatus::Review);
+    f.run("updated").unwrap();
+    let mut task = f.task.clone();
+    task.status = TaskStatus::Done;
+    assert!(f.store.update_task_checked(&task, "reviewer", false).is_err(),
+        "reviewer must return after the new run");
+    f.approval().unwrap();
+    let receipt = latest_runner_test(&f.store, &f.team.id, Some(&task.id)).unwrap().unwrap();
+    assert_eq!(receipt.commit_sha, head);
+}
+
+#[test]
 fn changing_review_service_retires_test_evidence_until_the_new_round_passes() {
     let f = Fixture::new();
     let latest = || latest_runner_test(&f.store, &f.team.id, Some(&f.task.id)).unwrap();

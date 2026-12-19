@@ -47,6 +47,13 @@ pub(crate) fn begin(s: &Store, task: &Task) -> Result<()> {
     Ok(())
 }
 
+fn evidence(round: &str, digest: &str, head: Option<&str>) -> String {
+    match head {
+        Some(oid) => format!("{round}:{digest}:{oid}"),
+        None => format!("{round}:{digest}"),
+    }
+}
+
 pub(crate) fn candidate(s: &Store, t: &Task, actor: &str) -> Result<Option<String>> {
     if t.status != TaskStatus::Done || actor != "reviewer" {
         return Ok(None);
@@ -61,8 +68,10 @@ pub(crate) fn candidate(s: &Store, t: &Task, actor: &str) -> Result<Option<Strin
         return Ok(None);
     }
     let round = marker(s, &t.id)?.context("Ny granskning krävs")?;
+    let head = revision::head(&source)?;
     let hash = archive::source_digest(&source)?;
-    Ok(Some(format!("{round}:{hash}")))
+    ensure!(revision::head(&source)? == head, "Revision changed during approval.");
+    Ok(Some(evidence(&round, &hash, head.as_deref())))
 }
 
 pub(crate) fn require(s: &Store, t: &Task, candidate: Option<&str>) -> Result<()> {
@@ -105,6 +114,7 @@ fn verify_scoped(
     ensure!(report.ok, "Testkopian är ändrad");
     let entries = &report.manifest.entries;
     let digest = archive::sha256_hex(&serde_json::to_vec(entries)?);
+    let head = revision::head(&source)?;
     let mut pending = Vec::new();
     let attempt = format!("running:{}", crate::model::new_id());
     {
@@ -114,7 +124,10 @@ fn verify_scoped(
         let managed = crate::adaptive::managed(&s.lead(team)?.prompt);
         let tasks = if let Some((job, _)) = scope {
             job.ensure_current(s, team)?;
-            ensure!(digest == job.digest, "Source changed after the test was requested.");
+            ensure!(
+                digest == job.digest && head == job.head,
+                "Source changed after the test was requested."
+            );
             vec![s.task(&job.task)?]
         } else {
             s.tasks(team)?
@@ -170,7 +183,8 @@ fn verify_scoped(
     ensure!(
         archive::source_digest(&source)? == digest
             && archive::source_digest(&run.join("project"))? == digest
-            && revision::Revision::clean(&source, entries)? == revision,
+            && revision::Revision::clean(&source, entries)? == revision
+            && revision::head(&source)? == head,
         "Källkoden ändrades under kontrollen. Kör om testerna."
     );
     let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
@@ -200,7 +214,7 @@ fn verify_scoped(
         }
         let verdict = if result.is_ok() {
             if let Some(round) = round {
-                s.set_meta(&key(&task.id), &format!("{round}:{digest}"))?;
+                s.set_meta(&key(&task.id), &evidence(&round, &digest, head.as_deref()))?;
             }
             "godkänd"
         } else {

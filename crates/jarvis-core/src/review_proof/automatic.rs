@@ -31,6 +31,8 @@ pub(crate) struct Job {
     grant: String,
     pub round: String,
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 fn trust_key(team: &str) -> String {
@@ -218,10 +220,15 @@ pub(crate) fn request(s: &Store, caller: &Member, args: &Value) -> Result<String
         grant: permit.id,
         round: marker(s, &task.id)?.context("No active review.")?,
         digest: String::new(),
+        head: super::revision::head(&source)?,
     };
     job.validate(s, team)?;
     // The source may be large. Hash it without holding a SQLite write lock.
     job.digest = archive::source_digest(&source)?;
+    ensure!(
+        job.head == super::revision::head(&source)?,
+        "The project revision changed while preparing this test."
+    );
     let tx = Transaction::new_unchecked(s.conn(), TransactionBehavior::Immediate)?;
     job.validate(s, team)?;
     ensure!(

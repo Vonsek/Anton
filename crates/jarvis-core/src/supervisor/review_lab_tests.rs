@@ -206,6 +206,38 @@ fn python_review_requires_a_passing_test_in_a_copy_and_a_fresh_verdict() {
 }
 
 #[test]
+fn automatic_check_requires_the_requested_commit_even_when_files_match() {
+    let mut fx = ReviewLab::new("#[test] fn fixture() {}");
+    let source = fx.dir.path().join("project");
+    let git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        crate::providers::hide_window(&mut command);
+        let result = command.current_dir(&source)
+            .args(["-c", "user.name=Project Test", "-c", "user.email=project@example.invalid",
+                   "-c", "commit.gpgsign=false"])
+            .args(args).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    };
+    git(&["init", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "Original #1"]);
+    let queued = fx.request(1);
+    assert_eq!(queued["isError"], false, "{queued}");
+    assert!(fx.queued());
+    git(&["commit", "--allow-empty", "-m", "Updated #1"]);
+    fx.tick_and_wait();
+    assert!(!fx.queued());
+    assert!(fx.lab_comments(0).is_empty(), "tested a commit nobody requested");
+    assert!(fx.approve().is_err());
+    let fresh = fx.request(1);
+    assert_eq!(fresh["isError"], false, "{fresh}");
+    fx.tick_and_wait();
+    assert_eq!(fx.lab_comments(0).len(), 1);
+    fx.store.add_comment(&fx.tasks[0].id, "reviewer", "TEST PASS: cargo test").unwrap();
+    fx.approve().unwrap();
+}
+
+#[test]
 fn reviewer_request_waits_for_resources_and_only_signs_the_requested_round() {
     let mut fx = ReviewLab::new("#[test] fn check() { assert_eq!(2 + 2, 4); }");
     let result = fx.request(1);

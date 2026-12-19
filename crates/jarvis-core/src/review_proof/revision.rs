@@ -10,6 +10,32 @@ use anyhow::Result;
 use rusqlite::{params, OptionalExtension};
 use std::path::Path;
 
+/// Scope a review to the current commit even when local edits mean that a
+/// runner receipt cannot be attributed to that commit. Projects in a
+/// subdirectory still belong to their enclosing worktree.
+pub(super) fn head(source: &Path) -> Result<Option<String>> {
+    for parent in source.ancestors() {
+        if !parent.join(".git").try_exists()? {
+            continue;
+        }
+        let status = git_text(
+            source,
+            &["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=no"],
+        )?;
+        let oid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("# branch.oid "))
+            .ok_or_else(|| anyhow::anyhow!("Could not determine the project revision."))?;
+        anyhow::ensure!(
+            oid == "(initial)"
+                || matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit()),
+            "Invalid project revision."
+        );
+        return Ok(Some(oid.to_owned()));
+    }
+    Ok(None)
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Revision {
     sha: String,
