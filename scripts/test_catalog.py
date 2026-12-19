@@ -39,3 +39,16 @@ class CatalogTests(unittest.TestCase):
                 for i, value in enumerate(row):
                     self.assertTrue(value.strip() and "\ufffd" not in value, self.languages[i])
                     self.assertEqual(variables, sorted(re.findall(r"\{[a-zA-Z0-9_]+\}", value)), self.languages[i])
+
+    def test_mac_controls_and_errors_never_silently_fall_back_to_english(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "macOS/Sources/AntonMac"
+        needed = set()
+        for module in ["AntonMac", "Workspace", "Conversation", "Language", "ProjectPanel"]:
+            swift = (root / f"{module}.swift").read_text(encoding="utf-8")
+            for line in swift.splitlines():
+                if "NSLog(" in line:
+                    continue
+                needed.update(re.findall(r'"([A-Z][^"\\]*)"', line))
+        needed -= {"English", "Anton", "Windows · ", "InstrumentSerif-Regular", "Tänker"}
+        self.assertGreater(len(needed), 45)
+        self.assertEqual(sorted(needed - self.catalog["messages"].keys()), [])
