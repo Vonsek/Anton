@@ -1215,14 +1215,15 @@ pub fn record_verified_result(
     }
 }
 
-/// Returns the single latest verified result per `(project_id, team_id)` scope.
+/// A report, review or build is not a test result. Rank the runner's attempts
+/// before excluding retired evidence so a withdrawal never revives an older pass.
 pub fn latest_verified_results(store: &Store) -> Result<Vec<OrgVerifiedResult>> {
     let mut s = store.conn().prepare(&format!(
         "SELECT {VERIFIED_COLS} \
          FROM ( \
            SELECT {VERIFIED_COLS}, \
                   ROW_NUMBER() OVER (PARTITION BY COALESCE(project_id, ''), COALESCE(team_id, '') ORDER BY verified_at DESC, rowid DESC) AS rn \
-           FROM org_verified_results \
+           FROM org_verified_results WHERE origin='runner' AND kind='test' \
          ) AS last WHERE rn = 1 AND NOT EXISTS (SELECT 1 FROM org_retired_tests x WHERE x.result_id=last.id) ORDER BY verified_at DESC"
     ))?;
     let rows = s
