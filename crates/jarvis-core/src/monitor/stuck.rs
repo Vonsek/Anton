@@ -215,7 +215,7 @@ fn spare(
             || candidate.prompt.trim_start().starts_with(delegation::ADVICE_ONLY)
             || candidate.provider != owner.provider
             || candidate.model != owner.model
-            || !adaptive::service_allowed(&team.name, &team.project_path, candidate.provider)
+            || !super::provider_allowed_for_team(&team.name, candidate.provider)
             || (coding
                 && (candidate.provider != Provider::OpenCode || candidate.model != adaptive::FLASH))
             || !available(s, &candidate, busy)?
