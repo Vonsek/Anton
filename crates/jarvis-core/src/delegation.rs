@@ -13,6 +13,43 @@ const QUEUE: &str = "anton_start:";
 const OWNER_STOPPED: &str = "owner_stopped:";
 
 #[test]
+fn first_delegation_rolls_back_the_project_if_its_request_cannot_be_queued() {
+    for failure in ["inbox", "wake", "managed"] {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&root.path().join("test.db")).unwrap();
+        let event = match failure {
+            "inbox" => "INSERT ON inbox",
+            "wake" => "INSERT ON meta WHEN NEW.key GLOB 'anton_start:*'",
+            "managed" => "INSERT ON meta WHEN NEW.key GLOB 'anton_managed:*'",
+            _ => unreachable!(),
+        };
+        store.conn().execute_batch(&format!(
+            "CREATE TRIGGER reject_handoff BEFORE {event}
+             BEGIN SELECT RAISE(ABORT, 'fixture delivery blocked'); END;"
+        )).unwrap();
+        let roles = ["developer".to_string()];
+        let request = "Check the feature";
+        let result = delegate(&mut store, "Product", request, Some(&roles));
+        assert!(format!("{:#}", result.unwrap_err()).contains("fixture delivery blocked"));
+        let workspaces = root.path().join("projects");
+        let count = if workspaces.exists() { std::fs::read_dir(&workspaces).unwrap().count() } else { 0 };
+        let persisted = store.team_by_name("Product").unwrap().is_some();
+        println!("Failed {failure}: persisted={persisted}, workspaces={count}");
+        assert!(!persisted, "a rejected handoff published a team without its first task");
+        assert_eq!(count, 0, "unused project folder leaked");
+        assert!(requested_starts(&store).unwrap().is_empty());
+
+        store.conn().execute_batch("DROP TRIGGER reject_handoff").unwrap();
+        delegate(&mut store, "Product", request, Some(&roles)).unwrap();
+        let team = store.team_by_name("Product").unwrap().unwrap();
+        let lead = store.lead(&team.id).unwrap();
+        assert_eq!(store.pending_inbox(&lead.id).unwrap().len(), 1);
+        assert_eq!(requested_starts(&store).unwrap(), [team.id]);
+        assert_eq!(std::fs::read_dir(&workspaces).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn flash_only_anton_creates_neon_plan_and_review() {
     let tmp = tempfile::tempdir().unwrap();
     let mut store = Store::open(&tmp.path().join("test.db")).unwrap();
