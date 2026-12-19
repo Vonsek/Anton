@@ -158,6 +158,11 @@ CREATE TABLE IF NOT EXISTS org_goals (
   UNIQUE(owner,level,position),
   CHECK((level=0 AND parent_id IS NULL AND position=0)
      OR (level=1 AND parent_id IS NOT NULL AND parent_id<>id AND position>=0)));
+CREATE TABLE IF NOT EXISTS org_goal_watch (
+  goal_id TEXT PRIMARY KEY REFERENCES org_goals(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS org_goal_reviews (
+  goal_id TEXT NOT NULL REFERENCES org_goal_watch(goal_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL, PRIMARY KEY(goal_id,task_id));
 CREATE TRIGGER IF NOT EXISTS org_goal_parent BEFORE INSERT ON org_goals WHEN NEW.level=1
 BEGIN
   SELECT RAISE(ABORT,'invalid milestone parent') WHERE NOT EXISTS (

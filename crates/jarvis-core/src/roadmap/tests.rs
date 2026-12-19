@@ -212,3 +212,213 @@ fn goal_tree_counts_all_stages_and_only_open_stages_remain() {
     assert_eq!(open(&store).len(), 2);
     assert_eq!(read(&store, &team.id).unwrap().unwrap().total, 2);
 }
+
+#[test]
+fn goal_watch_uses_direct_owner_commands_without_launching_an_agent() {
+    use crate::supervisor::Supervisor;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let sup = Supervisor::new(
+        db.clone(),
+        dir.path().into(),
+        "fixture".into(),
+        std::sync::Arc::new(|_| None),
+    );
+    let mut store = Store::open(&db).unwrap();
+    let (a, task) = seed(&mut store, "Atlas");
+    execute(&store, "set_roadmap", &plan(&a, &task)).unwrap();
+    let send = |store: &mut Store, text: &str| {
+        assistant::send(store, &sup, dir.path(), text, &[])
+            .unwrap()
+            .expect("watch commands must work without a provider")
+    };
+    let reply = send(&mut store, "Bevaka målet för Atlas");
+    assert!(reply.contains("Ship Atlas"), "{reply}");
+    assert!(sup.launched_teams().is_empty());
+    let saved = send(&mut store, "Visa mina mål");
+    assert!(
+        saved.contains("Bevakas") && saved.contains("0/1"),
+        "{saved}"
+    );
+    drop(store);
+    let mut store = Store::open(&db).unwrap();
+    assert!(send(&mut store, "Visa mina mål").contains("Bevakas"));
+    send(&mut store, "Sluta bevaka målet för Atlas");
+    assert!(!send(&mut store, "Visa mina mål").contains("Bevakas"));
+    assert_eq!(store.messages(assistant::ID, 30).unwrap().len(), 10);
+    let anton = store
+        .member_by_name(assistant::ID, assistant::NAME)
+        .unwrap()
+        .unwrap();
+    assert!(store.pending_inbox(&anton.id).unwrap().is_empty());
+    assert!(store.messages(&a.id, 12).unwrap().is_empty());
+    sup.stop_all_and_wait(std::time::Duration::from_secs(3));
+}
+
+#[test]
+fn goal_watch_scheduler_reopens_only_when_the_goal_is_watched() {
+    use crate::{
+        providers::CliCommand,
+        supervisor::{LaunchOptions, Supervisor},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db");
+    let mut store = Store::open(&db).unwrap();
+    let (mut team, task) = seed(&mut store, "Atlas");
+    team.project_path = dir.path().to_str().unwrap().into();
+    store.update_team(&team).unwrap();
+    let reviewer = Member::new(&team.id, "reviewer", false);
+    store.add_member(&reviewer).unwrap();
+    execute(&store, "set_roadmap", &plan(&team, &task)).unwrap();
+    store.set_task_status(&task.id, TaskStatus::Done).unwrap();
+    let dummy = dir.path().join("no-provider.exe");
+    let sup = Supervisor::new(
+        db,
+        dir.path().into(),
+        "fixture".into(),
+        std::sync::Arc::new(move |_| {
+            Some(CliCommand {
+                program: dummy.clone(),
+                prefix_args: vec![],
+            })
+        }),
+    );
+    sup.launch(&team.id, LaunchOptions::default()).unwrap();
+    sup.tick().unwrap();
+    assert_eq!(store.task(&task.id).unwrap().status, TaskStatus::Done);
+    watch::set(&store, "Atlas", true).unwrap();
+    sup.tick().unwrap();
+    sup.stop_all_and_wait(std::time::Duration::from_secs(3));
+    assert_eq!(store.task(&task.id).unwrap().status, TaskStatus::Review);
+    assert_eq!(store.comments(&task.id).unwrap().len(), 1);
+}
+
+fn watcher(store: &Store, team: &Team, role: &str) -> Member {
+    let reviewer = Member::new(&team.id, role, false);
+    store.add_member(&reviewer).unwrap();
+    store
+        .update_runtime(&reviewer.id, |rt| rt.status = RunStatus::Idle)
+        .unwrap();
+    reviewer
+}
+
+fn evidence(store: &Store, task: &Task, origin: &str, status: &str) {
+    store
+        .conn()
+        .execute(
+            "INSERT INTO org_verified_results(
+          id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+          VALUES(?1,?2,?3,'test',?4,'main',?5,'check','fixture',10,?6)",
+            rusqlite::params![
+                new_id(),
+                task.team_id,
+                task.id,
+                "a".repeat(40),
+                status,
+                origin
+            ],
+        )
+        .unwrap();
+}
+
+#[test]
+fn goal_watch_requires_opt_in_and_respects_pause_stops_and_whole_tree() {
+    let mut s = Store::open_in_memory().unwrap();
+    let (a, t) = seed(&mut s, "Atlas");
+    let (b, second) = seed(&mut s, "Birch");
+    let reviewer = watcher(&s, &a, "QA");
+    let mut goal = plan(&a, &t);
+    goal["milestones"][0]["tasks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"team":b.id,"number":1}));
+    execute(&s, "set_roadmap", &goal).unwrap();
+    s.set_task_status(&t.id, TaskStatus::Done).unwrap();
+    let launched = vec![a.id.clone(), b.id.clone()];
+    let tick = || watch::check(&s, &launched).unwrap();
+    assert_eq!(tick(), 0);
+    watch::set(&s, "atlas", true).unwrap();
+    assert_eq!(tick(), 0, "the second team is still working");
+    s.conn()
+        .execute(
+            "INSERT INTO org_blockers(id,team_id,task_id,title,owner,severity,status,created_at)
+        VALUES('blocker',?1,?2,'approval','owner','high','open',1)",
+            rusqlite::params![b.id, second.id],
+        )
+        .unwrap();
+    crate::monitor::set_anton_paused(&s, true).unwrap();
+    assert_eq!(tick(), 0);
+    crate::monitor::set_anton_paused(&s, false).unwrap();
+    crate::delegation::set_owner_stopped(&s, &a.id, true).unwrap();
+    assert_eq!(tick(), 0);
+    crate::delegation::set_owner_stopped(&s, &a.id, false).unwrap();
+    assert_eq!(watch::check(&s, &[]).unwrap(), 0);
+    watch::set(&s, "atlas", false).unwrap();
+    assert_eq!(tick(), 0);
+    watch::set(&s, "atlas", true).unwrap();
+    assert_eq!(tick(), 1);
+    let reopened = s.task(&t.id).unwrap();
+    assert_eq!(reopened.status, TaskStatus::Review);
+    assert_eq!(reopened.assignee.as_deref(), Some("QA"));
+    assert_eq!(s.task(&second.id).unwrap().status, TaskStatus::Todo);
+    assert_eq!(s.pending_inbox(&reviewer.id).unwrap().len(), 1);
+    assert_eq!(s.comments(&t.id).unwrap().len(), 1);
+    assert_eq!(tick(), 0);
+    s.set_task_status(&t.id, TaskStatus::Done).unwrap();
+    assert_eq!(tick(), 0, "no loop on the same missing check");
+}
+
+#[test]
+fn goal_watch_accepts_only_runner_pass_and_queues_one_turn_atomically() {
+    let mut s = Store::open_in_memory().unwrap();
+    let (a, t) = seed(&mut s, "Atlas");
+    let reviewer = watcher(&s, &a, "reviewer");
+    let second = s.create_task(&a.id, "Second", "", None, "lead").unwrap();
+    let third = s.create_task(&a.id, "Third", "", None, "lead").unwrap();
+    let mut goal = plan(&a, &t);
+    for task in [&second, &third] {
+        goal["milestones"][0]["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"team":a.id,"number":task.number}));
+    }
+    execute(&s, "set_roadmap", &goal).unwrap();
+    watch::set(&s, "atlas", true).unwrap();
+    for task in [&t, &second, &third] {
+        s.set_task_status(&task.id, TaskStatus::Done).unwrap();
+        evidence(&s, task, "runner", "pass");
+    }
+    let tick = || watch::check(&s, std::slice::from_ref(&a.id));
+    assert_eq!(tick().unwrap(), 0);
+    assert!(s.pending_inbox(&reviewer.id).unwrap().is_empty());
+    evidence(&s, &second, "runner", "fail");
+    evidence(&s, &third, "runner", "fail");
+    evidence(&s, &third, "mcp", "pass");
+    s.conn()
+        .execute_batch(
+            "CREATE TRIGGER reject_review BEFORE INSERT ON inbox
+        BEGIN SELECT RAISE(ABORT,'fixture'); END;",
+        )
+        .unwrap();
+    assert!(tick().is_err());
+    assert_eq!(s.task(&second.id).unwrap().status, TaskStatus::Done);
+    assert!(s.comments(&second.id).unwrap().is_empty());
+    s.conn()
+        .execute_batch("DROP TRIGGER reject_review")
+        .unwrap();
+    assert_eq!(tick().unwrap(), 2);
+    assert_eq!(s.task(&t.id).unwrap().status, TaskStatus::Done);
+    let inbox = s.pending_inbox(&reviewer.id).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert!(inbox[0].text.contains("#2") && inbox[0].text.contains("#3"));
+    assert!(!inbox[0].text.contains("#1"));
+    assert_eq!(tick().unwrap(), 0);
+    execute(&s, "set_roadmap", &goal).unwrap();
+    s.set_task_status(&second.id, TaskStatus::Done).unwrap();
+    s.set_task_status(&third.id, TaskStatus::Done).unwrap();
+    assert_eq!(
+        tick().unwrap(),
+        0,
+        "opt-in must not transfer to a replacement plan"
+    );
+}

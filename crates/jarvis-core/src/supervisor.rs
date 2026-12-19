@@ -2040,6 +2040,9 @@ impl Supervisor {
         if let Err(err) = crate::org::expire_stale_decisions(&s, now_ms()) {
             eprintln!("jarvis: stale decision expiry sweep failed in tick: {err:#}");
         }
+        if let Err(err) = crate::roadmap::watch::check(&s, &teams) {
+            eprintln!("Kunde inte följa upp bevakade mål: {err:#}");
+        }
         self.maybe_check_handovers(&s);
         let _ = crate::org::refresh_budget_usage(&s, now_ms());
         for team_id in teams {

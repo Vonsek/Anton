@@ -2,6 +2,7 @@
 use crate::{assistant, model::Team, store::Store};
 use anyhow::{ensure, Context, Result};
 pub(crate) mod tree;
+pub(crate) mod watch;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;

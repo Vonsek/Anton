@@ -144,6 +144,10 @@ pub fn send(
 ) -> Result<Option<String>> {
     ensure(store, data_dir)?;
     if files.is_empty() {
+        if let Some(reply) = crate::roadmap::watch::handle(store, text)? {
+            sup.signal_work();
+            return Ok(Some(reply));
+        }
         if let Some(reply) = crate::priority::handle(store, sup, text)? {
             return Ok(Some(reply));
         }
