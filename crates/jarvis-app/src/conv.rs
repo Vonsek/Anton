@@ -134,10 +134,11 @@ fn select_message(ui: &mut egui::Ui, key: &str, m: &Message, name: &str) {
 
 /// The transcript: one block per message, a day rail where the day changes.
 /// `lead_name` is what the lead is called here ("Anton" on the home page).
-pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, composer_key: &str) {
+/// Return true only if the end of the latest reply to the owner is in view.
+pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, composer_key: &str) -> bool {
     // Lay out a bounded window even when a long conversation updates many times a second.
     const PAGE: usize = 32;
-    let Some(last) = msgs.last() else { return };
+    let Some(last) = msgs.last() else { return false };
     let key = ui.scope_id().with(("history", &last.team_id, lead_name));
     let mut count = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(PAGE);
     if msgs.len() > count && ui.add(ghost("Visa tidigare meddelanden")).clicked() {
@@ -160,6 +161,7 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
             }
         });
     }
+    let mut reply_visible = false;
     for m in msgs {
         let (day, _) = theme::day_rail(m.created_at);
         if day != last_day {
@@ -170,8 +172,15 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
         let t = if motion::reduced() { 1. } else {
             start.map_or(1.,|s| motion::ease_out(((now-s) as f32 / 0.38).clamp(0.,1.)))
         };
-        motion::shifted(ui,t,vec2(0.,22.*(1.-t)), |ui| message(ui, m, lead_name, composer_key));
+        let offset = vec2(0., 22. * (1. - t));
+        motion::shifted(ui, t, offset, |ui| message(ui, m, lead_name, composer_key));
+        if m.to == USER && m.from != USER {
+            let end = ui.min_rect().bottom() + offset.y;
+            let clip = ui.clip_rect();
+            reply_visible = t > 0. && end > clip.top() && end <= clip.bottom() + 1.;
+        }
     }
+    reply_visible
 }
 
 fn message(ui: &mut egui::Ui, m: &Message, lead_name: &str, key: &str) {

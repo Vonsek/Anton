@@ -925,12 +925,6 @@ impl JarvisApp {
         self.theme.apply(&ctx);
         crate::theme::sync(&ctx);
         self.resolved.retain(|r| r.at.elapsed() < Duration::from_millis(1100));
-        // Opening the team with the chat visible counts as reading what agents wrote to you.
-        if let (Route::Team(id), true, None) = (self.route.clone(), self.layout.tab == TeamTab::Conversation, &self.welcome) {
-            if crate::services::foreground(&ctx) {
-                self.mark_read(&id);
-            }
-        }
         self.services.diagnostics.phase("settings");
         self.apply_prefs(&ctx);
         self.services.diagnostics.phase("services");

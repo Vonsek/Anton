@@ -20,10 +20,6 @@ pub fn home(app: &mut JarvisApp, ui: &mut egui::Ui) {
     let area = ui.max_rect();
     ui.allocate_rect(area, Sense::hover());
     let jarvis = app.snap.assistant.as_ref().map(|t| t.id().to_owned());
-    // Reading Anton's replies here counts as having read them.
-    if let Some(id) = jarvis.as_ref().filter(|_| crate::services::foreground(ui.ctx())) {
-        app.mark_read(id);
-    }
     let can_toggle = area.width() >= MARGIN_FROM && !app.snap.teams.is_empty();
     let focus_id = Id::unique("focus-mode");
     let focused = can_toggle && ui.data(|d| d.get_temp::<bool>(focus_id).unwrap_or(false));
@@ -169,6 +165,7 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
         if start {
             ui.add_space(((list_h - 154.0) * 0.42).max(0.0));
         }
+        let mut reply_visible = false;
         egui::ScrollArea::vertical()
             .wheel_scroll_multiplier(egui::vec2(1.,2.15))
             .id_salt("home-talk")
@@ -179,7 +176,7 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
                 if msgs.is_empty() {
                     empty(app, ui);
                 } else {
-                    crate::conv::transcript(ui, &msgs, "Anton", "home");
+                    reply_visible = crate::conv::transcript(ui, &msgs, "Anton", "home");
                 }
                 if tv.as_ref().is_some_and(|t| t.lead_busy()) {
                     ui.add_space(S2);
@@ -187,6 +184,9 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
                 }
                 ui.add_space(S3);
             });
+        if reply_visible && app.dialog.is_none() && app.welcome.is_none() && crate::services::foreground(ui.ctx()) {
+            if let Some(id) = jarvis { app.mark_read(id); }
+        }
         crate::conv::reserve(ui, "home", |ui| {
             ui.add_space(S2);
             let mut draft = std::mem::take(&mut app.idea);

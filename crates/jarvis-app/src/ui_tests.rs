@@ -735,6 +735,46 @@ fn sending_a_chat_message_stores_it() {
 }
 
 #[test]
+fn desktop_keeps_new_replies_unread_while_scrolled_up_or_viewing_another_thread() {
+    for home in [false, true] {
+        let env = seed();
+        let mut s = store(&env);
+        let id = if home {
+            jarvis_core::assistant::ensure(&mut s, &env.dir).unwrap().id
+        } else {
+            env.team_id.clone()
+        };
+        for i in 0..28 {
+            s.post_display_message(&id, "lead", USER, &format!("Reading row {i}")).unwrap();
+        }
+        let mut h = harness(&env);
+        h.input_mut().focused = true;
+        h.state_mut().go(if home { Route::Home } else { Route::Team(id.clone()) });
+        h.run_steps(28);
+        assert!(h.state().unread_for_user(&id).is_empty());
+        h.get_by_label("Reading row 5").scroll_to_me();
+        h.run_steps(40);
+        let latest = s.post_display_message(&id, "lead", USER, "Below the viewport").unwrap();
+        h.state_mut().refresh();
+        settle(&mut h);
+        let top = h.get_by_label("Below the viewport").rect().top();
+        assert!(top > 920., "the test needs a hidden new message, top={top}");
+        assert_eq!(h.state().unread_for_user(&id).last().map(|m| m.id.as_str()),
+            Some(latest.id.as_str()), "history cleared a hidden reply on home={home}");
+        h.get_by_label("Below the viewport").scroll_to_me();
+        h.run_steps(40);
+        assert!(h.state().unread_for_user(&id).is_empty(), "visible reply not read on home={home}");
+        if !home {
+            h.state_mut().ui_for(&id).conversation = EVERYONE.to_owned();
+            s.post_display_message(&id, "lead", USER, "Hidden in the group view").unwrap();
+            h.state_mut().refresh();
+            settle(&mut h);
+            assert_eq!(h.state().unread_for_user(&id).len(), 1);
+        }
+    }
+}
+
+#[test]
 fn attaching_a_file_copies_it_and_puts_its_path_in_the_message() {
     let env = seed();
     let mut h = harness(&env);

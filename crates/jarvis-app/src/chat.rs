@@ -98,6 +98,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
 
         let list_h = (ui.available_height() - crate::conv::reserved(ui, &key)).max(80.0);
         let msgs: Vec<&Message> = tv.messages.iter().filter(|m| show_in_chat(m, &conv, lead)).collect();
+        let mut reply_visible = false;
         egui::ScrollArea::vertical()
             .wheel_scroll_multiplier(egui::vec2(1.,2.15))
             .id_salt(("chat", &id, &conv))
@@ -118,7 +119,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
                     ui.add_space(S1);
                     ui.label(RichText::new(hint).size(14.0).color(pal().ink2));
                 }
-                crate::conv::transcript(ui, &msgs, "Lead", &key);
+                reply_visible = crate::conv::transcript(ui, &msgs, "Lead", &key);
                 if let Some(label) = thinking_label(tv, &conv) {
                     ui.add_space(S2);
                     ui.horizontal(|ui| crate::fx::thinking(ui, pal().ink2, &label));
@@ -126,6 +127,9 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
                 ui.add_space(S3);
             });
 
+        if reply_visible && app.dialog.is_none() && app.welcome.is_none() && crate::services::foreground(ui.ctx()) {
+            if conv == lead { app.mark_read(&id); }
+        }
         // The owner always writes to the lead.
         crate::conv::reserve(ui, &key, |ui| {
             ui.add_space(S2);
