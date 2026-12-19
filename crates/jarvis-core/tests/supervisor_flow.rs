@@ -2189,3 +2189,34 @@ fn cancelled_opencode_turn_counts_reported_steps_in_the_budget_once() {
         assert_eq!(org::list_budgets(&store).unwrap()[0].used_val, 21.0);
     }
 }
+
+#[test]
+fn monthly_spend_survives_a_rejected_runtime_counter_write() {
+    let env = setup("echo", &[]);
+    let store = Store::open(&env.db).unwrap();
+    let lead = store.lead(&env.team).unwrap();
+    let db = rusqlite::Connection::open(&env.db).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_runtime_usage BEFORE UPDATE OF input_tokens ON runtime
+         WHEN NEW.input_tokens > OLD.input_tokens BEGIN
+           SELECT RAISE(ABORT, 'fixture rejected the runtime counter');
+         END;"
+    ).unwrap();
+    env.sup.use_single_voice();
+    env.sup.launch(&env.team, LaunchOptions {
+        brief: Some("Check the export".into()),
+        ..Default::default()
+    }).unwrap();
+    wait_for(&env, "completed echo turn", |s| {
+        s.runtime(&lead.id).turns == 1 && !env.sup.is_running(&lead.id)
+    });
+    let usage = store.turn_usage(&env.team, 10).unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!((usage[0].input_tokens, usage[0].output_tokens), (10, 5));
+    // Query across months so a run spanning local midnight is deterministic.
+    let spend: (i64, f64) = db.query_row(
+        "SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(cost_usd),0.0) FROM spend",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(spend, (15, 0.001));
+}
