@@ -20,28 +20,44 @@ struct Env {
     team_id: String,
 }
 
-// A Windows reader can briefly retain a handle even after the profile's own
-// writer has drained. Do not retry deletion or suppress a persistent lock.
+// Windows readers can briefly hold either side of an attachment copy as well
+// as SQLite files. Give the entire fixture one deadline before its single close.
 #[cfg(windows)]
-fn wait_for_learning_handles(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::os::windows::fs::OpenOptionsExt;
+fn wait_for_profile_handles(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::time::{Duration, Instant};
-    let deadline = Instant::now() + Duration::from_secs(1);
-    let learning = dir.join("learning");
-    for name in ["learn.db", "learn.db-wal", "learn.db-shm", "learn.db-journal"] {
-        let path = learning.join(name);
-        loop {
-            match std::fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
-                Ok(_) => break,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
+
+    fn probe(folder: &std::path::Path) -> std::io::Result<()> {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                continue; // Never follow a link or junction out of the fixture.
+            }
+            if meta.is_dir() {
+                probe(&entry.path())?;
+            } else if meta.is_file() {
+                match std::fs::OpenOptions::new().read(true).share_mode(0).open(entry.path()) {
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
         }
+        Ok(())
     }
-    Ok(())
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match probe(dir) {
+            Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
+            }
+            result => return result,
+        }
+    }
 }
 
 impl Drop for Env {
@@ -51,8 +67,8 @@ impl Drop for Env {
         self.sup.stop_all_and_wait(std::time::Duration::from_secs(5));
         if let Some(tmp) = self.tmp.take() {
             #[cfg(windows)]
-            if let Err(error) = wait_for_learning_handles(&self.dir) {
-                eprintln!("Learning handles still busy before profile cleanup: {error}");
+            if let Err(error) = wait_for_profile_handles(&self.dir) {
+                eprintln!("Profile handle check failed before cleanup: {error}");
             }
             if let Err(error) = tmp.close() {
                 let left = std::fs::read_dir(&self.dir).and_then(|entries| {
@@ -211,7 +227,7 @@ fn desktop_profile_close_detects_locked_attachment_source_and_copy() {
     // Keep each lock until the check returns. Neither result depends on thread timing.
     let denied = [source, copy].map(|path| {
         let reader = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
-        let result = wait_for_learning_handles(tmp.path());
+        let result = wait_for_profile_handles(tmp.path());
         drop(reader);
         result.err().and_then(|error| error.raw_os_error())
     });
