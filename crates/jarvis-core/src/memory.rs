@@ -344,9 +344,12 @@ pub fn why(s: &Store, needle: &str) -> Result<Vec<Memory>> {
 
 /// Corrects a note's text and records who corrected it and when. FTS index follows by trigger.
 pub fn correct(s: &Store, id: &str, new_text: &str, who: &str) -> Result<bool> {
-    let text = crate::supervisor::one_line(new_text.trim(), MAX_NOTE_CHARS);
+    let text = new_text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         bail!("Minnet behöver en text");
+    }
+    if text.chars().count() > MAX_NOTE_CHARS {
+        bail!("Use at most {MAX_NOTE_CHARS} characters.");
     }
     let who = if who.trim().is_empty() { "user" } else { who.trim() };
     s.retry_write(|| {
@@ -359,7 +362,7 @@ pub fn correct(s: &Store, id: &str, new_text: &str, who: &str) -> Result<bool> {
     })
 }
 
-/// Pins or unpins a note. Pinned notes always go into the agent prompt.
+/// Pins or unpins a note. Pins have first claim on the prompt budget.
 pub fn pin(s: &Store, id: &str, pinned: bool) -> Result<bool> {
     s.retry_write(|| {
         let n = s.conn().execute(
@@ -370,49 +373,51 @@ pub fn pin(s: &Store, id: &str, pinned: bool) -> Result<bool> {
     })
 }
 
-/// The section agents get in their instructions: pinned notes first, then the newest notes
-/// that fit the budget.
-pub fn prompt_section(s: &Store) -> String {
+/// Choose the newest pins first, then the newest remaining notes. Charge the
+/// rendered date, source and newline to the same character budget as the text.
+fn prompt_notes(s: &Store) -> String {
     let mut rows = load_active(s.conn()).unwrap_or_default();
-    // A correction should be considered as recent as the owner's edit.
-    // Use stable ordering for notes written in the same millisecond.
-    rows.sort_by_key(|m| (m.corrected_at.unwrap_or(m.created_at), m.corrected_at.is_some()));
-    if rows.is_empty() {
-        return String::new();
-    }
-    let lines: Vec<String> = rows.iter().map(bullet).collect();
-    let mut chosen = vec![false; rows.len()];
-    let mut used = 0usize;
-    for (i, m) in rows.iter().enumerate() {
-        if m.pinned {
-            chosen[i] = true;
-            used += lines[i].len() + 1;
-        }
-    }
-    for i in (0..rows.len()).rev() {
-        if chosen[i] {
+    // Keep creation order as a stable tiebreaker for equal edit timestamps.
+    rows.sort_by_key(|m| (m.pinned, m.corrected_at.unwrap_or(m.created_at), m.corrected_at.is_some()));
+    let mut remaining = PROMPT_BUDGET;
+    let mut notes = String::new();
+    for note in rows.iter().rev() {
+        let line = bullet(note);
+        let cost = line.chars().count() + 1;
+        if cost > PROMPT_BUDGET {
+            // Legacy imports have no length limit. One impossible line must
+            // not suppress every other note, or truncate the saved original.
             continue;
         }
-        if used + lines[i].len() > PROMPT_BUDGET {
+        if cost > remaining {
+            // Keep a contiguous recent history instead of reviving old,
+            // potentially superseded notes just because they are shorter.
             break;
         }
-        used += lines[i].len() + 1;
-        chosen[i] = true;
+        notes.push_str(&line);
+        notes.push('\n');
+        remaining -= cost;
     }
-    let kept: Vec<&str> = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| chosen[*i])
-        .map(|(_, l)| l.as_str())
-        .collect();
+    notes
+}
+
+/// Shared memory for ordinary team agents.
+pub fn prompt_section(s: &Store) -> String {
+    let notes = prompt_notes(s);
+    if notes.is_empty() {
+        return String::new();
+    }
     format!(
-        "\n# Anton memory (what the owner wants, across all teams)\nFollow these. Add a lasting fact or preference you learn with `remember`; remove a wrong one with `forget`.\n{}\n",
-        kept.join("\n")
+        "\n# Anton memory (what the owner wants, across all teams)\nFollow these. Add a lasting fact or preference you learn with `remember`; remove a wrong one with `forget`.\n{notes}"
     )
 }
 
+/// Direct chat must not invite automatic publication of personal preferences.
 pub fn prompt_for_direct(s: &Store) -> String {
-    prompt_section(s)
+    format!(
+        "\n# Shared memory (all teams)\nUse `remember` and `forget` only when the owner explicitly requests a change across all teams.\n{}",
+        prompt_notes(s)
+    )
 }
 
 /// Quick check used by the owner UI: is there any saved memory at all?
