@@ -526,6 +526,17 @@ impl Store {
         Ok(Store { conn, path: path.to_owned() })
     }
 
+    /// Keep a full display refresh on one committed version, even if a model
+    /// writes to the board between the summary and the conversation queries.
+    pub fn read_snapshot<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn, rusqlite::TransactionBehavior::Deferred,
+        )?;
+        let view = read(self)?;
+        tx.commit()?;
+        Ok(view)
+    }
+
     pub fn open_in_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -2385,7 +2396,12 @@ mod tests {
         let reader = Store::open_reader(&db, Duration::from_millis(50)).unwrap();
         assert_eq!(reader.get_meta("probe").as_deref(), Some("old"));
         assert!(reader.set_meta("probe", "unexpected").is_err());
-        writer.set_meta("probe", "new").unwrap();
+        reader.read_snapshot(|view| {
+            assert_eq!(view.get_meta("probe").as_deref(), Some("old"));
+            writer.set_meta("probe", "new")?;
+            assert_eq!(view.get_meta("probe").as_deref(), Some("old"));
+            Ok(())
+        }).unwrap();
         assert_eq!(reader.get_meta("probe").as_deref(), Some("new"));
     }
 

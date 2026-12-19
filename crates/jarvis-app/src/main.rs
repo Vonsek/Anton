@@ -18,6 +18,7 @@ mod lab;
 mod subscriptions;
 mod settings;
 mod shell;
+mod snapshot_reader;
 mod state;
 mod team;
 mod motion;

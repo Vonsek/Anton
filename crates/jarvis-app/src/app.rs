@@ -206,7 +206,7 @@ pub struct JarvisApp {
     /// A newer Anton was built by the Anton team and can be restarted into.
     pub update_ready: bool,
     check_updates: bool,
-    last_update_check: Instant,
+    reader: Option<crate::snapshot_reader::SnapshotReader>,
     /// Ljust, mörkt or as Windows (Inställningar › Allmänt). Saved with the layout.
     pub theme: crate::theme::ThemeChoice,
     /// Files waiting to go with the next message, per composer.
@@ -263,7 +263,7 @@ impl JarvisApp {
             idea: String::new(),
             update_ready: false,
             check_updates: true,
-            last_update_check: Instant::now() - Duration::from_secs(60),
+            reader: None,
             theme: persisted.theme,
             attachments: HashMap::new(),
             search: String::new(),
@@ -291,6 +291,7 @@ impl JarvisApp {
             app.toast_err(format!("Kunde inte starta om teamet efter uppdateringen. {problem}"));
         }
         app.start_jarvis_team();
+        app.start_snapshot_reader(&cc.egui_ctx)?;
         Ok(app)
     }
 
@@ -375,7 +376,7 @@ impl JarvisApp {
             idea: String::new(),
             update_ready: false,
             check_updates: false,
-            last_update_check: Instant::now() - Duration::from_secs(60),
+            reader: None,
             theme: crate::theme::ThemeChoice::Light,
             attachments: HashMap::new(),
             search: String::new(),
@@ -402,6 +403,13 @@ impl JarvisApp {
             Err(e) => self.toast_err(format!("Kunde inte läsa data: {e:#}")),
         }
         let persisted = jarvis_core::quota::load_all(&self.store, &self.snap.accounts);
+        self.apply_quotas(persisted);
+        self.last_refresh = Instant::now();
+        self.last_poll = self.last_refresh;
+        self.dirty = self.reader.is_some();
+    }
+
+    fn apply_quotas(&self, persisted: HashMap<String, jarvis_core::quota::AccountQuota>) {
         if let Ok(mut q) = self.quotas.lock() {
             for (k, v) in persisted {
                 let newer = q.get(&k).map(|cur| v.checked_at_ms >= cur.checked_at_ms).unwrap_or(true);
@@ -410,20 +418,41 @@ impl JarvisApp {
                 }
             }
         }
-        self.last_refresh = Instant::now();
-        self.last_poll = self.last_refresh;
-        self.dirty = false;
     }
 
-    /// Looks every few seconds for a newer Anton built by the Anton team.
-    fn check_for_update(&mut self) {
-        if !self.check_updates || self.update_ready || self.last_update_check.elapsed() < Duration::from_secs(5) {
-            return;
+    fn start_snapshot_reader(&mut self, ctx: &egui::Context) -> anyhow::Result<()> {
+        self.reader = Some(crate::snapshot_reader::SnapshotReader::spawn(
+            self.store.path().to_owned(), self.sup.clone(), ctx.clone(),
+        )?);
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn poll_reader(&mut self) {
+        if let Some(result) = self.reader.as_mut().and_then(|reader| reader.receive()) {
+            match result {
+                Ok(update) => {
+                    self.update_ready |= update.update_ready;
+                    // A local edit after this poll began has already requested
+                    // a newer snapshot. Never replace that edit with older rows.
+                    if !self.dirty {
+                        if let Some(view) = update.view {
+                            self.snap = view.snapshot;
+                            self.apply_quotas(view.quotas);
+                            self.services.scan_pending = true;
+                            self.last_refresh = Instant::now();
+                        }
+                    }
+                }
+                Err(error) => self.toast_err(format!("Kunde inte uppdatera vyn. {error:#}")),
+            }
         }
-        self.last_update_check = Instant::now();
-        let Some(source) = jarvis_core::selfbuild::find_source(&self.store) else { return };
-        if let Ok(exe) = std::env::current_exe() {
-            self.update_ready = jarvis_core::selfbuild::update_ready(&exe, &jarvis_core::selfbuild::release_dir(&source));
+        if (self.dirty || self.last_poll.elapsed() >= Duration::from_millis(100))
+            && self.reader.as_mut().is_some_and(|reader|
+                reader.schedule(self.dirty, self.check_updates && !self.update_ready))
+        {
+            self.last_poll = Instant::now();
+            self.dirty = false;
         }
     }
 
@@ -465,7 +494,11 @@ impl JarvisApp {
     }
 
     fn maybe_refresh(&mut self) {
-        self.check_for_update();
+        if self.reader.is_some() {
+            self.poll_reader();
+            return;
+        }
+        // Synchronous imports and headless rendering need a deterministic view.
         let age = self.last_refresh.elapsed();
         if !self.dirty && self.last_poll.elapsed() < Duration::from_millis(100) {
             return;
@@ -1049,6 +1082,7 @@ impl eframe::App for JarvisApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.store.set_meta("last_closed", &now_ms().to_string());
+        self.reader.take();
         // Let the last queued task transitions and profile readers close.
         self.sup.stop_all_and_wait(Duration::from_millis(750));
     }
@@ -1110,6 +1144,43 @@ mod tests {
         app.prefs.ui_scale = previous + 0.1;
         app.save_prefs();
         assert_eq!(jarvis_core::prefs::Prefs::load(&app.store).ui_scale, previous + 0.1);
+    }
+
+    #[test]
+    fn background_updates_never_wait_for_an_exclusive_database_lock_on_the_ui_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+        let ctx = egui::Context::default();
+        let mut app = JarvisApp::headless(&ctx, dir.path().into(), sup).unwrap();
+        // Recreate a reader that cannot advance, independently of WAL or CPU speed.
+        // A journal change needs a single connection. Reopen the UI side
+        // read-only with the usual 10s lock timeout after selecting the journal.
+        app.store = Store::open_in_memory().unwrap();
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(writer.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get::<_, String>(0)).unwrap(), "delete");
+        app.store = Store::open_reader(&db, Duration::from_secs(10)).unwrap();
+        app.start_snapshot_reader(&ctx).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        writer.execute("INSERT INTO teams(id,name,description,project_path,permission_mode,isolate_plugins,created_at)
+            VALUES('delayed','Delayed','','','ask',0,1)", []).unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(750));
+            writer.execute_batch("COMMIT").unwrap();
+        });
+        app.dirty = true;
+        let started = Instant::now();
+        for _ in 0..10 { app.maybe_refresh(); }
+        let elapsed = started.elapsed();
+        println!("ten desktop refresh polls under a 750ms exclusive lock: {elapsed:?}");
+        worker.join().unwrap();
+        assert!(elapsed < Duration::from_millis(100), "UI was blocked: {elapsed:?}");
+        let limit = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < limit && app.snap.team("delayed").is_none() {
+            app.maybe_refresh();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(app.snap.team("delayed").is_some(), "refresh must recover without another click");
     }
 
     #[test]
