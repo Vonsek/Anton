@@ -1036,6 +1036,10 @@ mod tests {
 
     /// A real server on a free port, with one team and the phone app switched on.
     fn env() -> Env {
+        env_with_resolver(Arc::new(|_| None))
+    }
+
+    fn env_with_resolver(resolve: jarvis_core::supervisor::Resolver) -> Env {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
         let db = dir.join("jarvis.db");
@@ -1047,7 +1051,7 @@ mod tests {
         prefs.mobile_on = true;
         prefs.ensure_mobile_token();
         prefs.save(&store).unwrap();
-        let sup = Supervisor::new(db.clone(), dir.clone(), dir.join("jarvis-mcp.exe"), Arc::new(|_| None));
+        let sup = Supervisor::new(db.clone(), dir.clone(), dir.join("jarvis-mcp.exe"), resolve);
         let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
         let port = server.server_addr().to_ip().unwrap().port();
         let (server, worker) = serve(server, dir, sup);
@@ -1303,6 +1307,39 @@ mod tests {
 
     // A real upload to the loopback fixture. Wait until tiny_http hands the
     // body to the application, then control when the rest of the file arrives.
+    #[test]
+    fn phone_delivery_repeated_start_preserves_the_active_turn() {
+        let e = env_with_resolver(Arc::new(|_| Some(jarvis_core::providers::CliCommand::plain("fixture"))));
+        let press = || {
+            let response = ureq::post(&format!("{}/api/start",e.base))
+                .set("X-Jarvis-Key", &e.token)
+                .send_string(&json!({"team":e.team}).to_string()).unwrap();
+            assert_eq!(response.status(), 200);
+        };
+        press();
+        let lead = e.store.lead(&e.team).unwrap();
+        e.store.update_runtime(&lead.id, |rt| {
+            rt.status = RunStatus::Working;
+            rt.activity = "Checking the changes".into();
+        }).unwrap();
+        press();
+        let active = e.store.runtime(&lead.id);
+        assert_eq!(active.status, RunStatus::Working, "second Start reset an active turn");
+        assert_eq!(active.activity, "Checking the changes");
+    }
+
+    #[test]
+    fn phone_delivery_requires_an_explicit_answer_before_deciding() {
+        let e = env();
+        let pending = e.store.create_permission(&e.team, "coder", "Edit", "{}").unwrap();
+        for answer in [json!({"id":pending.id}), json!({"id":pending.id, "allow":"yes"})] {
+            let reply = ureq::post(&format!("{}/api/decide", e.base))
+                .set("X-Jarvis-Key", &e.token).send_string(&answer.to_string());
+            assert_eq!(code(reply), 400);
+            assert_eq!(e.store.permission(&pending.id).unwrap().state, PermissionState::Pending);
+        }
+    }
+
     fn begin_phone_upload(e: &Env) -> std::net::TcpStream {
         use std::io::Write;
         use std::time::Duration;
