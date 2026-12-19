@@ -43,6 +43,50 @@ def fixture(count: int, teams: int = 20) -> sqlite3.Connection:
 
 
 class DesktopQueryCost(unittest.TestCase):
+    def test_owner_conversation_does_not_scan_agent_chatter(self) -> None:
+        db = fixture(80_000)
+        self.addCleanup(db.close)
+        db.execute("UPDATE messages SET sender='developer', recipient='team' WHERE created_at>0")
+        body = SOURCE.split("pub fn owner_messages(", 1)[1].split("\n    }", 1)[0]
+        sql = re.search(r'"(SELECT id,team_id,sender,recipient,text,created_at FROM messages[^"]+)"', body)
+        self.assertIsNotNone(sql)
+        params = (2**63 - 1, 2**63 - 1, "user", False, "discord", 400)
+        samples = []
+        for _ in range(7):
+            start = time.perf_counter_ns()
+            batch = [db.execute(sql[1], (str(i), *params)).fetchall() for i in range(20)]
+            samples.append((time.perf_counter_ns() - start) / 1e6)
+        for i, rows in enumerate(batch):
+            self.assertEqual([x[0] for x in rows], [str(i)])
+        calls = 0
+
+        def steps() -> int:
+            nonlocal calls
+            calls += 1
+            return 0
+
+        db.set_progress_handler(steps, 100)
+        db.execute(sql[1], ("7", *params)).fetchall()
+        db.set_progress_handler(None, 0)
+        print(f"owner conversation, 20 teams, 80000 internal messages, median of 7 "
+              f"{statistics.median(samples):.3f} ms, one query <{(calls + 1) * 100} steps")
+        self.assertLess(calls, 30, "agent traffic should not drive the cost of owner chat")
+
+    def test_owner_conversation_resolves_the_recipient_before_paging(self) -> None:
+        db = fixture(10, teams=1)
+        self.addCleanup(db.close)
+        db.execute("UPDATE members SET name='Riley' WHERE team_id='0' AND is_lead")
+        db.executemany("INSERT INTO messages VALUES(?, '0', ?, ?, 'text', 20)", [
+            ("ask", "user", "Riley"), ("internal", "Riley", "team"),
+            ("reply", "Riley", "user"), ("private", "user", "developer"),
+        ])
+        body = SOURCE.split("pub fn owner_messages(", 1)[1].split("\n    }", 1)[0]
+        sql = re.search(r'"(SELECT id,team_id,sender,recipient,text,created_at FROM messages[^"]+)"', body)
+        self.assertIsNotNone(sql)
+        params = ("0", 2**63 - 1, 2**63 - 1, "user", False, "discord", 3)
+        visible = [row[0] for row in db.execute(sql[1], params)]
+        self.assertEqual(visible, ["reply", "ask", "old10"])
+
     def test_processed_history_does_not_drive_dashboard_query_cost(self) -> None:
         db = fixture(80_000)
         self.addCleanup(db.close)

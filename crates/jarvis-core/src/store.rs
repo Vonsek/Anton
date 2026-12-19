@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   sender TEXT NOT NULL, recipient TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_team ON messages(team_id, created_at);
+CREATE INDEX IF NOT EXISTS messages_owner ON messages(team_id, created_at)
+    WHERE recipient='user' OR sender IN ('user','discord');
 CREATE TABLE IF NOT EXISTS inbox (
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
@@ -1729,6 +1731,41 @@ impl Store {
         )?;
         let rows = st.query_map(params![team_id, limit as i64], message_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One page of the owner's conversation, including an optional exact search hit.
+    /// Filter before limiting so a burst of internal traffic cannot displace the chat.
+    pub fn owner_messages(&self, team: &str, until: Option<&str>, limit: usize) -> Result<Vec<Message>> {
+        let end = if let Some(id) = until {
+            let at = self.conn.query_row(
+                "SELECT created_at,rowid FROM messages WHERE team_id=?1 AND id=?2",
+                params![team, id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ).optional()?;
+            let Some(at) = at else { return Ok(Vec::new()) };
+            at
+        } else {
+            (i64::MAX, i64::MAX)
+        };
+        let mut st = self.conn.prepare(
+            "SELECT id,team_id,sender,recipient,text,created_at FROM messages
+             WHERE team_id=?1 AND (created_at,rowid) <= (?2,?3)
+               AND (recipient='user' OR sender IN ('user','discord'))
+               AND (recipient=?4 OR (?5 AND sender=?6) OR (sender=?4 AND
+                    (recipient='lead' OR ?5 OR recipient=(
+                        SELECT name FROM members WHERE team_id=?1 AND is_lead=1 LIMIT 1))))
+             ORDER BY created_at DESC, rowid DESC LIMIT ?7",
+        )?;
+        let rows = st.query_map(
+            params![team, end.0, end.1, USER, team == crate::assistant::ID, crate::assistant::DISCORD, limit],
+            message_from_row,
+        )?;
+        let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if until.is_some() && page.first().map(|m| m.id.as_str()) != until {
+            return Ok(Vec::new());
+        }
+        page.reverse();
+        Ok(page)
     }
 
     /// Update the original without queuing a second delivery or re-running past work.
