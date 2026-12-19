@@ -29,6 +29,101 @@ fn flash_only_anton_creates_neon_plan_and_review() {
 }
 
 #[test]
+fn coding_staffing_protocol_explains_optional_advisers() {
+    let tools = crate::mcp::tool_list();
+    let start = tools.as_array().unwrap().iter().find(|t| t["name"] == "start_team").unwrap();
+    let description = start["description"].as_str().unwrap();
+    for guidance in [assistant::PROTOCOL, description] {
+        assert!(guidance.contains("developer") && guidance.contains("adviser"), "{guidance}");
+        assert!(!guidance.contains("single role developer"));
+    }
+}
+
+#[test]
+fn coding_staffing_keeps_distinct_requested_specialties_on_flash() {
+    use crate::mcp::{call_tool, McpContext};
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("test.db");
+    let mut store = Store::open(&db).unwrap();
+    assistant::ensure(&mut store, dir.path()).unwrap();
+    crate::adaptive::set_default_service(&store, Provider::Codex).unwrap();
+    let mut actor = McpContext {
+        db,
+        team_id: ID.into(),
+        member: assistant::NAME.into(),
+        approval_timeout: std::time::Duration::from_secs(1),
+    };
+    let request = json!({
+        "team": "Product",
+        "text": "Build an accessible dashboard",
+        "roles": ["Accessibility", "developer", "reviewer", " ACCESSIBILITY ", "Data analysis"],
+    });
+    let started = call_tool(&actor, &mut store, "start_team", &request);
+    assert_eq!(started["isError"], false, "{started}");
+    let team = store.team_by_name("Product").unwrap().unwrap();
+    let members = store.members(&team.id).unwrap();
+    assert_eq!(members.len(), 5, "two distinct advisers plus lead, developer and reviewer");
+    let lead = store.lead(&team.id).unwrap();
+    assert!(lead.prompt.starts_with(crate::templates::NEON_GATE));
+    assert_eq!(lead.provider, Provider::Codex);
+    assert_eq!(store.pending_inbox(&lead.id).unwrap().len(), 1);
+    let reviewer = store.member_by_name(&team.id, "reviewer").unwrap().unwrap();
+    assert_ne!(lead.id, reviewer.id);
+    assert_eq!(reviewer.provider, lead.provider);
+    for member in members.iter().filter(|m| !m.is_lead) {
+        assert!(store.pending_inbox(&member.id).unwrap().is_empty());
+        if member.name != reviewer.name {
+            assert_eq!(member.provider, Provider::OpenCode);
+            assert_eq!(member.model, crate::adaptive::FLASH);
+        }
+    }
+    for role in ["Accessibility", "Data analysis"] {
+        let adviser = members.iter().find(|m| !m.is_lead && m.prompt.contains(role)).unwrap();
+        assert_ne!(adviser.name, "developer");
+        assert_ne!(adviser.name, "reviewer");
+        assert!(lead.prompt.contains(&adviser.name) && lead.prompt.contains(role));
+    }
+    let repeated = call_tool(&actor, &mut store, "start_team", &request);
+    assert_eq!(repeated["isError"], false);
+    assert_eq!(store.members(&team.id).unwrap(), members);
+    assert_eq!(store.pending_inbox(&lead.id).unwrap().len(), 1);
+
+    actor.team_id = team.id;
+    actor.member = lead.name;
+    let plan = json!({"title":"Build","description":"Test key navigation.","assignee":"developer"});
+    assert_eq!(call_tool(&actor, &mut store, "create_task", &plan)["isError"], false);
+    actor.member = "developer".into();
+    let submit = json!({"number":1,"status":"review"});
+    assert_eq!(call_tool(&actor, &mut store, "update_task", &submit)["isError"], false);
+    actor.member = members.iter().find(|m| !m.is_lead && m.prompt.contains("Accessibility")).unwrap().name.clone();
+    let approve = json!({"number":1,"status":"done"});
+    assert_eq!(call_tool(&actor, &mut store, "update_task", &approve)["isError"], true);
+    assert_eq!(store.task_by_number(&actor.team_id, 1).unwrap().status, TaskStatus::Review);
+}
+
+#[test]
+fn coding_staffing_fits_the_active_limit_without_losing_a_specialty() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("test.db")).unwrap();
+    let roles = ["Rust developer", "Accessibility", "Localization", "Design", "Performance"];
+    delegate(&mut store, "Product", "Build", Some(&roles.map(String::from))).unwrap();
+    let team = store.team_by_name("Product").unwrap().unwrap();
+    let members = store.members(&team.id).unwrap();
+    let lead = store.lead(&team.id).unwrap();
+    let overview = crate::control::execute(&store, &lead, "orchestration_view", &serde_json::json!({})).unwrap();
+    let counts: serde_json::Value = serde_json::from_str(&overview).unwrap();
+    assert!(counts["active"].as_u64().unwrap() <= counts["limit"].as_u64().unwrap());
+    assert_eq!(members.len(), 6);
+    let developer = store.member_by_name(&team.id, "developer").unwrap().unwrap();
+    assert!(developer.prompt.contains("Rust developer"));
+    for role in &roles[1..] {
+        assert!(members.iter().any(|m| !m.is_lead && m.prompt.contains(role)), "missing {role}");
+    }
+}
+
+#[test]
 fn anton_flow_repeat_after_restart_reuses_request_and_respects_owner_stop() {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("test.db");

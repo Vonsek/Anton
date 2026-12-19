@@ -177,6 +177,28 @@ fn current_owner(
     Ok((!recent).then_some(owner))
 }
 
+#[test]
+fn coding_staffing_skips_advisers_during_stalled_work_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("test.db")).unwrap();
+    delegation::delegate(&mut store, "Product", "Build", Some(&["developer".into()])).unwrap();
+    let team = store.team_by_name("Product").unwrap().unwrap();
+    let owner = store.member_by_name(&team.id, "developer").unwrap().unwrap();
+    let mut adviser = Member::new(&team.id, "adviser-1", false);
+    adviser.provider = Provider::OpenCode;
+    adviser.model = adaptive::FLASH.into();
+    adviser.prompt = "[advice-only] Accessibility".into();
+    store.add_member(&adviser).unwrap();
+    assert!(spare(&store, &team, &owner, true, &|_| false).unwrap().is_none());
+
+    let mut worker = Member::new(&team.id, "backup", false);
+    worker.provider = Provider::OpenCode;
+    worker.model = adaptive::FLASH.into();
+    store.add_member(&worker).unwrap();
+    let selected = spare(&store, &team, &owner, true, &|_| false).unwrap().unwrap();
+    assert_eq!(selected.id, worker.id);
+}
+
 fn spare(
     s: &Store,
     team: &Team,
