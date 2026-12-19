@@ -440,7 +440,7 @@ pub fn composer(
                 if voice { mic_button(app,ui,voice_team); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if sending {
-                        ui.add(egui::Spinner::new().size(22.0)).on_hover_text(words.text("Sending…"));
+                        ui.add(egui::Spinner::new().size(20.0)).on_hover_text(words.text("Sending…"));
                         return;
                     }
                     let can = !draft.trim().is_empty() || !files.is_empty();
