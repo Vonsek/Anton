@@ -187,7 +187,7 @@ fn closing_profile_waits_for_a_pending_computer_sample() {
     dir.close().unwrap();
 }
 
-fn computer(app: &mut JarvisApp) {
+pub(crate) fn computer(app: &mut JarvisApp) {
     let s = &mut app.services;
     // The Dator page sets this every frame it is open.
     let fast = std::mem::take(&mut s.sys_fast);

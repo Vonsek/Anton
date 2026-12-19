@@ -1044,6 +1044,7 @@ impl eframe::App for JarvisApp {
         crate::desktop::shortcut(self, ctx);
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
             self.services.diagnostics.frame(Instant::now(), false);
+            crate::services::computer(self);
         }
         // eframe can skip ui entirely while the window is minimized.
         if !crate::services::foreground(ctx) {
