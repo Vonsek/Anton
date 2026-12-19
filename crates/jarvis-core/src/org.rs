@@ -1539,6 +1539,7 @@ fn contains_natural_phrase(haystack_lower: &str, phrase_lower: &str) -> bool {
 ///
 /// - When `explicit_key` is provided, deduplication is permanent across restarts.
 /// - Otherwise a SHA-256 content key deduplicates retries and restarts within `dedupe_window_ms`.
+/// - An outstanding private handoff can outlive that time window.
 /// - Conflicting reuse of an `idempotency_key` for another team or payload is rejected with `Err`.
 /// - Fail-closed legacy case: if a pre-D0 `org_routed_requests` row has an empty `payload_hash`
 ///   and its referenced `messages` row has been pruned, we cannot verify the original payload,
@@ -1604,7 +1605,12 @@ pub fn route_to_team(
             }
             let within_window = explicit.is_some()
                 || (dedupe_window_ms > 0 && now.saturating_sub(created_at) < dedupe_window_ms);
-            if within_window {
+            let waiting = !within_window && from == crate::delegation::REQUEST
+                && match existing_message_id.as_deref() {
+                    Some(id) => crate::delegation::outstanding(store, &team.id, id)?,
+                    None => false,
+                };
+            if within_window || waiting {
                 return Ok(RouteOutcome::Deduplicated {
                     team_id: team.id,
                     team_name: team.name,

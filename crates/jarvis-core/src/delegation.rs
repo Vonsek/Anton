@@ -162,6 +162,29 @@ pub fn delegate(store: &mut Store, name: &str, text: &str, roles: Option<&[Strin
     Ok(format!("{response} Wait for its report. Do not claim completion."))
 }
 
+fn result_id(request: &str) -> String {
+    format!("result-{request}")
+}
+
+/// An ordinary time window cannot tell whether a paused project has ever
+/// handled a request. Preserve a pending inbox entry across a long pause. For
+/// work already picked up, a newer owner instruction can authorize a repeat.
+pub(crate) fn outstanding(store: &Store, team: &str, request: &str) -> Result<bool> {
+    Ok(store.conn().query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM messages m JOIN inbox i ON i.message_id=m.id
+            WHERE m.id=?1 AND m.team_id=?2 AND m.sender=?3
+            AND NOT EXISTS (SELECT 1 FROM messages WHERE id=?4 AND team_id=?5 AND sender=?6)
+            AND (i.delivered_at IS NULL OR NOT EXISTS (
+                SELECT 1 FROM messages newer
+                WHERE newer.team_id=?5 AND newer.sender=?7 AND newer.rowid>m.rowid
+            ))
+        )",
+        params![request, team, REQUEST, result_id(request), ID, RESULT, USER],
+        |row| row.get(0),
+    )?)
+}
+
 pub fn report(store: &Store, team: &str, sender: &str, request: &str, text: &str) -> Result<String> {
     ensure!(!text.trim().is_empty() && text.chars().count() <= 3000, "Skriv en kort rapport");
     ensure!(team != ID && store.lead(team)?.name == sender, "Endast projektets ledare får rapportera");
@@ -175,7 +198,7 @@ pub fn report(store: &Store, team: &str, sender: &str, request: &str, text: &str
         "SELECT t.name FROM messages m JOIN teams t ON t.id=m.team_id
          WHERE m.id=?1 AND m.team_id=?2 AND m.sender=?3 AND m.recipient=?4",
         params![request, team, REQUEST, sender], |r| r.get(0))?;
-    let id = format!("result-{request}");
+    let id = result_id(request);
     let body = format!("Project: {project}. Request: {request}.\n{text}");
     let n = tx.execute("INSERT OR IGNORE INTO messages(id,team_id,sender,recipient,text,created_at)
         VALUES(?1,?2,?3,?4,?5,?6)", params![id, ID, RESULT, assistant::NAME, body, now_ms()])?;
