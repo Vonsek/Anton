@@ -393,6 +393,39 @@ fn visuals(c: &Pal, dark: bool) -> Visuals {
     v
 }
 
+// Ask Windows for a script font only when a glyph is first needed.
+// The font data stays on this computer and is shared by the UI families.
+#[cfg(windows)]
+fn windows_script_font(request: &egui::epaint::text::FallbackRequest<'_>)
+    -> Option<egui::epaint::text::FontInsert>
+{
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    use std::sync::OnceLock;
+    type Bytes = OnceLock<Option<Vec<u8>>>;
+    static ARABIC: Bytes = OnceLock::new();
+    static INDIC: Bytes = OnceLock::new();
+    static CHINESE: Bytes = OnceLock::new();
+    static JAPANESE: Bytes = OnceLock::new();
+    static KOREAN: Bytes = OnceLock::new();
+    let (cache, choices): (&'static Bytes, &[&str]) = match request.cluster.chars().next()? as u32 {
+        0x0600..=0x08ff | 0xfb50..=0xfdff | 0xfe70..=0xfeff => (&ARABIC, &["segoeui.ttf", "arial.ttf"]),
+        0x0900..=0x09ff => (&INDIC, &["Nirmala.ttc", "Nirmala.ttf"]),
+        0x3040..=0x30ff | 0xff61..=0xff9f => (&JAPANESE, &["msgothic.ttc", "YuGothM.ttc", "msyh.ttc"]),
+        0x1100..=0x11ff | 0x3130..=0x318f | 0xac00..=0xd7af => (&KOREAN, &["malgun.ttf", "gulim.ttc"]),
+        0x2e80..=0x303f | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xff60 =>
+            (&CHINESE, &["msyh.ttc", "simsun.ttc", "msgothic.ttc"]),
+        _ => return None,
+    };
+    let bytes = cache.get_or_init(|| {
+        let fonts = std::path::PathBuf::from(std::env::var_os("WINDIR")?).join("Fonts");
+        choices.iter().find_map(|file| std::fs::read(fonts.join(file)).ok())
+    }).as_deref()?;
+    let families = [FontFamily::Proportional, FontFamily::Monospace,
+        FontFamily::Name("medium".into()), FontFamily::Name("semibold".into()), FontFamily::Name("display".into())]
+        .into_iter().map(|family| InsertFontFamily { family, priority: FontPriority::Lowest }).collect();
+    Some(FontInsert::new(choices[0], egui::FontData::from_static(bytes), families))
+}
+
 pub fn install(ctx: &egui::Context) {
     // Manrope throughout, Instrument Serif Italic for names and Cascadia for logs.
     let mut fonts = egui::FontDefinitions::default();
@@ -435,6 +468,8 @@ pub fn install(ctx: &egui::Context) {
     add(&mut fonts, "display", include_bytes!("../../../assets/fonts/instrumentserif.ttf"));
     fonts.families.insert(FontFamily::Name("display".into()), with("display"));
     ctx.set_fonts(fonts);
+    #[cfg(windows)]
+    ctx.add_font_provider(std::sync::Arc::new(windows_script_font));
 
     ctx.set_visuals_of(egui::Theme::Light, visuals(&LIGHT, false));
     ctx.set_visuals_of(egui::Theme::Dark, visuals(&DARK, true));
@@ -673,6 +708,38 @@ mod type_tests {
             assert!(contrast(fill, pal().cover) >= 3.0, "badge on cover {:.2}", contrast(fill, pal().cover));
             assert!(contrast(digits, fill) >= 4.5, "digits on badge {:.2}", contrast(digits, fill));
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn desktop_languages_use_installed_windows_script_fonts() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let system = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
+        let samples = [
+            ("segoeui.ttf", "العربية اردو"),
+            ("Nirmala.ttc", "हिन्दी বাংলা"),
+            ("msyh.ttc", "简体中文"),
+            ("msgothic.ttc", "日本語 ひらがな"),
+            ("malgun.ttf", "한국어"),
+        ];
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let missing = ui.fonts_mut(|fonts| {
+                let mut missing = Vec::new();
+                for (file, sample) in samples {
+                    if system.join(file).is_file() {
+                        for font in [FontId::proportional(14.), medium(14.), semibold(14.), reading_font(28.)] {
+                            if !fonts.has_glyphs(&font, sample) {
+                                missing.push((file, font.family));
+                            }
+                        }
+                    }
+                }
+                missing
+            });
+            assert!(missing.is_empty(), "installed writing systems missing from the UI: {missing:?}");
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
