@@ -26,6 +26,12 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue(item["name"].strip())
             self.assertEqual(item["rtl"], item["id"] in {"ar", "ur"})
 
+    def test_database_recovery_controls_are_translated(self) -> None:
+        messages = self.catalog["messages"]
+        for key in ["Database backups", "Restore to a new folder", "Restored database",
+                    "No backups found", "Private data. The active profile stays open."]:
+            self.assertIn(key, messages.keys(), f"missing recovery control {key}")
+
     def test_owner_consent_identifies_the_selected_test_suite(self) -> None:
         messages = self.catalog["messages"]
         for suite in ["Rust", "Python"]:

@@ -2709,6 +2709,58 @@ fn zoom_controls_do_not_cover_any_graph_node() {
     }
 }
 
+#[test]
+fn desktop_older_backup_recovers_to_a_new_folder_without_switching_profiles() {
+    let env = seed();
+    let mut store = store(&env);
+    let path = env.dir.join("jarvis.db");
+    let backup = env.dir.join("jarvis.db.pre-v1.bak");
+    let mut lead = store.lead(&env.team_id).unwrap();
+    lead.prompt = "Keep the original project rules.".into();
+    store.update_member(&lead).unwrap();
+    let expected = store.tasks(&env.team_id).unwrap();
+    let history = store.messages(&env.team_id, 100).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.backup("main", &backup, rusqlite::backup::NO_PROGRESS).unwrap();
+    drop(db);
+    let archived = std::fs::read(&backup).unwrap();
+    store.send_message(&env.team_id, USER, "lead", "Newer live message").unwrap();
+
+    let mut h = harness(&env);
+    h.state_mut().prefs.ui_language = "en".into();
+    h.state_mut().go(Route::Settings(SettingsTab::About));
+    settle(&mut h);
+    let lookup = h.get_by_label("Database backups");
+    lookup.click();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    while h.query_by_label("Restore to a new folder").is_none() {
+        assert!(std::time::Instant::now() < deadline, "backup not shown");
+        h.step();
+    }
+    h.get_by_label("Restore to a new folder").scroll_to_me();
+    h.run_steps(25);
+    h.get_by_label("Restore to a new folder").click();
+    while h.query_by_label("Restored database").is_none() {
+        assert!(std::time::Instant::now() < deadline, "recovery did not finish");
+        h.step();
+    }
+    let recovered: Vec<_> = std::fs::read_dir(&env.dir).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("recovered-"))
+        .collect();
+    assert_eq!(recovered.len(), 1);
+    let recovered = Store::open(&recovered[0].join("jarvis.db")).unwrap();
+    let saved = recovered.tasks(&env.team_id).unwrap();
+    assert_eq!(saved.len(), expected.len());
+    assert!(saved.iter().zip(&expected).all(|(a,b)| a.id == b.id && a.status == b.status));
+    assert_eq!(recovered.lead(&env.team_id).unwrap().prompt, lead.prompt);
+    assert_eq!(recovered.messages(&env.team_id, 100).unwrap().len(), history.len());
+    assert_eq!(std::fs::read(&backup).unwrap(), archived);
+    assert_eq!(h.state().store.path(), path);
+    assert_eq!(store.messages(&env.team_id, 100).unwrap().len(), history.len()+1);
+    assert_eq!(h.state().sup.launched_teams(), vec![env.team_id.clone()]);
+}
+
 /// When the saved kit path changes elsewhere, the unfocused About field follows it.
 #[test]
 fn about_kit_field_follows_the_saved_setting() {
