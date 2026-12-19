@@ -257,9 +257,9 @@ final class Workspace: ObservableObject {
                     }
                     _ = reduce(.sendStarted(target, text: expected, localID: pending, at: now))
                 }
-                var request = service.api.say(contents.message, to: target, files: delivery.files)
-                request.setValue(delivery.id.uuidString, forHTTPHeaderField: "Idempotency-Key")
-                try await service.action(request)
+                try await service.action(service.api.say(
+                    contents.message, to: target, files: delivery.files, deliveryID: delivery.id
+                ))
                 guard identity == generation else { return }
                 unconfirmed[target] = nil
             }

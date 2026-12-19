@@ -22,6 +22,14 @@ final class APITests: XCTestCase {
         }
     }
 
+    func testRetriedMessagesReuseTheSpecifiedDeliveryID() {
+        let delivery = UUID()
+        for chat in [ChatID.jarvis, .team("fixture")] {
+            let request = api.say("Hello", to: chat, files: ["photo.jpg"], deliveryID: delivery)
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Idempotency-Key"), delivery.uuidString)
+        }
+    }
+
     func testEveryRequestCarriesTheKeyInAHeaderNotTheURL() {
         let all = [api.state(), api.team("abc"), api.say("hej", to: .jarvis), api.read(team: "t"),
                    api.decide(permission: "p", allow: true), api.retry(member: "m"), api.start(team: "t"),

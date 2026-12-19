@@ -44,12 +44,15 @@ public struct API: Sendable {
         get("api/team", query: "id=\(Self.encode(id))")
     }
 
-    /// Jarvis gets just the text; a team gets it addressed to its lead.
-    public func say(_ text: String, to chat: ChatID, files: [String]? = nil) -> URLRequest {
-        switch chat {
-        case .jarvis: return post("api/say", SayBody(text: text, team: nil, to: nil, files: files))
-        case .team(let id): return post("api/say", SayBody(text: text, team: id, to: "lead", files: files))
-        }
+    /// Reuse a delivery ID when retrying the same draft after a lost response.
+    /// Two new messages with identical text are still independent requests.
+    public func say(
+        _ text: String, to chat: ChatID, files: [String]? = nil, deliveryID: UUID = UUID()
+    ) -> URLRequest {
+        let body = SayBody(text: text, team: chat.teamID, to: chat.teamID == nil ? nil : "lead", files: files)
+        var request = post("api/say", body)
+        request.setValue(deliveryID.uuidString, forHTTPHeaderField: "Idempotency-Key")
+        return request
     }
 
     public func edit(_ chat: ChatID, id: String, expected: String, text: String) -> URLRequest {
