@@ -429,6 +429,7 @@ impl Store {
         let conn = Connection::open(path)
             .with_context(|| format!("Kan inte öppna databasen {}", path.display()))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        let schema_guard = crate::migration::prepare(&conn, path, BUSY_DEADLINE)?;
         let store = Store { conn, path: path.to_path_buf() };
         store.retry_write(|| {
             // Most opens find WAL already on; asking for it again wants a lock we do not need.
@@ -442,6 +443,12 @@ impl Store {
             Ok(())
         })?;
         store.retry_write(|| store.migrate())?;
+        if schema_guard.is_some() {
+            store.retry_write(|| {
+                store.conn.pragma_update(None, "user_version", crate::migration::VERSION)?;
+                Ok(())
+            })?;
+        }
         Ok(store)
     }
 
@@ -2551,6 +2558,60 @@ mod tests {
         let mut all: Vec<i64> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
         all.sort_unstable();
         assert_eq!(all, (1..=60).collect::<Vec<_>>(), "concurrent writers must not allocate the same task number");
+    }
+
+    #[test]
+    fn migration_keeps_one_pre_upgrade_snapshot_including_committed_wal_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ägare's data.db");
+        let before = Connection::open(&db).unwrap();
+        before.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE legacy(text TEXT);
+            INSERT INTO legacy(rowid,text) VALUES(9,'saved');").unwrap();
+        let path = dir.path().join("ägare's data.db.pre-v1.bak");
+        let store = Store::open(&db).unwrap();
+        assert!(path.is_file(), "missing migration backup");
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(old.query_row("SELECT text FROM legacy WHERE rowid=9",[],|r| r.get::<_,String>(0)).unwrap(),"saved");
+        assert_eq!(old.query_row("SELECT count(*) FROM sqlite_schema WHERE name='teams'",[],|r| r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(old.query_row("PRAGMA user_version",[],|r| r.get::<_,i64>(0)).unwrap(),0);
+        assert!(store.conn.query_row("PRAGMA user_version",[],|r| r.get::<_,i64>(0)).unwrap() >= 1);
+        store.conn.execute("INSERT INTO legacy VALUES('later')", []).unwrap();
+        drop(store);
+        let _reopened = Store::open(&db).unwrap();
+        assert_eq!(old.query_row("SELECT count(*) FROM legacy",[],|r| r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|s| s == "bak")).count(),1);
+    }
+
+    #[test]
+    fn migration_refuses_future_schema_without_initializing_or_switching_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("future.db");
+        Connection::open(&db).unwrap().execute_batch("PRAGMA user_version=99999;").unwrap();
+        let error = Store::open(&db).err().expect("newer databases must not be changed");
+        assert!(format!("{error:#}").contains("nyare"),"{error:#}");
+        let after = Connection::open(&db).unwrap();
+        assert_eq!(after.query_row("SELECT count(*) FROM sqlite_schema",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(after.query_row("PRAGMA journal_mode",[],|r|r.get::<_,String>(0)).unwrap(),"delete");
+    }
+
+    #[test]
+    fn migration_does_not_overwrite_prior_backups_or_change_a_database_on_backup_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        Connection::open(&db).unwrap().execute("CREATE TABLE legacy(text TEXT)",[]).unwrap();
+        let occupied = dir.path().join("session.db.pre-v1.bak");
+        std::fs::create_dir(&occupied).unwrap();
+        assert!(Store::open(&db).is_err());
+        let check = Connection::open(&db).unwrap();
+        assert_eq!(check.query_row("SELECT count(*) FROM sqlite_schema",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        std::fs::remove_dir(&occupied).unwrap();
+        std::fs::write(&occupied, b"preserve").unwrap();
+        Store::open(&db).unwrap();
+        assert_eq!(std::fs::read(occupied).unwrap(),b"preserve");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|s| s == "bak")).count(),2);
     }
 
     #[test]

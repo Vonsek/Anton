@@ -11,7 +11,7 @@ jarvis-learning = { path = "../jarvis-learning" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 uuid.workspace = true
 chrono.workspace = true
 dirs.workspace = true

@@ -19,6 +19,7 @@ pub mod ios;
 pub mod level0;
 pub mod mcp;
 pub mod model;
+mod migration;
 pub mod monitor;
 pub mod org;
 pub mod output_filter;
