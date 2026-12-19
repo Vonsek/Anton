@@ -172,6 +172,66 @@ fn quiet_work_uses_the_owners_saved_threshold_and_respects_disabled_recovery() {
 }
 
 #[test]
+fn quiet_work_requires_real_progress_from_the_new_owner_before_verification() {
+    let q = QuietProject::new();
+    q.sup.tick().unwrap();
+    let audit = |key: &str| {
+        crate::org::events_for_team(&q.s, &q.task.team_id, 50).unwrap()
+            .into_iter().find(|e| e.event_type == key)
+            .map(|e| serde_json::from_str::<serde_json::Value>(&e.payload_json).unwrap())
+    };
+    let handoff = audit("monitor.task_reassigned").unwrap();
+    assert_eq!(handoff["verified"], false, "an assignment is not work");
+    q.occupy(&q.spare);
+    q.occupy(&q.lead);
+    let next = || {
+        q.sup.inner.lock().unwrap().quiet_checked.remove(&q.task.team_id);
+        q.sup.tick().unwrap();
+    };
+    q.s.add_comment(&q.task.id, &q.owner.name, "Old owner").unwrap();
+    next();
+    assert!(audit("monitor.task_progress").is_none());
+    q.s.add_comment(&q.task.id, &q.spare.name, "Started work").unwrap();
+    monitor::set_anton_paused(&q.s, true).unwrap();
+    next();
+    assert!(audit("monitor.task_progress").is_none());
+    monitor::set_anton_paused(&q.s, false).unwrap();
+    next();
+    let result = audit("monitor.task_progress").unwrap();
+    assert_eq!(result["verified"], true);
+    assert_eq!(result["task_id"], q.task.id);
+    assert_eq!(result["member"], q.spare.name);
+    next();
+    assert_eq!(q.events("monitor.task_progress"), 1);
+    assert_eq!(q.events("monitor.task_reassigned"), 1);
+    assert_eq!(q.messages(&q.spare).len(), 1);
+}
+
+#[test]
+fn quiet_work_does_not_verify_a_replaced_or_expired_handoff() {
+    for expired in [false, true] {
+        let q = QuietProject::new();
+        q.sup.tick().unwrap();
+        assert_eq!(q.assigned(), "spare");
+        q.occupy(&q.spare);
+        q.occupy(&q.lead);
+        if !expired {
+            let mut task = q.s.task(&q.task.id).unwrap();
+            task.assignee = Some(q.owner.name.clone());
+            q.s.update_task(&task).unwrap();
+            q.s.add_comment(&task.id, &q.spare.name, "Late update").unwrap();
+        }
+        let team = q.s.team(&q.task.team_id).unwrap();
+        for _ in 0..2 {
+            monitor::stuck::check_team(&q.s, &team, now_ms() + 6 * monitor::HOUR_MS, &mut None, |_| true).unwrap();
+        }
+        assert_eq!(q.events("monitor.task_progress"), 0);
+        assert_eq!(q.events("monitor.task_unconfirmed"), 1);
+        assert_eq!(q.events("monitor.task_reassigned"), 1);
+    }
+}
+
+#[test]
 fn quiet_work_goes_to_an_idle_implementer_with_a_single_lead_notice() {
     let q = QuietProject::new();
     q.sup.tick().unwrap();

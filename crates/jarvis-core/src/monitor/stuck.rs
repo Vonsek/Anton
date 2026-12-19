@@ -2,6 +2,8 @@
 //! Leave a task with its owner on any sign of recent work or uncertain state.
 //! This module does not run providers. The normal inbox, budget and quota gates
 //! admit the next turn, just as for a handoff made by the project lead.
+mod follow_up;
+
 use super::*;
 use crate::{adaptive, control, delegation};
 use rusqlite::{params, Transaction, TransactionBehavior};
@@ -36,6 +38,7 @@ pub(crate) fn check_team(
         stuck_task_ms: threshold,
         ..MonitorConfig::at(now)
     };
+    follow_up::check(s, &team.id, &cfg)?;
     let cutoff = now.saturating_sub(cfg.stuck_task_ms);
     let due = {
         let (at, id) = previous.as_ref().map_or((i64::MIN, ""), |c| (c.at, c.id.as_str()));
@@ -254,7 +257,12 @@ pub(super) fn handle(
             cfg.stuck_task_ms / 60_000
         );
         notify(s, &lead, &detail)?;
-        let verified = provider.verify_task_moving(s, &task, &next.name);
+        let verified = if live.is_some() {
+            follow_up::remember(s, &task, &next)?;
+            false
+        } else {
+            provider.verify_task_moving(s, &task, &next.name)
+        };
         (
             ActionKind::TaskReassigned,
             "monitor.task_reassigned",
