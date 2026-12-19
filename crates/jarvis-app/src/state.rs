@@ -19,6 +19,7 @@ pub struct TeamView {
     pub launched: bool,
     pub quick_answering: bool,
     pub review_tests: bool,
+    pub review_suite: jarvis_core::lab::Check,
     pub lab_queued: bool,
     pub lab_result: Option<String>,
     /// Model of each member's latest turn (the router may pick a cheaper one than configured).
@@ -186,6 +187,7 @@ impl Snapshot {
             }
             let members = store.members(&team.id)?;
             let runtime = members.iter().map(|m| (m.id.clone(), store.runtime(&m.id))).collect();
+            let review_suite = jarvis_core::review_proof::automatic::granted_suite(store, &team.id)?;
             let view = TeamView {
                 chat_name: jarvis_core::assistant::chat_name(store, &team).to_owned(),
                 tasks: store.tasks(&team.id)?.into(),
@@ -196,7 +198,8 @@ impl Snapshot {
                 inbox: store.inbox_counts(&team.id)?,
                 launched: launched.contains(&team.id),
                 quick_answering: quick_answering.contains(&team.id),
-                review_tests: jarvis_core::review_proof::automatic::enabled(store, &team.id)?,
+                review_tests: review_suite.is_some(),
+                review_suite: review_suite.unwrap_or_default(),
                 lab_queued: store.get_meta(&format!("lab:queued:{}",team.id)).is_some(),
                 lab_result: store.get_meta(&format!("lab_result:{}",team.id)),
                 used_models: store.last_member_models(&team.id).unwrap_or_default(),

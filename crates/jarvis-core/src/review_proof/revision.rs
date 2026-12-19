@@ -48,7 +48,7 @@ impl Revision {
         Ok(Some(Self { sha, branch, message }))
     }
 
-    pub(super) fn record(&self, store: &Store, task: &Task, log: &Path, passed: bool) -> Result<()> {
+    pub(super) fn record(&self, store: &Store, task: &Task, log: &Path, passed: bool, check: crate::lab::Check) -> Result<()> {
         // The Git author belongs to the machine owner. Only a completed turn
         // which actually changed HEAD can attribute the commit to an agent.
         let author: Option<String> = store
@@ -86,9 +86,9 @@ impl Revision {
             } else {
                 VerificationStatus::Fail
             },
-            summary: "cargo test --workspace --locked --offline".into(),
+            summary: check.command_label().into(),
             artifact_path: Some(log.to_string_lossy().into_owned()),
-            verified_by: "cargo-test".into(),
+            verified_by: check.runner().into(),
             verified_at: now_ms(),
             origin: "runner".into(),
             commit_author: author.unwrap_or_default(),

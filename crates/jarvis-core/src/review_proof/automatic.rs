@@ -1,9 +1,10 @@
-//! A reviewer may request one fixed offline Cargo check for a trusted project.
+//! A reviewer may request one fixed project check for a trusted project.
 //! The owner grants permission in the desktop app. The tool accepts no paths,
 //! commands or provider choices. The grant applies to one team and directory.
 use super::marker;
 use crate::{
     adaptive, archive, control, delegation,
+    lab::Check,
     model::{new_id, Member, Provider, TaskStatus},
     store::Store,
 };
@@ -17,6 +18,9 @@ use std::path::{Path, PathBuf};
 struct Grant {
     id: String,
     source: PathBuf,
+    // Existing grants were only for locked, offline Cargo tests.
+    #[serde(default)]
+    suite: Check,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -42,27 +46,38 @@ fn value(s: &Store, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-pub fn enabled(s: &Store, team: &str) -> Result<bool> {
-    Ok(value(s, &trust_key(team))?.is_some())
+pub fn granted_suite(s: &Store, team: &str) -> Result<Option<Check>> {
+    value(s, &trust_key(team))?
+        .map(|raw| serde_json::from_str::<Grant>(&raw).map(|g| g.suite).map_err(Into::into))
+        .transpose()
 }
 
-fn cargo_source(path: &Path) -> Result<PathBuf> {
-    ensure!(
-        path.is_absolute()
-            && path.join("Cargo.toml").is_file()
-            && path.join("Cargo.lock").is_file(),
-        "Välj en projektmapp med Cargo.toml och Cargo.lock."
-    );
+fn project_source(path: &Path, suite: Check) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "Select a project folder.");
+    ensure!(matches!(suite, Check::Rust | Check::Python), "Unsupported review suite.");
+    suite.require_layout(path)?;
     let dir = path.canonicalize()?;
     ensure!(dir.parent().is_some(), "Välj en projektmapp.");
     Ok(dir)
 }
 
 pub fn permission(s: &Store, team: &str, source: &Path, allow: bool) -> Result<()> {
-    let grant = if allow {
+    let selected = if allow {
+        Some(Check::project(source)?.context("No supported test suite found.")?)
+    } else {
+        None
+    };
+    permission_for(s, team, source, selected)
+}
+
+/// Grant exactly the suite shown by the selected control. The location and
+/// layout are checked again before an automatic test starts.
+pub fn permission_for(s: &Store, team: &str, source: &Path, choice: Option<Check>) -> Result<()> {
+    let grant = if let Some(suite) = choice {
         Some(serde_json::to_string(&Grant {
             id: new_id(),
-            source: cargo_source(source)?,
+            source: project_source(source, suite)?,
+            suite,
         })?)
     } else {
         None
@@ -101,7 +116,7 @@ pub(crate) fn selected(s: &Store, caller: &Member) -> Result<bool> {
 
 pub(crate) fn schema() -> Value {
     json!({"name":"request_review_tests",
-        "description":"Ask the local lab to run cargo test --workspace --locked --offline on a copy of this review. The owner must have enabled testing for this project. Wait for the lab inbox result, inspect the diff independently and only then report TEST PASS or request changes.",
+        "description":"Ask the local lab to run the permitted suite (offline Cargo or Python unittest) on a copy of this review. The owner must have enabled testing for this project. Wait for the lab inbox result, inspect the diff independently and only then report TEST PASS or request changes.",
         "inputSchema":{"type":"object","additionalProperties":false,
           "properties":{"number":{"type":"integer","minimum":1}},"required":["number"]}})
 }
@@ -166,7 +181,7 @@ pub(crate) fn request(s: &Store, caller: &Member, args: &Value) -> Result<String
     let source = PathBuf::from(s.team(team)?.project_path);
     let permit = grant(s, team)?;
     ensure!(
-        cargo_source(&source)? == permit.source,
+        project_source(&source, permit.suite)? == permit.source,
         "Project folder changed. Request new permission."
     );
     let mut job = Job {
@@ -238,8 +253,10 @@ impl Job {
             s.set_meta(&self.last_key(), &raw)?;
             tx.commit()?;
         }
-        let source = cargo_source(Path::new(&s.team(team)?.project_path))?;
-        ensure!(source == grant(s, team)?.source, "Project folder changed.");
+        let permit = grant(s, team)?;
+        ensure!(permit.id == self.grant, "Test permission changed.");
+        let source = project_source(Path::new(&s.team(team)?.project_path), permit.suite)?;
+        ensure!(source == permit.source, "Project folder changed.");
         std::fs::create_dir_all(root)?;
         let temp = tempfile::tempdir_in(root)?;
         let snapshot = temp.path().join("archive");
@@ -253,6 +270,7 @@ impl Job {
             team,
             &snapshot,
             &temp.path().join("run"),
+            permit.suite,
             Some((self, log)),
             running,
         )
@@ -289,7 +307,7 @@ impl Job {
             let number = s.task(&self.task)?.number;
             let (summary, action) = match result {
                 Ok(_) => ("Tester godkända".to_string(),
-                    "Cargo passed. Inspect the diff independently before reporting TEST PASS or requesting changes."),
+                    "Tests passed. Inspect the diff independently before reporting TEST PASS or requesting changes."),
                 Err(e) => {
                     let why = if log.is_file() { "Se testloggen".into() } else { e.to_string() };
                     (format!("Kontrollen misslyckades · {why}"),

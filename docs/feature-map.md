@@ -60,6 +60,10 @@ The Windows UI tests use fictional projects. Set `JARVIS_SHOTS` to an empty fold
 <summary>Resources and memory</summary>
 
 - Etiketter: `Allmänt`, `Language`, `Språk`, `Minne`, `Vad Anton har lärt sig`, `Spara projektminne`, `Köa nattuppdrag`, `Skapa återställningspunkt`, `Testa Rust-kopia`, `Visuell QA av Anton`, `Klistra in`, `Markera allt`, `Testa Windows-notis`
+- `Test Python copy` (`Testa Python-kopia`) runs standard-library unittest discovery in the copied `tests/` folder. A Python project needs a `pyproject.toml`. Mixed projects with a root Cargo manifest use the locked Rust suite.
+- `Allow automatic Python tests in a copy` (`Tillåt automatiska Python-tester i kopia`) and `Allow automatic Rust tests in a copy` are separate choices. Revoke the current choice before switching. Existing grants apply only to Rust. The reviewer still needs a fresh verdict for the tested source.
+- Run trusted code only. The copy has the user's operating system permissions. Empty suites and runs with no passing test cannot approve a review.
+
 - Sample values · `Bildflyt och minne`, `Tyst`, `Balanserat`, `Prestanda`, `Pausa allt tungt`, `Återuppta`
 - Screenshots · `16-allmant.png`, `16-allmant-mork.png`, `17-minne.png`, `19-dator-mork.png`, `25-uppgift.png`, `26-ny-uppgift.png`, `27-diagnostik.png`
 

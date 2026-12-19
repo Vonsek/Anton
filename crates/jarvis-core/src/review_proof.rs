@@ -1,5 +1,5 @@
-//! Evidence for managed Cargo projects. Test results are scoped to one review round
-//! and the exact filtered file set. Reports alone never count as a Cargo run.
+//! Evidence for managed projects with a supported test suite. Test results are scoped to one review round
+//! and the exact filtered file set. Reports alone never count as a test run.
 use crate::{
     archive, lab,
     model::{Task, TaskStatus},
@@ -14,6 +14,7 @@ fn marker(s: &Store, id: &str) -> Result<Option<String>> {
 }
 
 fn key(id: &str) -> String {
+    // Reuse the original key so an upgrade cannot discard a pending review.
     format!("review:cargo:{id}")
 }
 
@@ -40,7 +41,7 @@ pub(crate) fn reviewer_changed(s: &Store, task: &Task) -> Result<()> {
 
 pub(crate) fn begin(s: &Store, task: &Task) -> Result<()> {
     let source = PathBuf::from(s.team(&task.team_id)?.project_path);
-    if !source.as_os_str().is_empty() && source.join("Cargo.toml").try_exists()? {
+    if lab::Check::project(&source)?.is_some() {
         s.set_meta(&key(&task.id), "pending")?;
     }
     Ok(())
@@ -56,7 +57,7 @@ pub(crate) fn candidate(s: &Store, t: &Task, actor: &str) -> Result<Option<Strin
         return Ok(None);
     }
     let source = PathBuf::from(s.team(&current.team_id)?.project_path);
-    if source.as_os_str().is_empty() || !source.join("Cargo.toml").try_exists()? {
+    if lab::Check::project(&source)?.is_none() {
         return Ok(None);
     }
     let round = marker(s, &t.id)?.context("Ny granskning krävs")?;
@@ -74,7 +75,7 @@ pub(crate) fn require(s: &Store, t: &Task, candidate: Option<&str>) -> Result<()
     }
     let round = marker(s, &t.id)?.context("Granskningsrunda saknas")?;
     ensure!(candidate.is_some_and(|c| c.starts_with(&format!("{round}:")) && Some(c)==saved.as_deref()),
-        "Rust-projektet saknar ett godkänt test av aktuell källkod i denna granskning. Kör Testa Rust-kopia i projektets testlaboratorium.");
+        "This review needs a passing test of the current source copy in the project lab.");
     Ok(())
 }
 
@@ -82,7 +83,11 @@ pub mod automatic;
 mod revision;
 
 pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result<PathBuf> {
-    verify_scoped(s, team, snapshot, run, None, || true)
+    verify_scoped(s, team, snapshot, run, lab::Check::Rust, None, || true)
+}
+
+pub fn verify_python(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result<PathBuf> {
+    verify_scoped(s, team, snapshot, run, lab::Check::Python, None, || true)
 }
 
 fn verify_scoped(
@@ -90,10 +95,12 @@ fn verify_scoped(
     team: &str,
     snapshot: &Path,
     run: &Path,
+    check: lab::Check,
     scope: Option<(&automatic::Job, &Path)>,
     running: impl Fn() -> bool,
 ) -> Result<PathBuf> {
     let source = PathBuf::from(s.team(team)?.project_path);
+    check.require_layout(&source)?;
     let report = archive::verify_archive(snapshot)?;
     ensure!(report.ok, "Testkopian är ändrad");
     let entries = &report.manifest.entries;
@@ -128,7 +135,7 @@ fn verify_scoped(
     }
     if pending.is_empty() {
         ensure!(scope.is_none(), "This review changed before testing.");
-        return lab::verify(snapshot, run, lab::Check::Rust);
+        return lab::verify(snapshot, run, check);
     }
     ensure!(
         archive::source_digest(&source)? == digest,
@@ -144,9 +151,9 @@ fn verify_scoped(
         Ok(())
     };
     let result = if scope.is_some() {
-        lab::verify_while(snapshot, run, lab::Check::Rust, Some(&permitted))
+        lab::verify_while(snapshot, run, check, Some(&permitted))
     } else {
-        lab::verify(snapshot, run, lab::Check::Rust)
+        lab::verify(snapshot, run, check)
     };
     permitted()?;
     let run_log = run.join("test.log");
@@ -189,7 +196,7 @@ fn verify_scoped(
             continue;
         }
         if let Some(rev) = &revision {
-            rev.record(s, &task, &log, result.is_ok())?;
+            rev.record(s, &task, &log, result.is_ok(), check)?;
         }
         let verdict = if result.is_ok() {
             if let Some(round) = round {
@@ -203,7 +210,7 @@ fn verify_scoped(
         s.add_comment(
             &task.id,
             "[lab]",
-            &format!("cargo test --workspace --locked --offline · {verdict} källkopia {digest}"),
+            &format!("{} · {verdict} källkopia {digest}", check.command_label()),
         )?;
     }
     tx.commit()?;

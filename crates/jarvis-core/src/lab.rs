@@ -2,10 +2,61 @@
 use crate::archive;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Check {
+    #[default]
     Rust,
+    Python,
     AntonUi,
+}
+
+impl Check {
+    /// A Cargo project never silently falls back to another suite if its lock
+    /// file is missing. A different project type requires a fresh grant.
+    pub(crate) fn project(root: &Path) -> Result<Option<Self>> {
+        if root.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        if root.join("Cargo.toml").try_exists()? {
+            return Ok(Some(Self::Rust));
+        }
+        if root.join("pyproject.toml").try_exists()? {
+            return Ok(Some(Self::Python));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn require_layout(self, root: &Path) -> Result<()> {
+        match self {
+            Self::Rust | Self::AntonUi => anyhow::ensure!(
+                root.join("Cargo.toml").is_file() && root.join("Cargo.lock").is_file(),
+                "Select a project containing Cargo.toml and Cargo.lock."
+            ),
+            Self::Python => anyhow::ensure!(
+                root.join("pyproject.toml").is_file() && root.join("tests").is_dir()
+                    && !root.join("Cargo.toml").try_exists()?,
+                "Select a Python project containing pyproject.toml and a tests folder."
+            ),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn command_label(self) -> &'static str {
+        match self {
+            Self::Rust => "cargo test --workspace --locked --offline",
+            Self::Python => "Python unittest discovery in tests/",
+            Self::AntonUi => "Anton UI tests",
+        }
+    }
+
+    pub(crate) fn runner(self) -> &'static str {
+        match self {
+            Self::Rust => "cargo-test",
+            Self::Python => "python-unittest",
+            Self::AntonUi => "anton-ui",
+        }
+    }
 }
 
 pub fn verify(snapshot: &Path, run: &Path, check: Check) -> Result<PathBuf> {
@@ -58,19 +109,34 @@ pub(crate) fn verify_while(
         archive::restore_archive(snapshot, &copy)?.verified,
         "Kopian kunde inte verifieras."
     );
-    ensure!(
-        copy.join("Cargo.toml").is_file() && copy.join("Cargo.lock").is_file(),
-        "Cargo.toml eller Cargo.lock saknas."
-    );
+    check.require_layout(&copy)?;
     let log = run.join("test.log");
     let file = fs::File::create_new(&log)?;
-    let mut cmd = Command::new("cargo");
     let builds = tempfile::tempdir_in(run)?;
+    let mut cmd = if check == Check::Python {
+        let mut python = Command::new(if cfg!(windows) { "python" } else { "python3" });
+        // Only the standard library and this copy. No pip step, inherited
+        // provider tokens, user site packages or bytecode in the source tree.
+        python.env_clear();
+        for name in ["SystemRoot", "WINDIR", "PATH"] {
+            if let Some(value) = std::env::var_os(name) {
+                python.env(name, value);
+            }
+        }
+        for name in ["TMP", "TEMP", "TMPDIR"] {
+            python.env(name, builds.path());
+        }
+        python.args(["-I", "-B", "-S", "-X", "utf8", "-c", include_str!("lab/python_suite.py")]);
+        python
+    } else {
+        let mut cargo = Command::new("cargo");
+        cargo.args(["test", "--locked", "--offline", "-j", "2"])
+            .env("CARGO_TARGET_DIR", builds.path())
+            .env("JARVIS_SHOTS", run.join("shots"));
+        cargo
+    };
     crate::providers::hide_window(&mut cmd);
     cmd.current_dir(&copy)
-        .args(["test", "--locked", "--offline", "-j", "2"])
-        .env("CARGO_TARGET_DIR", builds.path())
-        .env("JARVIS_SHOTS", run.join("shots"))
         .stdin(Stdio::null())
         .stdout(file.try_clone()?)
         .stderr(file);
@@ -91,7 +157,7 @@ pub(crate) fn verify_while(
             "clicking_an_agent",
             "--test-threads=1",
         ]);
-    } else {
+    } else if check == Check::Rust {
         cmd.arg("--workspace");
     }
     let status = match permitted {
@@ -107,7 +173,13 @@ pub(crate) fn verify_while(
     );
     let mut passed = false;
     for line in BufReader::new(fs::File::open(&log)?).lines() {
-        if let Some(result) = line?.strip_prefix("test result: ok. ") {
+        let line = line?;
+        let proof = if check == Check::Python {
+            line.strip_prefix("Anton unittest: ").and_then(|s| s.strip_suffix(" passed"))
+        } else {
+            line.strip_prefix("test result: ok. ")
+        };
+        if let Some(result) = proof {
             passed |= result
                 .split_whitespace()
                 .next()

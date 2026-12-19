@@ -26,6 +26,17 @@ class CatalogTests(unittest.TestCase):
             self.assertTrue(item["name"].strip())
             self.assertEqual(item["rtl"], item["id"] in {"ar", "ur"})
 
+    def test_owner_consent_identifies_the_selected_test_suite(self) -> None:
+        messages = self.catalog["messages"]
+        for suite in ["Rust", "Python"]:
+            for key in [f"Test {suite} copy", f"Allow automatic {suite} tests in a copy"]:
+                self.assertIn(key, messages.keys(), f"missing review control {key}")
+                for value in messages[key]:
+                    self.assertIn(suite, value)
+        source = Path(__file__).resolve().parents[1] / "crates/jarvis-app/src/lab.rs"
+        for key in re.findall(r'words\.text\("([^"]+)"\)', source.read_text(encoding="utf-8")):
+            self.assertIn(key, messages.keys(), f"missing lab label {key}")
+
     def test_every_visible_key_has_a_value_in_each_language(self) -> None:
         messages = self.catalog["messages"]
         for key in ["Language", "Settings", "Connect", "Projects", "Send", "Reply", "Edit", "Disconnect"]:

@@ -2170,6 +2170,10 @@ fn desktop_python_review_tests_require_a_distinct_opt_in_and_support_revocation(
     settle(&mut h);
     h.get_by_label("Projektverktyg").click();
     settle(&mut h);
+    assert!(h.query_by_label("Testa Python-kopia").is_some());
+    assert!(h.query_by_label("Tillåt automatiska Python-tester i kopia").is_some());
+    h.state_mut().prefs.ui_language = "en".into();
+    settle(&mut h);
     let grant = format!("lab:trust:{}", env.team_id);
     let button = "Allow automatic Python tests in a copy";
     assert!(store.get_meta(&grant).is_none());

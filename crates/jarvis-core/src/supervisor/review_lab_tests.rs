@@ -1,4 +1,4 @@
-//! Exercise the real supervisor path with throw-away Cargo projects and no model process.
+//! Exercise the real supervisor path with throw-away projects and no model process.
 use super::*;
 use crate::{
     mcp::{call_tool, McpContext},

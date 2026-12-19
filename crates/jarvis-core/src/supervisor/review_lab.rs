@@ -43,7 +43,7 @@ impl Supervisor {
             &team.name,
             "@review-lab",
             JobClass::Tests,
-            "Cargo review",
+            "Project review",
         ) {
             AcquireOutcome::Granted(lease) => slot.lease = Some(lease.id),
             AcquireOutcome::Queued { id, .. } => {

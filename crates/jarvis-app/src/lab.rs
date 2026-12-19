@@ -15,7 +15,7 @@ enum Action {
     Save,
     Restore,
     Verify(Check),
-    GrantTests,
+    GrantTests(Check),
 }
 
 #[derive(Clone)]
@@ -30,8 +30,8 @@ fn execute(dir: &Path, team: &str, source: &Path, action: Action) -> Result<Stri
         Path::new(&store.team(team)?.project_path) == source,
         "Projektmappen har ändrats."
     );
-    if let Action::GrantTests = action {
-        jarvis_core::review_proof::automatic::permission(&store, team, source, true)?;
+    if let Action::GrantTests(suite) = action {
+        jarvis_core::review_proof::automatic::permission_for(&store, team, source, Some(suite))?;
         return Ok("Automatiska tester tillåtna för den här mappen.".into());
     }
     let root = dir.join("lab").join(archive::sha256_hex(team.as_bytes()));
@@ -60,6 +60,7 @@ fn execute(dir: &Path, team: &str, source: &Path, action: Action) -> Result<Stri
         let run = root.join(format!("check-{id}"));
         let log = match check {
             Check::Rust => jarvis_core::review_proof::verify_rust(&store, team, &snapshot, &run)?,
+            Check::Python => jarvis_core::review_proof::verify_python(&store, team, &snapshot, &run)?,
             Check::AntonUi => lab::verify(&snapshot, &run, check)?,
         };
         return Ok(format!(
@@ -78,6 +79,7 @@ fn execute(dir: &Path, team: &str, source: &Path, action: Action) -> Result<Stri
 pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
     let view = app.snap.team(team).ok_or_else(|| anyhow::anyhow!("Team saknas."))?;
     let source = PathBuf::from(&view.team().project_path);
+    let words = crate::language::Words::new(&app.prefs.ui_language);
     ui.separator();
     ui.label(title("Testlaboratorium"));
     ui.label(small(format!("Källa · {}", source.display())));
@@ -93,20 +95,25 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Kunde inte läsa teststatus."))?
         .clone();
     let mut chosen = None;
-    let mut allowed = view.review_tests;
-    if allowed || view.lead().is_some_and(|lead| jarvis_core::adaptive::managed(&lead.prompt)) {
-        ui.label(small("Granskaren får köra Cargo-tester automatiskt för just det här teamet och den här mappen. Koden körs med dina behörigheter utan isolering från datorn. Tillåt bara betrodd kod."));
-        let can_change = allowed || !matches!(last, Some(Status::Busy));
-        if ui.add_enabled(can_change, egui::Checkbox::new(&mut allowed, "Tillåt automatiska Rust-tester i kopia")).changed() {
-            if allowed {
-                // Checking the folder may involve a slow or disconnected drive.
-                chosen = Some(Action::GrantTests);
-            } else {
-                // Revocation must also work if the project directory is gone.
-                jarvis_core::review_proof::automatic::permission(&app.store, team, &source, false)?;
+    if view.review_tests || view.lead().is_some_and(|lead| jarvis_core::adaptive::managed(&lead.prompt)) {
+        ui.label(small(words.text("Only allow trusted projects. Tests run with your computer permissions.")));
+        for (suite, label) in [
+            (Check::Rust, words.text("Allow automatic Rust tests in a copy")),
+            (Check::Python, words.text("Allow automatic Python tests in a copy")),
+        ] {
+            let mut active = view.review_tests && view.review_suite == suite;
+            let can_change = active || (!view.review_tests && !matches!(last, Some(Status::Busy)));
+            if ui.add_enabled(can_change, egui::Checkbox::new(&mut active, label)).changed() {
+                if active {
+                    // Checking the folder may involve a slow or disconnected drive.
+                    chosen = Some(Action::GrantTests(suite));
+                } else {
+                    // Revocation must also work if the project directory is gone.
+                    jarvis_core::review_proof::automatic::permission(&app.store, team, &source, false)?;
+                }
             }
         }
-        if view.lab_queued && allowed {
+        if view.lab_queued && view.review_tests {
             ui.label(small("Test begärt av granskaren. Väntar på resultat…"));
         }
     }
@@ -124,7 +131,8 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
         for (text, action) in [
             ("Skapa återställningspunkt", Action::Save),
             ("Återställ senaste i ny mapp", Action::Restore),
-            ("Testa Rust-kopia", Action::Verify(Check::Rust)),
+            (words.text("Test Rust copy"), Action::Verify(Check::Rust)),
+            (words.text("Test Python copy"), Action::Verify(Check::Python)),
             ("Visuell QA av Anton", Action::Verify(Check::AntonUi)),
         ] {
             if ui.add(secondary(text)).clicked() {
@@ -144,7 +152,7 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
         .name("anton-lab".into())
         .spawn(move || {
             let result = execute(&dir, &team, &source, action);
-            let status = if matches!(action, Action::GrantTests) {
+            let status = if matches!(action, Action::GrantTests(_)) {
                 result.err().map(|e| Status::Finished(format!("Kunde inte tillåta tester · {e:#}")))
             } else {
                 let text = result.unwrap_or_else(|e| format!("Kontroll avbruten · {e:#}"));
