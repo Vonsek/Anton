@@ -122,6 +122,9 @@ impl TeamView {
 
 #[derive(Clone, Default)]
 pub struct Snapshot {
+    pub user_name: Option<String>,
+    pub last_closed: Option<i64>,
+    pub patch_seen: Option<i64>,
     pub automation_paused: bool,
     pub roadmaps: HashMap<String,Result<jarvis_core::roadmap::Roadmap,String>>,
     pub assistant: Option<TeamView>,
@@ -168,6 +171,9 @@ impl Snapshot {
         let mut templates = jarvis_core::templates::builtin_templates();
         templates.extend(store.custom_templates()?);
         Ok(Snapshot {
+            user_name: store.get_meta("user_name"),
+            last_closed: store.get_meta("last_closed").and_then(|s| s.parse().ok()),
+            patch_seen: store.get_meta("patch_seen").and_then(|s| s.parse().ok()),
             roadmaps,
             automation_paused: jarvis_core::monitor::anton_paused(store)?,
             assistant,

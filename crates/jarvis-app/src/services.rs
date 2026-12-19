@@ -406,7 +406,7 @@ fn speak_replies(app: &mut JarvisApp) {
 
 /// A new build of Anton waits and no agent has worked for two minutes: restart into it.
 fn auto_update(app: &mut JarvisApp, ctx: &egui::Context) {
-    if !app.prefs.auto_update || !app.update_ready || app.dialog.is_some() {
+    if !app.prefs.auto_update || !app.release.ready || app.dialog.is_some() {
         app.services.idle_since = None;
         return;
     }

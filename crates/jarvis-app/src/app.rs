@@ -205,7 +205,7 @@ pub struct JarvisApp {
     /// The idea box on the master screen (Anton builds itself).
     pub idea: String,
     /// A newer Anton was built by the Anton team and can be restarted into.
-    pub update_ready: bool,
+    pub(crate) release: crate::snapshot_reader::Release,
     check_updates: bool,
     reader: Option<crate::snapshot_reader::SnapshotReader>,
     /// Ljust, mörkt or as Windows (Inställningar › Allmänt). Saved with the layout.
@@ -263,16 +263,15 @@ impl JarvisApp {
             prefs: Default::default(),
             services: Default::default(),
             idea: String::new(),
-            update_ready: false,
+            release: Default::default(),
             check_updates: true,
             reader: None,
             theme: persisted.theme,
             attachments: HashMap::new(),
             search: String::new(),
         };
-        let since = app.store.get_meta("last_closed").and_then(|s| s.parse::<i64>().ok());
-        app.welcome = Some(crate::welcome::WelcomeState::new(since));
         app.refresh();
+        app.welcome = Some(crate::welcome::WelcomeState::new(app.snap.last_closed));
         if let Route::Team(id) = &app.route {
             if app.snap.team(id).is_none() {
                 app.route = Route::Home;
@@ -377,7 +376,7 @@ impl JarvisApp {
             prefs: Default::default(),
             services: Default::default(),
             idea: String::new(),
-            update_ready: false,
+            release: Default::default(),
             check_updates: false,
             reader: None,
             theme: crate::theme::ThemeChoice::Light,
@@ -435,7 +434,9 @@ impl JarvisApp {
         if let Some(result) = self.reader.as_mut().and_then(|reader| reader.receive()) {
             match result {
                 Ok(update) => {
-                    self.update_ready |= update.update_ready;
+                    if let Some(release) = update.release {
+                        self.release = release;
+                    }
                     // A local edit after this poll began has already requested
                     // a newer snapshot. Never replace that edit with older rows.
                     if !self.dirty {
@@ -452,7 +453,7 @@ impl JarvisApp {
         }
         if (self.dirty || self.last_poll.elapsed() >= Duration::from_millis(100))
             && self.reader.as_mut().is_some_and(|reader|
-                reader.schedule(self.dirty, self.check_updates && !self.update_ready))
+                reader.schedule(self.dirty, self.check_updates))
         {
             self.last_poll = Instant::now();
             self.dirty = false;
@@ -521,7 +522,9 @@ impl JarvisApp {
         }
         // Synchronous imports and headless rendering need a deterministic view.
         let age = self.last_refresh.elapsed();
-        if !self.dirty && self.last_poll.elapsed() < Duration::from_millis(100) {
+        if !self.dirty && self.last_poll.elapsed() < Duration::from_millis(100)
+            && self.store.local_changes() == self.local_changes
+        {
             return;
         }
         self.last_poll = Instant::now();
@@ -1215,6 +1218,42 @@ mod tests {
         app.prefs.ui_scale = previous + 0.1;
         app.save_prefs();
         assert_eq!(jarvis_core::prefs::Prefs::load(&app.store).ui_scale, previous + 0.1);
+    }
+
+    #[test]
+    fn opening_welcome_renders_the_saved_name_while_an_exclusive_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+        let ctx = egui::Context::default();
+        let mut app = JarvisApp::headless(&ctx, dir.path().into(), sup).unwrap();
+        app.store.set_meta("user_name", "Sky North").unwrap();
+        app.refresh();
+        let mut window = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1500.0, 920.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(|ui, app: &mut JarvisApp| app.frame(ui), app);
+        window.run_steps(3);
+        window.state_mut().store = Store::open_in_memory().unwrap();
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(writer.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get::<_, String>(0)).unwrap(), "delete");
+        window.state_mut().store = Store::open_reader(&db, Duration::from_secs(10)).unwrap();
+        window.state_mut().start_snapshot_reader(&ctx).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        writer.execute("UPDATE meta SET value='Other' WHERE key='user_name'", []).unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(750));
+            writer.execute_batch("ROLLBACK").unwrap();
+        });
+        window.state_mut().welcome = Some(crate::welcome::WelcomeState::new(None));
+        let started = Instant::now();
+        window.run_steps(2);
+        let name = crate::welcome::user_name(window.state());
+        let elapsed = started.elapsed();
+        println!("two 1500x920 welcome frames under a 750ms exclusive lock: {elapsed:?}");
+        worker.join().unwrap();
+        assert_eq!(name, "Sky");
+        assert!(elapsed < Duration::from_millis(200), "reopening the welcome screen waited for SQLite");
     }
 
     #[test]

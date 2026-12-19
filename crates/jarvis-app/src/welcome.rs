@@ -16,13 +16,12 @@ pub struct WelcomeState {
     /// Picks today's greeting.
     pub seed: u64,
     name: std::cell::OnceCell<String>,
-    notes: std::cell::OnceCell<Option<(Vec<String>, i64)>>,
 }
 
 impl WelcomeState {
     pub fn new(since: Option<i64>) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        WelcomeState { started: Instant::now(), since, leaving: None, seed, name: Default::default(), notes: Default::default() }
+        WelcomeState { started: Instant::now(), since, leaving: None, seed, name: Default::default() }
     }
 }
 
@@ -72,7 +71,7 @@ fn status_summary(app: &JarvisApp, since: Option<i64>) -> (egui::Color32, String
 
 /// The owner's first name: saved in Settings, else the Windows user name.
 pub fn user_name(app: &JarvisApp) -> String {
-    let raw = app.store.get_meta("user_name").filter(|s| !s.trim().is_empty()).or_else(|| std::env::var("USERNAME").ok()).unwrap_or_default();
+    let raw = app.snap.user_name.clone().filter(|s| !s.trim().is_empty()).or_else(|| std::env::var("USERNAME").ok()).unwrap_or_default();
     first_name(&raw)
 }
 
@@ -349,10 +348,8 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
 
     // Two cards under Start, side by side: a TL;DR of what happened since last time,
     // and what the Anton team built (patch notes) if you have not seen it yet.
-    let Some(st) = &app.welcome else { return };
-    let notes = st.notes.get_or_init(|| jarvis_core::selfbuild::find_source(&app.store)
-        .and_then(|s| jarvis_core::selfbuild::patch_notes(&s))
-        .filter(|(_, ms)| app.store.get_meta("patch_seen").and_then(|v| v.parse::<i64>().ok()).map(|seen| *ms > seen).unwrap_or(true)));
+    let notes = app.release.notes.as_ref()
+        .filter(|(_, ms)| app.snap.patch_seen.is_none_or(|seen| *ms > seen));
     let notes_at = notes.as_ref().map(|(_, ms)| *ms);
     let mut cards: Vec<(&str, egui::Color32, Vec<(egui::Color32, String)>)> = vec![];
     if let Some(since_ms) = since {

@@ -103,7 +103,7 @@ fn header(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, overview
 fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, narrow: bool) {
     let tv = jarvis.and_then(|id| app.snap.team(id)).cloned();
     crate::conv::column(ui, |ui| {
-        if app.update_ready {
+        if app.release.ready {
             update_card(app, ui);
             ui.add_space(S3);
         }
@@ -229,7 +229,7 @@ fn update_card(app: &mut JarvisApp, ui: &mut egui::Ui) {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("En ny version av Anton är klar").font(semibold(16.0)).color(pal().ink));
                     ui.label(RichText::new("Starta om så byter Anton till den.").size(14.0).color(pal().ink2));
-                    if let Some((lines, _)) = jarvis_core::selfbuild::find_source(&app.store).and_then(|s| jarvis_core::selfbuild::patch_notes(&s)) {
+                    if let Some((lines, _)) = &app.release.notes {
                         for l in lines {
                             ui.label(RichText::new(format!("•  {l}")).size(14.0).color(pal().ink));
                         }

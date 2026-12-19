@@ -18,7 +18,13 @@ pub(crate) struct View {
 
 pub(crate) struct Update {
     pub view: Option<View>,
-    pub update_ready: bool,
+    pub release: Option<Release>,
+}
+
+#[derive(Default)]
+pub(crate) struct Release {
+    pub ready: bool,
+    pub notes: Option<(Vec<String>, i64)>,
 }
 
 struct Request {
@@ -75,21 +81,23 @@ impl Observer {
         } else {
             None
         };
-        let update_ready = if request.check_update
+        let release = if request.check_update
             && self
                 .last_update
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
         {
             self.last_update = Some(Instant::now());
-            selfbuild::find_source(&self.store)
-                .zip(std::env::current_exe().ok())
+            let source = selfbuild::find_source(&self.store);
+            let ready = source.as_ref().zip(std::env::current_exe().ok())
                 .is_some_and(|(source, exe)| {
-                    selfbuild::update_ready(&exe, &selfbuild::release_dir(&source))
-                })
+                    selfbuild::update_ready(&exe, &selfbuild::release_dir(source))
+                });
+            let notes = source.and_then(|path| selfbuild::patch_notes(&path));
+            Some(Release { ready, notes })
         } else {
-            false
+            None
         };
-        Ok(Update { view, update_ready })
+        Ok(Update { view, release })
     }
 }
 
@@ -121,7 +129,7 @@ impl SnapshotReader {
                             .observe(&sup, request)
                     })();
                     let changed = match &result {
-                        Ok(update) => update.update_ready || update.view.is_some(),
+                        Ok(update) => update.release.is_some() || update.view.is_some(),
                         Err(_) => {
                             // A replaced profile or busy connection must not poison future polls.
                             observer = None;

@@ -66,7 +66,7 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
     brand(ui.painter(), r.left_center()+egui::vec2(10.0,0.0));
     ui.painter().text(r.right_center()-egui::vec2(6.0,0.0),egui::Align2::RIGHT_CENTER,activity,medium(12.0),c.accent_ink);
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-        let since = app.store.get_meta("last_closed").and_then(|s| s.parse::<i64>().ok());
+        let since = app.snap.last_closed;
         app.welcome = Some(crate::welcome::WelcomeState::new(since));
     }
     ui.add_space(S3);
