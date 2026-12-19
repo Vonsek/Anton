@@ -7,6 +7,7 @@ struct Horizon: View {
     @Environment(\.scenePhase) private var scene
     @State private var flow = PlasmaClock(origin: ProcessInfo.processInfo.systemUptime, speed: 1)
     @State private var strip: PlasmaStrip?
+    @State private var unavailable = false
 
     private var activity: PlasmaPhase { PlasmaPhase(phase) }
     private var frozen: Bool { still || reduced || scene != .active }
@@ -29,8 +30,14 @@ struct Horizon: View {
                         frame(strip, at: flow.position(at: ProcessInfo.processInfo.systemUptime))
                     }
                 }
+            } else if !unavailable {
+                Color.clear
             } else if let poster = Self.poster {
                 Image(nsImage: poster).resizable().scaledToFit()
+                    .mask(EllipticalGradient(stops: [
+                        .init(color: .white, location: 0.52),
+                        .init(color: .clear, location: 1.0)
+                    ], center: .center, endRadiusFraction: 0.5))
             } else {
                 Image(systemName: "circle.hexagongrid").resizable().scaledToFit()
             }
@@ -40,9 +47,12 @@ struct Horizon: View {
             flow = flow.changingSpeed(to: next.speed, at: ProcessInfo.processInfo.systemUptime)
         }
         .task {
-            guard !still else { return }
+            // Thumbnails share the exact same alpha mask as the moving horizon.
             do { strip = try await PlasmaStrip.shared.value }
-            catch { NSLog("Could not load the horizon animation. Using the still version.") }
+            catch {
+                unavailable = true
+                NSLog("Could not load the horizon animation. Using the still version.")
+            }
         }
     }
 
