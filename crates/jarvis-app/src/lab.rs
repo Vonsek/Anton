@@ -15,6 +15,7 @@ enum Action {
     Save,
     Restore,
     Verify(Check),
+    GrantTests,
 }
 
 #[derive(Clone)]
@@ -29,6 +30,10 @@ fn execute(dir: &Path, team: &str, source: &Path, action: Action) -> Result<Stri
         Path::new(&store.team(team)?.project_path) == source,
         "Projektmappen har ändrats."
     );
+    if let Action::GrantTests = action {
+        jarvis_core::review_proof::automatic::permission(&store, team, source, true)?;
+        return Ok("Automatiska tester tillåtna för den här mappen.".into());
+    }
     let root = dir.join("lab").join(archive::sha256_hex(team.as_bytes()));
     let key = format!("source_snapshot:{team}");
     if matches!(action, Action::Restore) {
@@ -71,13 +76,8 @@ fn execute(dir: &Path, team: &str, source: &Path, action: Action) -> Result<Stri
 }
 
 pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
-    let source = PathBuf::from(
-        &app.snap
-            .team(team)
-            .ok_or_else(|| anyhow::anyhow!("Team saknas."))?
-            .team()
-            .project_path,
-    );
+    let view = app.snap.team(team).ok_or_else(|| anyhow::anyhow!("Team saknas."))?;
+    let source = PathBuf::from(&view.team().project_path);
     ui.separator();
     ui.label(title("Testlaboratorium"));
     ui.label(small(format!("Källa · {}", source.display())));
@@ -92,6 +92,24 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
         .lock()
         .map_err(|_| anyhow::anyhow!("Kunde inte läsa teststatus."))?
         .clone();
+    let mut chosen = None;
+    let mut allowed = view.review_tests;
+    if allowed || view.lead().is_some_and(|lead| jarvis_core::adaptive::managed(&lead.prompt)) {
+        ui.label(small("Granskaren får köra Cargo-tester automatiskt för just det här teamet och den här mappen. Koden körs med dina behörigheter utan isolering från datorn. Tillåt bara betrodd kod."));
+        let can_change = allowed || !matches!(last, Some(Status::Busy));
+        if ui.add_enabled(can_change, egui::Checkbox::new(&mut allowed, "Tillåt automatiska Rust-tester i kopia")).changed() {
+            if allowed {
+                // Checking the folder may involve a slow or disconnected drive.
+                chosen = Some(Action::GrantTests);
+            } else {
+                // Revocation must also work if the project directory is gone.
+                jarvis_core::review_proof::automatic::permission(&app.store, team, &source, false)?;
+            }
+        }
+        if view.lab_queued && allowed {
+            ui.label(small("Test begärt av granskaren. Väntar på resultat…"));
+        }
+    }
     if matches!(last, Some(Status::Busy)) {
         ui.spinner();
         ui.label(small("Arbetar i en separat mapp…"));
@@ -99,10 +117,9 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
     }
     if let Some(Status::Finished(text)) = last {
         ui.label(small(text));
-    } else if let Some(text) = app.store.get_meta(&format!("lab_result:{team}")) {
+    } else if let Some(text) = &view.lab_result {
         ui.label(small(text));
     }
-    let mut chosen = None;
     ui.horizontal_wrapped(|ui| {
         for (text, action) in [
             ("Skapa återställningspunkt", Action::Save),
@@ -126,14 +143,21 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
     if let Err(e) = std::thread::Builder::new()
         .name("anton-lab".into())
         .spawn(move || {
-            let mut text = execute(&dir, &team, &source, action)
-                .unwrap_or_else(|e| format!("Kontroll avbruten · {e:#}"));
-            if let Err(err) = Store::open(&dir.join("jarvis.db"))
-                .and_then(|s| s.set_meta(&format!("lab_result:{team}"), &text))
-            {
-                text.push_str(&format!(" · Kunde inte spara status. {err}"));
-            }
-            *worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Status::Finished(text));
+            let result = execute(&dir, &team, &source, action);
+            let status = if matches!(action, Action::GrantTests) {
+                result.err().map(|e| Status::Finished(format!("Kunde inte tillåta tester · {e:#}")))
+            } else {
+                let text = result.unwrap_or_else(|e| format!("Kontroll avbruten · {e:#}"));
+                // Successful writes appear with the next background snapshot.
+                Store::open(&dir.join("jarvis.db"))
+                    .and_then(|s| {
+                        ensure!(Path::new(&s.team(&team)?.project_path) == source, "Projektet har flyttats.");
+                        s.set_meta(&format!("lab_result:{team}"), &text)
+                    })
+                    .err()
+                    .map(|err| Status::Finished(format!("{text} · Kunde inte spara status. {err}")))
+            };
+            *worker.lock().unwrap_or_else(|e| e.into_inner()) = status;
             ctx.request_repaint();
         })
     {
