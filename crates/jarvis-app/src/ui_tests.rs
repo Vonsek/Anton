@@ -18,12 +18,40 @@ struct Env {
     team_id: String,
 }
 
+// A Windows reader can briefly retain a handle even after the profile's own
+// writer has drained. Do not retry deletion or suppress a persistent lock.
+#[cfg(windows)]
+fn wait_for_learning_handles(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let learning = dir.join("learning");
+    for name in ["learn.db", "learn.db-wal", "learn.db-shm", "learn.db-journal"] {
+        let path = learning.join(name);
+        loop {
+            match std::fs::OpenOptions::new().read(true).share_mode(0).open(&path) {
+                Ok(_) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(err) if matches!(err.raw_os_error(), Some(32 | 33)) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Env {
     fn drop(&mut self) {
         // A silent TempDir drop masks file locks. Report the OS error and the
         // remaining synthetic fixture names, without reading any file contents.
         self.sup.stop_all_and_wait(std::time::Duration::from_secs(5));
         if let Some(tmp) = self.tmp.take() {
+            #[cfg(windows)]
+            if let Err(error) = wait_for_learning_handles(&self.dir) {
+                eprintln!("Learning handles still busy before profile cleanup: {error}");
+            }
             if let Err(error) = tmp.close() {
                 let left = std::fs::read_dir(&self.dir).and_then(|entries| {
                     entries.map(|item| item.map(|e| e.file_name())).collect::<std::io::Result<Vec<_>>>()
@@ -149,6 +177,25 @@ fn seed() -> Env {
     }
     s.create_permission(&t, "netcode", "Bash", r#"{"command":"cargo bench -p net"}"#).unwrap();
     Env { tmp: Some(tmp), dir, sup, team_id: t }
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_profile_close_waits_for_a_transient_learning_handle() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    let env = seed();
+    env.sup.stop_all_and_wait(Duration::from_secs(5));
+    let dir = env.dir.clone();
+    let (path, _) = jarvis_core::supervisor::learning_db_path_for(&dir);
+    let handle = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(160));
+        drop(handle);
+    });
+    drop(env);
+    release.join().unwrap();
+    assert!(!dir.exists(), "profile files were left behind");
 }
 
 fn shots_dir() -> PathBuf {
