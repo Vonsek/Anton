@@ -230,8 +230,10 @@ public struct MemberInfo: Decodable, Equatable, Identifiable, Sendable {
     public var activity: String
     public var error: String?
     public var model: String
+    /// The timestamp of this state on the host. Older hosts omit the field.
+    public var at: Int64?
 
-    enum CodingKeys: String, CodingKey { case id, name, lead, status, activity, error, model }
+    enum CodingKeys: String, CodingKey { case id, name, lead, status, activity, error, model, at }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -242,6 +244,7 @@ public struct MemberInfo: Decodable, Equatable, Identifiable, Sendable {
         activity = c.value(.activity, "")
         error = c.value(.error, nil as String?)
         model = c.value(.model, "")
+        at = c.value(.at, nil as Int64?)
     }
 }
 

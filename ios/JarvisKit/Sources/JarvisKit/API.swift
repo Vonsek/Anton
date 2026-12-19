@@ -86,11 +86,11 @@ public struct API: Sendable {
     }
 
     public func retry(member: MemberInfo) -> URLRequest {
-        retry(member: member.id)
+        retry(member: member.id, at: member.at)
     }
 
-    public func retry(member: String) -> URLRequest {
-        post("api/retry", MemberBody(member: member))
+    public func retry(member: String, at: Int64? = nil) -> URLRequest {
+        post("api/retry", RetryBody(member: member, at: at))
     }
 
     public func start(team: String) -> URLRequest {
@@ -113,6 +113,7 @@ public struct API: Sendable {
     struct ReadBody: Encodable { let team: String; let through: String? }
     struct DecideBody: Encodable { let id: String; let allow: Bool }
     struct MemberBody: Encodable { let member: String }
+    struct RetryBody: Encodable { let member: String; let at: Int64? }
 
     func url(_ path: String, query: String?) -> URL {
         var parts = URLComponents(url: pairing.baseURL, resolvingAgainstBaseURL: false) ?? URLComponents()
