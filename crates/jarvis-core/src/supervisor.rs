@@ -2937,7 +2937,11 @@ impl Supervisor {
             system_prompt.push_str(prefs.house_rules.trim());
             system_prompt.push('\n');
         }
-        system_prompt.push_str(&crate::memory::prompt_section(s));
+        if crate::memory::private::direct(m) {
+            system_prompt.push_str(&crate::memory::prompt_for_direct(s));
+        } else {
+            system_prompt.push_str(&crate::memory::prompt_section(s));
+        }
         if prefs.project_advice {
             if let Some(history) = self.observations().teams.get(&team.id) {
                 for tip in history.advice() {
@@ -3028,6 +3032,7 @@ impl Supervisor {
             Some(handoff) if !resuming => format!("{handoff}\n\n{base_prompt}"),
             _ => base_prompt,
         };
+        let prompt = crate::mcp::private_notes::prepare_prompt(s, m, note_sources, prompt)?;
         let spec = TurnSpec {
             provider: m.provider,
             model: model.clone(),

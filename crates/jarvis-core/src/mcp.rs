@@ -148,12 +148,12 @@ pub fn tool_list() -> Value {
       },
       {
         "name": "remember",
-        "description": "Save a lasting fact about the owner, his projects, rules or taste to Anton memory. Every agent in every team gets it from now on. One short sentence. Not for temporary task state.",
+        "description": "Save one short, lasting fact to shared memory visible to every agent in every team. Keep private details and temporary task state out.",
         "inputSchema": {"type":"object","properties":{"text":{"type":"string"},"message_id":{"type":"string","description":"Optional: the message this fact came from, if known."}},"required":["text"]}
       },
       {
         "name": "forget",
-        "description": "Remove memory lines that contain `text` (when a remembered fact turned out wrong or outdated).",
+        "description": "Remove shared memory lines containing `text` when a fact is wrong or outdated. Private notes stay unchanged.",
         "inputSchema": {"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}
       },
       {
