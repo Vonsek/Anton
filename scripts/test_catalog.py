@@ -29,7 +29,7 @@ class CatalogTests(unittest.TestCase):
     def test_database_recovery_controls_are_translated(self) -> None:
         messages = self.catalog["messages"]
         for key in ["Database backups", "Restore to a new folder", "Restored database",
-                    "No backups found", "Private data. The active profile stays open."]:
+                    "No backups found", "Open folder", "Private data. The active profile stays open."]:
             self.assertIn(key, messages.keys(), f"missing recovery control {key}")
 
     def test_owner_consent_identifies_the_selected_test_suite(self) -> None:

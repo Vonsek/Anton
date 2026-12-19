@@ -18,6 +18,12 @@ Select the account to use before starting a project. Under **Usage**, compare av
 
 Review what Anton has learned, pause heavy jobs, save a restore point or test a trusted project in a separate copy. Keep your own backup of important work.
 
+## Database backups
+
+Open **Settings → About → Database backups**. Choose **Restore to a new folder** to copy a saved pre-upgrade database. The **Restored database** view shows task and message counts after checking the new copy. **Open folder** reveals it on this computer. The active database and running teams stay in place.
+
+Keep this folder private. It contains database records such as conversations, project settings and permissions. External project files, attachments and login files live separately. Restoring a database copy does not switch profiles or start a team.
+
 ## Voice and connected devices
 
 Enable remote access on Windows and use the private HTTPS address on your own devices. Treat the pairing link as confidential. Send a test notification from General settings if you want to check Windows notifications.

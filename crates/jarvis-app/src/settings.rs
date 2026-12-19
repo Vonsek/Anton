@@ -6,6 +6,8 @@ use egui::{CornerRadius, RichText};
 use jarvis_core::model::*;
 use jarvis_core::readiness::Login;
 
+mod recovery;
+
 #[derive(Default)]
 pub struct MigrateState {
     pub key_file: String,
@@ -829,4 +831,5 @@ fn about(app: &mut JarvisApp, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         intro(ui, "Så fungerar det: Anton startar varje agent lokalt på datorn bara när den har nya meddelanden. Agenterna samordnar arbetet och uppdaterar tavlan åt dig. Stänger du Anton stoppas alla agenter.");
     });
+    recovery::show(app, ui);
 }

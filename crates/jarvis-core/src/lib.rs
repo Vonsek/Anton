@@ -26,6 +26,7 @@ pub mod org;
 pub mod output_filter;
 pub mod paths;
 pub mod portable;
+pub mod profile_backup;
 pub mod providers;
 pub mod quick;
 pub mod quota;
