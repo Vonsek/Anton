@@ -164,12 +164,14 @@ pub(crate) fn worker_line(store: &Store, team: &str, member: &str) -> Result<Opt
 pub(super) fn read(store: &Store, owner: &str) -> Result<Option<Roadmap>> {
     let running = crate::status::running_release_commit(store);
     let mut query=store.conn().prepare(
-        "SELECT root.title,g.id,g.title,g.acceptance,l.number,p.name,t.title,t.assignee,t.status,p.project_path,
-                (SELECT tested_revision FROM org_task_test WHERE task_id=t.id AND team_id=t.team_id)
+        "SELECT root.title,g.id,g.title,g.acceptance,l.number,p.name,t.title,
+                COALESCE(t.checkout_by,t.assignee),t.status,p.project_path,
+                (SELECT tested_revision FROM org_task_test WHERE task_id=t.id AND team_id=t.team_id),
+                l.task_id
          FROM org_goals root JOIN org_goals g ON g.owner=root.owner AND g.level=1 AND g.parent_id=root.id
          JOIN org_goal_tasks l ON l.goal_id=g.id
          LEFT JOIN tasks t ON t.id=l.task_id AND t.team_id=l.team_id AND t.number=l.number
-         LEFT JOIN teams p ON p.id=t.team_id
+         LEFT JOIN teams p ON p.id=l.team_id
          WHERE root.owner=?1 AND root.level=0
          ORDER BY g.position,l.position")?;
     let mut rows = query.query([owner])?;
@@ -200,6 +202,7 @@ pub(super) fn read(store: &Store, owner: &str) -> Result<Option<Roadmap>> {
                 !p.trim().is_empty() && crate::selfbuild::is_source_cached(std::path::Path::new(p))
             });
         let step = Step {
+            id: row.get(11)?,
             team: row
                 .get::<_, Option<_>>(5)?
                 .unwrap_or_else(|| "Saknas".to_owned()),

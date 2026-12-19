@@ -82,6 +82,27 @@ class WatchedGoalQuery(unittest.TestCase):
                       f"one lookup <{steps + 1000} steps")
                 self.assertLess(steps, 10_000 + len(rows) * 200)
 
+    def test_removed_task_keeps_its_team_without_inheriting_a_replacement(self) -> None:
+        db = self.board(2, 1, 2)
+        db.execute("INSERT INTO org_goal_tasks VALUES('g0','task-1','1',1,1)")
+        db.execute("DELETE FROM tasks WHERE id='task-1'")
+        db.execute("""INSERT INTO tasks(id,team_id,number,title,description,status,assignee,created_by,created_at,updated_at)
+                      VALUES('new','1',1,'New','text','done','replacement','lead',0,0)""")
+        source = (CORE / "roadmap/tree.rs").read_text(encoding="utf-8")
+        statement = re.search(r'"(SELECT root\.title,g\.id[^"]+)"', source)
+        self.assertIsNotNone(statement)
+        rows = db.execute(statement[1], ("0",)).fetchall()
+        self.assertEqual([(row[5], row[4]) for row in rows], [("0", 1), ("1", 1)])
+        self.assertEqual(rows[1][6:9], (None, None, None))
+        self.assertIsNone(rows[1][10])
+        self.assertEqual(rows[1][11], "task-1")
+
+        db.execute("DELETE FROM teams WHERE id='1'")
+        rows = db.execute(statement[1], ("0",)).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertIsNone(rows[1][5])
+        self.assertEqual(rows[1][11], "task-1")
+
     def test_saving_a_plan_only_counts_its_own_tasks(self) -> None:
         db = self.board(20, 200, 8_000)
         source = (CORE / "roadmap/tree.rs").read_text(encoding="utf-8")

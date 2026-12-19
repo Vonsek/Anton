@@ -135,10 +135,12 @@ fn reviewer(store: &Store, team: &str) -> Result<Option<Member>> {
         else {
             continue;
         };
-        if managed && (m.name != "reviewer" || !crate::adaptive::SERVICES.contains(&m.provider)) {
-            continue;
-        }
-        if control::state(store, &m.id)? == "active" && store.runtime(&m.id).status == RunStatus::Idle {
+        let eligible = if managed {
+            crate::review_proof::automatic::selected(store, m)?
+        } else {
+            control::state(store, &m.id)? == "active"
+        };
+        if eligible && store.runtime(&m.id).status == RunStatus::Idle {
             return Ok(Some(m.clone()));
         }
     }

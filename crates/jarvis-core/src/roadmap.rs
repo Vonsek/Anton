@@ -46,6 +46,8 @@ pub struct Milestone {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Step {
+    /// Saved task identity, retained even if the linked task was deleted.
+    pub id: String,
     pub team: String,
     pub number: i64,
     pub title: String,
@@ -66,9 +68,10 @@ fn project(s: &Store, target: &str) -> Result<Team> {
     Ok(team)
 }
 fn save(s: &Store, mut plan: Plan) -> Result<String> {
-    ensure!(!crate::monitor::anton_paused(s)?, "Automatiken är pausad");
     let tx =
         rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    // The owner may have paused automation while this request waited for a writer.
+    ensure!(!crate::monitor::anton_paused(s)?, "Automatiken är pausad");
     plan.team = project(s, &plan.team)?.id;
     let valid = |text: &str, limit| !text.trim().is_empty() && text.chars().count() <= limit;
     ensure!(
@@ -85,7 +88,12 @@ fn save(s: &Store, mut plan: Plan) -> Result<String> {
         for link in &mut stage.tasks {
             link.team = project(s, &link.team)?.id;
             local |= link.team == plan.team;
-            link.id = s.task_by_number(&link.team, link.number)?.id;
+            let current = s.task_by_number(&link.team, link.number)?.id;
+            ensure!(
+                link.id.is_empty() || link.id == current,
+                "The task number was reused. Read the current roadmap before editing."
+            );
+            link.id = current;
             ensure!(
                 ids.insert(link.id.clone()),
                 "En uppgift får bara räknas en gång"
@@ -105,10 +113,10 @@ pub fn read(s: &Store, team: &str) -> Result<Option<Roadmap>> {
 
 pub fn schemas() -> [Value; 2] {
     let string = json!({"type":"string"});
-    let link = json!({"type":"object","properties":{"team":string,"number":{"type":"integer"}},"required":["team","number"]});
+    let link = json!({"type":"object","properties":{"team":string,"number":{"type":"integer"},"id":string},"required":["team","number"]});
     let stage = json!({"type":"object","properties":{"title":string,"acceptance":string,"tasks":{"type":"array","items":link}},"required":["title","acceptance","tasks"]});
     [
-        json!({"name":"set_roadmap","description":"Replace the named goal of one project. Use existing task numbers across teams, each once. Read the current roadmap before editing.","inputSchema":{"type":"object","properties":{"team":string,"title":string,"milestones":{"type":"array","items":stage}},"required":["team","title","milestones"]}}),
+        json!({"name":"set_roadmap","description":"Replace the named goal of one project. Use existing task numbers across teams, each once. Before editing, read the current roadmap and include the id of each retained task to guard against reused numbers.","inputSchema":{"type":"object","properties":{"team":string,"title":string,"milestones":{"type":"array","items":stage}},"required":["team","title","milestones"]}}),
         json!({"name":"get_roadmap","description":"Read milestones and current board progress. Done does not imply verified or deployed.","inputSchema":{"type":"object","properties":{"team":string},"required":["team"]}}),
     ]
 }
