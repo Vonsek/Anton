@@ -852,13 +852,23 @@ impl Store {
 
     /// Creates a team with its lead and members in one transaction.
     pub fn create_team(&mut self, team: &Team, members: &[Member]) -> Result<()> {
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::create_team_in(&tx, team, members)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn create_team_in(tx: &rusqlite::Transaction<'_>, team: &Team, members: &[Member]) -> Result<()> {
         if team.id == crate::assistant::ID {
             bail!("Huvudchatten är reserverad för Anton");
         }
         if team.name.trim().is_empty() {
             bail!("Teamet behöver ett namn");
         }
-        if self.team_by_name(team.name.trim())?.is_some() {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM teams WHERE name=?1)", [team.name.trim()], |r| r.get(0),
+        )?;
+        if exists {
             bail!("Det finns redan ett team som heter \"{}\"", team.name.trim());
         }
         let leads = members.iter().filter(|m| m.is_lead).count();
@@ -872,11 +882,17 @@ impl Store {
                 bail!("Namnet \"{}\" finns två gånger i teamet", m.name);
             }
         }
-        self.insert_workspace(team, members)
+        Self::insert_workspace_in(tx, team, members)
     }
 
     pub(crate) fn insert_workspace(&mut self, team: &Team, members: &[Member]) -> Result<()> {
         let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::insert_workspace_in(&tx, team, members)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_workspace_in(tx: &rusqlite::Transaction<'_>, team: &Team, members: &[Member]) -> Result<()> {
         tx.execute(
             &format!("INSERT INTO teams({TEAM_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7)"),
             params![
@@ -890,9 +906,8 @@ impl Store {
             ],
         )?;
         for m in members {
-            Self::insert_member_tx(&tx, m)?;
+            Self::insert_member_tx(tx, m)?;
         }
-        tx.commit()?;
         Ok(())
     }
 

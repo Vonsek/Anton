@@ -278,7 +278,25 @@ fn coding_roster(store: &Store, id: &str, roles: &[String]) -> Result<Vec<Member
     Ok(members)
 }
 
-fn create(store: &mut Store, name: &str, roles: &[String]) -> Result<Team> {
+/// Only remove a directory we made exclusively, and only if it is still empty.
+struct PendingProject {
+    members: Vec<Member>,
+    directory: Option<std::path::PathBuf>,
+}
+
+impl Drop for PendingProject {
+    fn drop(&mut self) {
+        if let Some(dir) = self.directory.take() {
+            if let Err(error) = std::fs::remove_dir(dir) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("Could not remove unused project directory: {error}");
+                }
+            }
+        }
+    }
+}
+
+fn prepare(store: &Store, name: &str, roles: &[String]) -> Result<(Team, PendingProject)> {
     ensure!((1..=5).contains(&roles.len()), "Välj en till fem specialister utöver ledaren");
     ensure!(!name.is_empty() && name.chars().count() <= 60 && name.chars().all(|c| c.is_alphanumeric() || " -_".contains(c))
         && !matches!(name.to_lowercase().as_str(), "anton" | "jarvis"), "Välj ett eget projektnamn");
@@ -301,15 +319,15 @@ fn create(store: &mut Store, name: &str, roles: &[String]) -> Result<Team> {
         members
     };
     let base = store.path().parent().ok_or_else(|| anyhow!("Ingen datamapp"))?;
-    let dir = base.join("projects").join(&id);
-    std::fs::create_dir_all(&dir)?;
+    let projects = base.join("projects");
+    std::fs::create_dir_all(&projects)?;
+    let dir = projects.join(&id);
+    std::fs::create_dir(&dir)?;
     let team = Team {
         id, name: name.into(), description: roles.join(", "), project_path: dir.to_string_lossy().into_owned(),
         permission_mode: PermissionMode::Auto, isolate_plugins: false, created_at: now_ms(),
     };
-    store.create_team(&team, &members)?;
-    store.set_meta(&format!("anton_managed:{}", team.id), "1")?;
-    Ok(team)
+    Ok((team, PendingProject { members, directory: Some(dir) }))
 }
 
 pub fn delegate(store: &mut Store, name: &str, text: &str, roles: Option<&[String]>) -> Result<String> {
@@ -318,17 +336,26 @@ pub fn delegate(store: &mut Store, name: &str, text: &str, roles: Option<&[Strin
     let name = name.trim();
     let prefs = crate::prefs::Prefs::load(store);
     ensure!(budget_state(store, &prefs) != Budget::Out, "Månadsbudgeten är slut");
-    let team = match store.team_by_name(name)? {
-        Some(t) if t.id != ID => t,
-        None if roles.is_some() => create(store, name, roles.unwrap_or_default())?,
+    let (team, mut pending) = match (store.team_by_name(name)?, roles) {
+        (Some(t), _) if t.id != ID => (t, None),
+        (None, Some(roles)) => {
+            let (team, project) = prepare(store, name, roles)?;
+            (team, Some(project))
+        }
         _ => anyhow::bail!("Okänt projekt. Använd list_teams."),
     };
-    // The inbox entry and the request to wake the team commit together.
+    // Publish a new project only with its first inbox entry and wake request.
     // Replayed handoffs keep their original ID without starting the team twice.
     let tx = rusqlite::Transaction::new_unchecked(
         store.conn(), rusqlite::TransactionBehavior::Immediate,
     )?;
     ensure!(!crate::monitor::anton_paused(store)?, "Automatisk delegering är pausad");
+    let current_prefs = crate::prefs::Prefs::load(store);
+    ensure!(budget_state(store, &current_prefs) != Budget::Out, "Månadsbudgeten är slut");
+    if let Some(project) = &pending {
+        Store::create_team_in(&tx, &team, &project.members)?;
+        store.set_meta(&format!("anton_managed:{}", team.id), "1")?;
+    }
     let outcome = crate::org::route_to_team(
         store, &team.id, REQUEST, text, None, crate::org::DEFAULT_ROUTE_DEDUPE_WINDOW_MS,
     )?;
@@ -346,6 +373,9 @@ pub fn delegate(store: &mut Store, name: &str, text: &str, roles: Option<&[Strin
         }
     };
     tx.commit()?;
+    if let Some(project) = &mut pending {
+        project.directory = None;
+    }
     if stopped {
         return Ok(format!("{response} The owner stopped this team manually so it was not started. Tell the owner it is stopped."));
     }
