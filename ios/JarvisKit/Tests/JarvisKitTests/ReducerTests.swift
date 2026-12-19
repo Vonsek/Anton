@@ -175,6 +175,36 @@ final class ReducerTests: XCTestCase {
         XCTAssertNil(s.pending[.jarvis])
     }
 
+    func testAcknowledgmentFindsAnEarlierRefreshWithOrWithoutAnAssignedID() throws {
+        for receipt: String? in ["host-row", nil] {
+            var host = try Fixture.state("state-empty")
+            send(.stateLoaded(host, at: 0))
+            send(.sendStarted(.jarvis, text: "Continue", localID: "sending", at: 1, awaitingReceipt: true))
+            host.jarvis = [sentLine("host-row")]
+            send(.stateLoaded(host, at: 2))
+            XCTAssertEqual(s.pending[.jarvis]?.map(\.localID), ["sending"])
+            send(.sendAcknowledged(.jarvis, localID: "sending", messageID: receipt, at: 3))
+            XCTAssertNil(s.pending[.jarvis])
+            XCTAssertEqual(s.lines(for: .jarvis).map(\.id), ["host-row"])
+        }
+    }
+
+    func testExactReceiptIsReservedForItsOwnSendAndCannotReturnAfterDisconnect() throws {
+        var host = try Fixture.state("state-empty")
+        send(.stateLoaded(host, at: 0))
+        send(.sendStarted(.jarvis, text: "Continue", localID: "legacy", at: 1))
+        send(.sendStarted(.jarvis, text: "Continue", localID: "precise", at: 2, awaitingReceipt: true))
+        send(.sendAcknowledged(.jarvis, localID: "precise", messageID: "host-row", at: 3))
+        host.jarvis = [sentLine("host-row")]
+        send(.stateLoaded(host, at: 4))
+        send(.stateLoaded(host, at: 5))
+        XCTAssertEqual(s.pending[.jarvis]?.map(\.localID), ["legacy"])
+        send(.sendStarted(.jarvis, text: "Next", localID: "delayed", at: 6, awaitingReceipt: true))
+        send(.unpaired)
+        send(.sendAcknowledged(.jarvis, localID: "delayed", messageID: "later", at: 7))
+        XCTAssertEqual(s, AppState())
+    }
+
     func testPendingLinesExpire() throws {
         send(.stateLoaded(try Fixture.state("state-empty"), at: 0))
         send(.sendStarted(.jarvis, text: "borta", localID: "3", at: 0))

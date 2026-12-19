@@ -313,12 +313,15 @@ final class Workspace: ObservableObject {
                         if !expected.isEmpty { expected += "\n" }
                         expected += "Bifogad fil: \(path)"
                     }
-                    _ = reduce(.sendStarted(target, text: expected, localID: pending, at: now))
+                    _ = reduce(.sendStarted(target, text: expected, localID: pending, at: now, awaitingReceipt: true))
                 }
-                try await service.action(service.api.say(
+                let reply = try await service.action(service.api.say(
                     contents.message, to: target, files: delivery.files, deliveryID: delivery.id
                 ))
                 guard identity == generation else { return }
+                if !retry {
+                    _ = reduce(.sendAcknowledged(target, localID: pending, messageID: reply.messageID, at: now))
+                }
                 unconfirmed[target] = nil
             }
             guard identity == generation else { return }

@@ -9,6 +9,12 @@ public struct PendingMessage: Equatable, Sendable {
     /// Matching rows already accounted for when an older host has no message IDs.
     public var baseline: Int
     fileprivate var knownOwnerIDs: Set<String>?
+    fileprivate enum Receipt: Equatable, Sendable {
+        case waiting
+        case message(String)
+        case legacy
+    }
+    fileprivate var receipt: Receipt = .legacy
 
     public init(localID: String, text: String, sentAt: Int64, baseline: Int) {
         self.localID = localID
@@ -72,7 +78,8 @@ public enum AppAction: Equatable, Sendable {
     case detailLoaded(TeamDetail, at: Int64)
     case openChat(ChatID)
     case closeChat(ChatID)
-    case sendStarted(ChatID, text: String, localID: String, at: Int64)
+    case sendStarted(ChatID, text: String, localID: String, at: Int64, awaitingReceipt: Bool = false)
+    case sendAcknowledged(ChatID, localID: String, messageID: String?, at: Int64)
     case sendFailed(ChatID, localID: String)
     /// The owner answered an approval; hide it right away.
     case decided(permissionID: String)
@@ -133,12 +140,27 @@ public enum AppReducer {
             s.detail = nil
             return []
 
-        case .sendStarted(let chat, let text, let localID, let at):
+        case .sendStarted(let chat, let text, let localID, let at, let awaitingReceipt):
             let rows = ownerRows(s, chat: chat)
             let baseline = rows.filter { $0.text == text }.count
             var pending = PendingMessage(localID: localID, text: text, sentAt: at, baseline: baseline)
             pending.knownOwnerIDs = identified(rows)
+            pending.receipt = awaitingReceipt ? .waiting : .legacy
             s.pending[chat, default: []].append(pending)
+            return []
+
+        case .sendAcknowledged(let chat, let localID, let messageID, let at):
+            guard var list = s.pending[chat],
+                  let index = list.firstIndex(where: { $0.localID == localID && $0.receipt == .waiting })
+            else { return [] }
+            if let messageID, !messageID.isEmpty {
+                list[index].receipt = .message(messageID)
+            } else {
+                list[index].receipt = .legacy
+            }
+            s.pending[chat] = list
+            // A refresh may have delivered the row before the POST returned.
+            reconcile(&s, chat: chat, at: at)
             return []
 
         case .sendFailed(let chat, let localID):
@@ -173,12 +195,27 @@ public enum AppReducer {
         guard let list = s.pending[chat], !list.isEmpty else { return }
         let rows = ownerRows(s, chat: chat)
         let current = list.allSatisfy { $0.knownOwnerIDs != nil } ? identified(rows) : nil
+        let reserved = Set(list.compactMap { pending -> String? in
+            if case .message(let id) = pending.receipt { return id }
+            return nil
+        })
         var claimed = Set<String>()
         var counted: [String: Int] = [:]
         var remaining: [PendingMessage] = []
         for var pending in list {
+            let active = now - pending.sentAt <= pendingLifetimeMs
+            switch pending.receipt {
+            case .waiting:
+                // A message with the same text can arrive from a different device.
+                if active { remaining.append(pending) }
+                continue
+            case .message(let id):
+                if active && !rows.contains(where: { $0.id == id }) { remaining.append(pending) }
+                continue
+            case .legacy: break
+            }
             let text = pending.text
-            let matching = rows.filter { $0.text == text }
+            let matching = rows.filter { $0.text == text && $0.id.map(reserved.contains) != true }
             if let current, let known = pending.knownOwnerIDs {
                 if let id = matching.compactMap({ $0.id }).first(where: { !known.contains($0) && !claimed.contains($0) }) {
                     claimed.insert(id)
@@ -196,7 +233,7 @@ public enum AppReducer {
                 }
                 pending.knownOwnerIDs = nil
             }
-            if now - pending.sentAt <= pendingLifetimeMs {
+            if active {
                 pending.baseline = max(pending.baseline, matching.count)
                 remaining.append(pending)
             }
