@@ -524,4 +524,37 @@ for (const json of [async () => { throw new SyntaxError('HTML'); },
   assert.equal(phone.drafts.jarvis, 'My original draft');
   assert.equal(requests.filter(r => r.url === '/api/say').length, 0);
 }
+// A failed project refresh is independent of the dashboard, even if an old
+// project request eventually succeeds. Keep the last confirmed chat intact.
+{
+  const {phone, doc, teamRequests, replyOnce} = makeEnv(false, true);
+  await settle();
+  const first = phone.openChat('A');
+  teamRequests[0]('Confirmed');
+  await first;
+  const previous = phone.pollTeam();
+  replyOnce('/api/team?id=A', async () => ({id:'A',messages:null}));
+  await phone.pollTeam();
+  await phone.poll();
+  assert.ok(doc.querySelector('#main').innerHTML.includes('Confirmed'), 'failed project poll replaced good data');
+  assert.equal(doc.querySelector('#dot').className, 'dot bad', 'dashboard hid the project outage');
+  teamRequests[1]('Stale');
+  await previous;
+  assert.ok(!doc.querySelector('#main').innerHTML.includes('Stale'));
+  const current = phone.pollTeam();
+  teamRequests[2]('Recovered');
+  await current;
+  assert.ok(doc.querySelector('#main').innerHTML.includes('Recovered'));
+  assert.equal(doc.querySelector('#dot').className, 'dot ok');
+  replyOnce('/api/state', async () => ({}));
+  await phone.poll();
+  assert.equal(doc.querySelector('#dot').className, 'dot bad');
+  const next = phone.pollTeam();
+  teamRequests[3]('Project still available');
+  await next;
+  assert.ok(doc.querySelector('#main').innerHTML.includes('Project still available'));
+  assert.equal(doc.querySelector('#dot').className, 'dot bad', 'a detail reply hid a dashboard outage');
+  await phone.poll();
+  assert.equal(doc.querySelector('#dot').className, 'dot ok');
+}
 console.log('phone conversation and navigation checks passed');

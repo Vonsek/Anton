@@ -159,6 +159,7 @@ button:active{transform:scale(.97)}
 .notice{display:flex;align-items:center;gap:.6rem;margin:0 0 .5rem;padding:.6rem .75rem;border-radius:.5rem;background:var(--sunken);font-size:.9rem}
 .notice .mini{margin-left:auto;min-height:2.75rem;padding:0 .8rem;border:1px solid var(--border);border-radius:.5rem;font-weight:500}
 #toast{position:fixed;left:calc(1rem + var(--left));right:calc(1rem + var(--right));bottom:calc(5.5rem + var(--bot));z-index:9;background:var(--ink);color:var(--page);border-radius:1rem;padding:.75rem .9rem;font-size:.9rem;opacity:0;transition:opacity .2s;pointer-events:none}
+#offline{color:var(--red);font-weight:600;text-align:center;padding:calc(.4rem + var(--top)) 1rem .2rem}
 #toast.show{opacity:1}
 #toast.err{background:var(--red);color:#fff}
 @media (prefers-reduced-motion:reduce){#glod canvas{transform:none}*{animation:none!important;transition:none!important}}
@@ -240,6 +241,7 @@ button:active{transform:scale(.97)}
 <button id="glod" aria-label="Prata med Anton" aria-pressed="false" hidden>
   <canvas aria-hidden="true"></canvas>
 </button>
+<div id="offline" role="status" hidden></div>
 <main id="main"></main>
 <input id="filepick" type="file" multiple hidden>
 <div id="toast" role="status" aria-live="polite"></div>
@@ -270,6 +272,7 @@ let searchQ = '', searchHits = [], searchTimer = null;
 let searchGeneration = 0, searching = false, searchError = '';
 // Compare accepted replies instead of dropping slow replies on every polling interval.
 let teamSent = 0, teamApplied = 0, stateSent = 0, stateApplied = 0;
+let dashboardError = false, projectError = null;
 let speakOn = localStorage.getItem('speak') !== '0';
 let convOn = false; // A microphone session only exists on the current page.
 let conv = null;
@@ -296,6 +299,16 @@ const phaseNames = {Redo:'Ready',Lyssnar:'Listening',Talar:'Speaking',Analyserar
 const statusNames = {working:'Working',waiting:'Waiting for approval',error:'Error',
   idle:'Waiting',paused:'Paused',offline:'Stopped'};
 const stWord = s => statusNames[s] ? word(statusNames[s]) : s || '';
+// The dashboard and the current project can fail independently.
+function showConnection() {
+  const failed = dashboardError || (teamId && projectError === teamId);
+  $('#dot').className = failed ? 'dot bad' : S ? 'dot ok' : 'dot';
+  $('#conn').textContent = word(failed ? 'Offline' : S ? 'Online' : 'Connecting…');
+  const notice = $('#offline');
+  notice.hidden = !failed || view === 'list';
+  if (!notice.hidden) notice.textContent = word('Offline');
+}
+
 function applyLanguage() {
   const {id, rtl} = languages[language];
   document.documentElement.lang = id;
@@ -306,7 +319,7 @@ function applyLanguage() {
   $('#speak').setAttribute('aria-label',word('Read replies aloud'));
   $('#conv').title = word('Voice mode');
   setConvBtn();
-  $('#conn').textContent = word(S ? 'Online' : 'Connecting…');
+  showConnection();
 }
 function ago(ms) {
   const s = Math.max(0, (Date.now() - ms) / 1000);
@@ -594,7 +607,7 @@ function updateGlod(override) {
   orb.setAttribute('aria-pressed',String(convOn));
   orb.setAttribute('aria-label', word(convOn ? 'End voice mode' : 'Talk to Anton') + ' · ' + phaseLabel);
   if (!conv) disk.style.removeProperty?.('--power');
-  if (phase !== 'Redo' && !orb.hidden && !mini) $('#conn').textContent = phaseLabel;
+  if ($('#dot').className === 'dot ok' && phase !== 'Redo' && !orb.hidden && !mini) $('#conn').textContent = phaseLabel;
   else if ($('#dot').className === 'dot ok') $('#conn').textContent = word('Online');
   if (mini && !orb.hidden && $('.chathead .s')) $('.chathead .s').textContent = phase==='Redo' ? word('Your personal assistant') : phaseLabel;
 }
@@ -983,6 +996,7 @@ function render() {
   const before = !orb.hidden && !reduced.matches && orb.animate && orb.getBoundingClientRect();
   const full = view === 'goal' || view === 'chat' || view === 'graph' || view === 'agent';
   $('#top').style.display = full ? 'none' : '';
+  showConnection();
   updateGlod();
 
   // Polling every few seconds must not repaint an unchanged screen: that made it flicker.
@@ -1048,9 +1062,12 @@ async function poll() {
   try {
     const next = await api('/api/state');
     if (request <= stateApplied) return;
+    if (![next.teams, next.jarvis, next.needs, next.feed].every(Array.isArray)) {
+      throw new Error(word('The server returned an unexpected response.'));
+    }
     stateApplied = request;
+    dashboardError = false;
     S = next;
-    $('#dot').className = 'dot ok'; $('#conn').textContent = word('Online');
     const newest = S.jarvis.filter(m => m.from !== 'user').at(-1);
     if (newest) { if (firstLoad) lastSpoken = newest.at; else if (newest.at > lastSpoken) { lastSpoken = newest.at; if (speakOn || convOn) say(newest.text); } }
     firstLoad = false;
@@ -1059,7 +1076,8 @@ async function poll() {
   } catch (e) {
     if (request < stateApplied) return;
     stateApplied = request;
-    $('#dot').className = 'dot bad'; $('#conn').textContent = word('Offline');
+    dashboardError = true;
+    showConnection();
   }
 }
 async function pollTeam() {
@@ -1068,13 +1086,20 @@ async function pollTeam() {
   try {
     const next = await api('/api/team?id=' + encodeURIComponent(id));
     if (id !== teamId || request <= teamApplied) return;
-    if (next.id !== id) throw new Error(word('The server returned an unexpected response.'));
+    if (next.id !== id || ![next.messages, next.perms, next.members].every(Array.isArray)) {
+      throw new Error(word('The server returned an unexpected response.'));
+    }
+    projectError = null;
     teamApplied = request;
     T = next;
     render();
     markOpenChatRead();
   } catch (e) {
-    if (id === teamId && request >= teamApplied && !T) toast(e.message, true);
+    if (id !== teamId || request < teamApplied) return;
+    teamApplied = request;
+    if (!T && projectError !== id) toast(e.message, true);
+    projectError = id;
+    showConnection();
   }
 }
 setInterval(() => { if (!document.hidden && !rec) poll(); }, 2500);
