@@ -324,10 +324,13 @@ impl JarvisApp {
     }
 
     fn start_jarvis_team(&mut self) {
+        if !matches!(jarvis_core::monitor::anton_paused(&self.store), Ok(false)) {
+            return;
+        }
         let Some(source) = jarvis_core::selfbuild::find_source(&self.store) else { return };
         let Ok(team) = jarvis_core::selfbuild::ensure_team(&mut self.store, &source) else { return };
-        if !self.sup.is_launched(&team.id) && self.sup.preflight(&team.id).map(|p| p.is_empty()).unwrap_or(false) {
-            let _ = self.sup.launch(&team.id, LaunchOptions::default());
+        if let Err(error) = self.sup.launch_automatically(&team.id) {
+            self.toast_err(format!("Utvecklingsteamet kunde inte starta. {error:#}"));
         }
         self.dirty = true;
     }
@@ -1054,6 +1057,32 @@ impl eframe::App for JarvisApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopening_anton_respects_the_builders_stop_and_global_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let project = dir.path().join("crates/jarvis-app");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("Cargo.toml"), "").unwrap();
+        let sup = Supervisor::new(db, dir.path().into(), "fixture".into(),
+            Arc::new(|_| Some(jarvis_core::providers::CliCommand::plain("fake-cli"))));
+        let mut app = JarvisApp::headless(&egui::Context::default(), dir.path().into(), sup).unwrap();
+        let team = jarvis_core::selfbuild::ensure_team(&mut app.store, dir.path()).unwrap();
+        assert!(app.sup.preflight(&team.id).unwrap().is_empty());
+        app.sup.stop(&team.id).unwrap();
+        app.start_jarvis_team();
+        assert!(!app.sup.is_launched(&team.id), "an explicit stop must survive restart");
+        assert!(jarvis_core::delegation::is_owner_stopped(&app.store, &team.id));
+        jarvis_core::delegation::set_owner_stopped(&app.store, &team.id, false).unwrap();
+        jarvis_core::monitor::set_anton_paused(&app.store, true).unwrap();
+        app.start_jarvis_team();
+        assert!(!app.sup.is_launched(&team.id), "pause must survive restart");
+        jarvis_core::monitor::set_anton_paused(&app.store, false).unwrap();
+        app.start_jarvis_team();
+        assert!(app.sup.is_launched(&team.id));
+        app.sup.stop_all();
+    }
 
     #[test]
     fn desktop_settings_do_not_block_on_a_busy_writer() {
