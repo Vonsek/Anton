@@ -4031,6 +4031,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_notes_stay_out_of_tool_logs_and_live_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("notes.db");
+        let mut store = Store::open(&db).unwrap();
+        let team = crate::assistant::ensure(&mut store, dir.path()).unwrap();
+        let anton = store.member_by_name(&team.id, crate::assistant::NAME).unwrap().unwrap();
+        let sup = Supervisor::new(db, dir.path().to_owned(), "fixture".into(), Arc::new(|_| None));
+        for name in ["mcp__jarvis__anton_note", "jarvis.anton_note", "anton_note"] {
+            let event = AgentEvent::Tool { name: name.into(), detail: "private itinerary".into() };
+            sup.apply_event(&store, &team.id, &anton, "fixture", &event,
+                &mut None, &mut None, &mut false, &mut 0, &mut 0, &mut 0.0).unwrap();
+            let logs = store.recent_logs(&team.id, 1).unwrap();
+            assert!(logs[0].text.contains(name), "the activity name must remain observable");
+            assert!(!logs[0].text.contains("private itinerary"), "note text was copied to the activity log");
+            assert!(!store.runtime(&anton.id).activity.contains("private itinerary"));
+        }
+    }
+
+    #[test]
     fn prompt_lists_senders() {
         let me = Member::new("t", "dev", false);
         let msgs = vec![

@@ -10,6 +10,9 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod private_notes;
+
 pub struct McpContext {
     pub db: PathBuf,
     pub team_id: String,
