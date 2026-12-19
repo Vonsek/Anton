@@ -1867,6 +1867,12 @@ fn project_owner_can_grant_and_revoke_automatic_review_for_one_source_only() {
     h.get_by_label(button).scroll_to_me();
     h.run_steps(28);
     h.get_by_label(button).click();
+    // The folder check runs on a worker and snapshots refresh on real time.
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !h.state().snap.team(&env.team_id).unwrap().review_tests {
+        assert!(std::time::Instant::now() < until, "the permission never reached the UI");
+        settle(&mut h);
+    }
     settle(&mut h);
     let permission: serde_json::Value = serde_json::from_str(&s.get_meta(&grant).unwrap()).unwrap();
     assert_eq!(permission["source"], project.canonicalize().unwrap().to_string_lossy().as_ref());
@@ -1876,12 +1882,6 @@ fn project_owner_can_grant_and_revoke_automatic_review_for_one_source_only() {
     }
     s.set_meta(&queue, "pending").unwrap();
     h.get_by_label(button).click();
-    // The folder check runs on a worker and snapshots refresh on real time.
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while !h.state().snap.team(&env.team_id).unwrap().review_tests {
-        assert!(std::time::Instant::now() < until, "the permission never reached the UI");
-        settle(&mut h);
-    }
     settle(&mut h);
     assert!(s.get_meta(&grant).is_none());
     assert!(s.get_meta(&queue).is_none());
