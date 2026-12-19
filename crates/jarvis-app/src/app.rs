@@ -2,6 +2,7 @@
 
 mod outbox;
 mod stops;
+mod resumes;
 #[cfg(test)]
 mod delivery_tests;
 
@@ -214,6 +215,7 @@ pub struct JarvisApp {
     check_updates: bool,
     reader: Option<crate::snapshot_reader::SnapshotReader>,
     stops: stops::Stops,
+    resumes: resumes::Resumes,
     outbox: outbox::Outbox,
     /// Ljust, mörkt or as Windows (Inställningar › Allmänt). Saved with the layout.
     pub theme: crate::theme::ThemeChoice,
@@ -275,6 +277,7 @@ impl JarvisApp {
             check_updates: true,
             reader: None,
             stops: Default::default(),
+            resumes: Default::default(),
             outbox: Default::default(),
             theme: persisted.theme,
             attachments: HashMap::new(),
@@ -379,6 +382,7 @@ impl JarvisApp {
             check_updates: false,
             reader: None,
             stops: Default::default(),
+            resumes: Default::default(),
             outbox: Default::default(),
             theme: crate::theme::ThemeChoice::Light,
             attachments: HashMap::new(),
@@ -517,6 +521,7 @@ impl JarvisApp {
 
     fn maybe_refresh(&mut self) {
         self.poll_stops();
+        self.poll_resumes();
         self.poll_outbox();
         if let Some((at, retry)) = self.pending_checkpoint {
             if Instant::now() >= retry {

@@ -472,14 +472,12 @@ fn members_panel(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::Team
                         match status {
                             RunStatus::Error => {
                                 if ui.add(secondary("\u{E036} Försök igen")).clicked() {
-                                    let r = app.sup.resume(&m.id);
-                                    app.act(r);
+                                    app.resume_member(&m.id);
                                 }
                             }
                             RunStatus::Paused => {
                                 if ui.add(secondary("\u{E3D0} Fortsätt")).clicked() {
-                                    let r = app.sup.resume(&m.id);
-                                    app.act(r);
+                                    app.resume_member(&m.id);
                                 }
                             }
                             s if s.is_busy() => {

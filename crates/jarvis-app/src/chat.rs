@@ -31,8 +31,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
                 ui.label(RichText::new(strip_summary(tv)).size(14.0).color(pal().ink2));
                 if let Some(m) = first_err {
                     if !open && ui.add(secondary("\u{E036} Försök igen").min_size(vec2(0.0, 28.0))).on_hover_text(format!("Starta om {}", m.name)).clicked() {
-                        let r = app.sup.resume(&m.id);
-                        app.act(r);
+                        app.resume_member(&m.id);
                     }
                 }
                 if ui.add(ghost(if open { "Dölj" } else { "Visa alla" })).clicked() {
@@ -243,8 +242,7 @@ fn activity_strip(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::Tea
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let lbl = if status == RunStatus::Error { "\u{E036} Försök igen" } else { "\u{E3D0} Fortsätt" };
                     if ui.add(secondary(lbl).min_size(vec2(0.0, 28.0))).clicked() {
-                        let r = app.sup.resume(&m.id);
-                        app.act(r);
+                        app.resume_member(&m.id);
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add(egui::Label::new(RichText::new(&text).size(14.0).color(act_color)).truncate()).on_hover_text(&hover);

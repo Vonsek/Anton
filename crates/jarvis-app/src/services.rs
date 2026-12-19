@@ -283,8 +283,7 @@ fn phone_answers(app: &mut JarvisApp) {
             PhoneReply::Allow(id) => app.decide(&id, true),
             PhoneReply::Deny(id) => app.decide(&id, false),
             PhoneReply::Retry(member) => {
-                let r = app.sup.resume(&member);
-                app.act(r);
+                app.resume_member(&member);
             }
             PhoneReply::Say(msg) => {
                 if app.build_idea(&msg) {

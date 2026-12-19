@@ -2467,6 +2467,62 @@ fn usage_page_expired_window_is_neutral_and_budget_uses_all_services() {
 }
 
 #[test]
+fn retry_clicks_stay_responsive_and_issue_one_request_per_member() {
+    use std::time::{Duration, Instant};
+    for tab in [TeamTab::Conversation, TeamTab::Agents] {
+        let env = seed();
+        let db = store(&env);
+        let member = db.member_by_name(&env.team_id, "tester").unwrap().unwrap();
+        let key = jarvis_core::control::key(&member.id);
+        db.set_meta(&key, "active").unwrap();
+        let count = rusqlite::Connection::open(env.dir.join("jarvis.db")).unwrap();
+        count.execute_batch(
+            "CREATE TABLE retry_calls (member_key TEXT NOT NULL);
+             CREATE TRIGGER count_retries AFTER UPDATE ON meta
+             BEGIN INSERT INTO retry_calls VALUES(NEW.key); END;"
+        ).unwrap();
+        let mut h = harness(&env);
+        h.state_mut().go(Route::Team(env.team_id.clone()));
+        h.state_mut().layout.tab = tab;
+        let ctx = h.ctx.clone();
+        h.state_mut().start_snapshot_reader(&ctx).unwrap();
+        settle(&mut h);
+        let retry = "\u{E036} Försök igen";
+        assert!(h.query_by_label(retry).is_some());
+        let (ready, wait) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            db.with_meta("checkpoint", |old| {
+                ready.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(750));
+                (old, ())
+            }).unwrap();
+            db
+        });
+        wait.recv().unwrap();
+        let start = Instant::now();
+        for _ in 0..2 {
+            h.get_by_label(retry).click();
+            h.run_steps(3);
+        }
+        let elapsed = start.elapsed();
+        let db = writer.join().unwrap();
+        eprintln!("two desktop retry clicks with 750ms SQLite writer: {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(250), "retry blocked the desktop");
+        let until = Instant::now() + Duration::from_secs(8);
+        while h.state().snap.team(&env.team_id).unwrap().rt(&member.id).status == RunStatus::Error {
+            assert!(Instant::now() < until, "completed retry never reached the UI");
+            h.run_steps(2);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(db.runtime(&member.id).status, RunStatus::Idle);
+        let calls: i64 = count.query_row(
+            "SELECT count(*) FROM retry_calls WHERE member_key=?1", [key], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(calls, 1, "two clicks must not reset a later turn");
+    }
+}
+
+#[test]
 fn team_page_and_agent_rows_expose_direct_actions_and_retry() {
     let env = seed();
     let mut h = harness(&env);

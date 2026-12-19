@@ -601,8 +601,7 @@ fn todo_row(app: &mut JarvisApp, ui: &mut egui::Ui, item: &Todo, lead: bool, (mk
                             let other = ui.add(secondary("Öppna")).clicked() || sk;
                             let go = ui.add(main(if *paused { "Fortsätt" } else { "Försök igen" })).clicked() || mk;
                             if go {
-                                let r = app.sup.resume(member_id);
-                                app.act(r);
+                                app.resume_member(member_id);
                             } else if other {
                                 app.go(if team == jarvis_core::assistant::ID { Route::Home } else { Route::Team(team) });
                             }
