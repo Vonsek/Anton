@@ -84,6 +84,19 @@ fn main() {
             println!(r#"{{"type":"result","is_error":true,"result":"maximum context length is 1048576 tokens, requested 1050343","usage":{{}}}}"#);
             std::process::exit(1);
         }
+        "billed-steps" => {
+            use std::io::Write;
+            // Each completed OpenCode step reports usage before the next step starts.
+            for (input, output) in [(9, 4), (5, 3)] {
+                println!("{}", serde_json::json!({
+                    "type":"step_finish",
+                    "part":{"tokens":{"input":input,"output":output},"cost":0.125}
+                }));
+            }
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
         "slow" => std::thread::sleep(std::time::Duration::from_secs(30)),
         _ => {}
     }

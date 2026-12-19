@@ -2142,3 +2142,50 @@ fn private_notes_reach_direct_stdin_on_resume_and_never_the_team() {
     }
     assert!(private::all(&store).unwrap().is_empty());
 }
+
+#[test]
+fn cancelled_opencode_turn_counts_reported_steps_in_the_budget_once() {
+    use jarvis_core::org::{self, OrgBudget, RunLedgerStatus};
+    let env = setup("billed-steps", &[]);
+    let store = Store::open(&env.db).unwrap();
+    let mut lead = store.lead(&env.team).unwrap();
+    lead.provider = Provider::OpenCode;
+    store.update_member(&lead).unwrap();
+    let now = now_ms();
+    let budget = OrgBudget {
+        id: "partial-usage".into(),
+        scope_type: "team".into(),
+        scope_id: env.team.clone(),
+        metric: "tokens_daily".into(),
+        limit_val: 100.0,
+        used_val: 0.0,
+        window_start: now - 10_000,
+        window_end: now + 60_000,
+        updated_at: now,
+    };
+    org::upsert_budget(&store, &budget, "system").unwrap();
+    env.sup.use_single_voice();
+    env.sup.launch(&env.team, LaunchOptions {
+        brief: Some("Check the export".into()),
+        ..Default::default()
+    }).unwrap();
+    wait_for(&env, "both usage reports before cancellation", |s| {
+        let runtime = s.runtime(&lead.id);
+        (runtime.input_tokens, runtime.output_tokens) == (14, 7) && env.sup.is_running(&lead.id)
+    });
+    env.sup.stop(&env.team).unwrap();
+    env.sup.stop_all_and_wait(Duration::from_secs(5));
+    let runs = org::list_runs_for_team(&store, &env.team, 10).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunLedgerStatus::Cancelled);
+    assert_eq!(store.runtime(&lead.id).turns, 0);
+    for _ in 0..2 {
+        env.sup.stop(&env.team).unwrap();
+        org::refresh_budget_usage(&store, now_ms()).unwrap();
+        let usage = store.turn_usage(&env.team, 10).unwrap();
+        assert_eq!(usage.len(), 1, "the cancelled turn reported 14 input and 7 output tokens");
+        assert_eq!(usage[0].run_id.as_deref(), Some(runs[0].id.as_str()));
+        assert_eq!((usage[0].input_tokens, usage[0].output_tokens), (14, 7));
+        assert_eq!(org::list_budgets(&store).unwrap()[0].used_val, 21.0);
+    }
+}
