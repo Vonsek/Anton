@@ -3317,6 +3317,24 @@ impl Supervisor {
                 let ev = learn_ctx.event(outcome, error_kind, retries, turn_in, turn_out, turn_cost, &end_tel);
                 write_learn_event(&sup.data_dir, Some(&st), Some(&team_id), ev);
             };
+            // A provider can report completed steps before cancellation.
+            // Count those tokens once without inventing a turn for a silent stop.
+            if !was_cancelled || turn_in > 0 || turn_out > 0 {
+                if let Err(error) = st.record_turn_usage_for_run(
+                    &team_id,
+                    &member.name,
+                    member.provider.as_str(),
+                    usage_mode.as_str(),
+                    tier.level(),
+                    &routed_model,
+                    routed_effort.as_str(),
+                    turn_in,
+                    turn_out,
+                    Some(&run_id),
+                ) {
+                    eprintln!("Could not record token usage for run {run_id}: {error:#}");
+                }
+            }
             if was_cancelled {
                 let _ = run_guard.finish_or_recover(
                     &st,
@@ -3338,18 +3356,6 @@ impl Supervisor {
                 write_turn("cancelled", Some("cancelled"), retries);
                 return;
             }
-            let _ = st.record_turn_usage_for_run(
-                &team_id,
-                &member.name,
-                member.provider.as_str(),
-                usage_mode.as_str(),
-                tier.level(),
-                &routed_model,
-                routed_effort.as_str(),
-                turn_in,
-                turn_out,
-                Some(&run_id),
-            );
             let ok = status.as_ref().map(|s| s.success()).unwrap_or(false) && finished_error.is_none();
             let prev_retries = {
                 let mut inner = sup.inner.lock().unwrap();
