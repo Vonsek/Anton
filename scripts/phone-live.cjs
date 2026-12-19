@@ -407,6 +407,71 @@ async function liveDraft(browser) {
   await page.close();
 }
 
+async function pageThroughHistory(browser) {
+  const {page, state, errors, receipts} = await phone(browser, 'en');
+  const all = Array.from({length:159}, (_, i) => ({
+    id:'msg-' + i, from:'Anton', to:'user', text:'History entry ' + i, at:55,
+  }));
+  state.jarvis = all.slice(-40);
+  await page.evaluate(() => poll());
+  const requests = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/history?*', async route => {
+    const query = new URL(route.request().url()).searchParams;
+    assert.equal(query.get('team'), 'home');
+    const end = all.findIndex(row => row.id === query.get('until')) + 1;
+    requests.push(end);
+    if (requests.length === 1) await gate;
+    return route.fulfill({json:{team:'home',messages:all.slice(Math.max(0, end - 60),end)}});
+  });
+  await page.locator('.start[data-team="jarvis"]').click();
+  await page.locator('#in-jarvis').fill('Keep the draft');
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(receipts, [{team:'home',through:'msg-158'}], 'the initially visible reply should be read');
+  const earlier = page.getByRole('button', {name:'Earlier messages'});
+  const next = page.getByRole('button', {name:'Newer messages'});
+  const latest = page.getByRole('button', {name:'Latest message'});
+  const row = i => page.locator('#thread .msg[data-id="msg-' + i + '"]');
+  assert.equal(await earlier.count(), 1, 'no path to earlier messages beyond the live window');
+  const first = page.waitForRequest('**/api/history?*');
+  await earlier.click();
+  await first;
+  try {
+    await page.evaluate(() => poll());
+    assert.deepEqual(requests,[120]);
+  } finally { release(); }
+  await row(60).waitFor({timeout:3000});
+  assert.equal(await row(119).count(),1);
+  assert.equal(await page.locator('#thread .msg').count(),60);
+  assert.equal(await row(119).evaluate(node => {
+    const t = node.closest('#thread').getBoundingClientRect();
+    const r = node.getBoundingClientRect();
+    return r.top < t.bottom && r.bottom > t.top;
+  }), true, 'the page boundary moved out of sight');
+  state.teams[0].unread = 1;
+  state.jarvis = [...state.jarvis.slice(1), {id:'fresh',from:'Anton',to:'user',text:'New reply',at:56}];
+  await page.evaluate(() => poll());
+  await earlier.click();
+  await row(1).waitFor({timeout:3000});
+  await earlier.click();
+  await row(0).waitFor({timeout:3000});
+  assert.equal(await earlier.count(), 0);
+  assert.deepEqual(requests,[120,61,2]);
+  assert.deepEqual(receipts, [{team:'home',through:'msg-158'}], 'browsing history acknowledged a new live reply');
+  await next.click();
+  await row(60).waitFor({timeout:3000});
+  assert.deepEqual(requests,[120,61,2,61]);
+  assert.equal(await page.locator('#in-jarvis').inputValue(), 'Keep the draft');
+  await latest.click();
+  await page.locator('#thread .msg[data-id="fresh"]').waitFor({timeout:3000});
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(receipts, [{team:'home',through:'msg-158'},{team:'home',through:'fresh'}]);
+  assert.equal(await page.locator('#in-jarvis').inputValue(), 'Keep the draft');
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function historyFromSearch(browser) {
   const {page, state, errors, receipts} = await phone(browser, 'en');
   state.teams[0].unread = 1;
@@ -562,6 +627,8 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await pageThroughHistory(browser);
+      console.log(engine.name(), 'earlier pages preserved the draft and read position');
       await retryDisplayedFailure(browser);
       console.log(engine.name(), 'agent retry identified the displayed failure');
       await startOnlyOnce(browser);

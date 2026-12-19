@@ -150,6 +150,9 @@ button:active{transform:scale(.97)}
 .back{display:grid;place-items:center;width:2.75rem;height:2.75rem;color:var(--ink);flex:none}
 .stop{display:flex;align-items:center;gap:.35rem;min-height:2.75rem;padding:0 .8rem;border:1px solid var(--border);border-radius:.5rem;background:var(--raised);font-size:.9rem;font-weight:500;flex:none}
 .stop svg{width:1rem;height:1rem}
+.history-nav{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:.45rem}
+.history-nav button{min-height:44px;padding:.6rem 1rem;border-radius:22px;border:1px solid var(--border);font-size:.875rem;background:var(--sunken)}
+.thread>.history-nav{flex:none}
 .thread.history .msg:last-child{border-inline-start:2px solid var(--accent);padding-inline-start:.85rem}
 .thread{flex:1;overflow:auto;padding:1rem calc(1rem + var(--right)) 1rem calc(1rem + var(--left));display:flex;flex-direction:column;gap:.9rem}
 .pinned-needs{max-height:36vh;overflow:auto;border-top:1px solid var(--rule);background:var(--page);padding:.6rem calc(1rem + var(--right)) .1rem calc(1rem + var(--left))}
@@ -786,6 +789,11 @@ function renderChat() {
   const list = isJ ? S.jarvis : T ? T.messages.filter(m =>
     (m.from === 'user' && (m.to === lead || m.to === 'lead')) || m.to === 'user') : [];
   const older = historyPage?.messages;
+  const shown = historyPage ? older : list.slice(-60);
+  const boundary = shown?.[0]?.id;
+  const more = boundary && shown.length >= (!historyPage && isJ ? 40 : 60);
+  const earlier = more ? '<div class="history-nav"><button ' + attr({a:'earlier', anchor:boundary}) + '>' + label('Earlier messages') + '</button></div>' : '';
+  const newer = historyPage?.newer?.length && older ? '<button data-a="newer">' + label('Newer messages') + '</button>' : '';
   const perms = isJ ? [] : (T ? T.perms : []);
   const teamObj = (isJ ? S.teams.find(x => x.jarvis) : t) || {};
   const busy = teamObj.lead_busy;
@@ -799,10 +807,10 @@ function renderChat() {
   let h = `<div class="chatview"><div class="chathead"><button class="back" data-a="back" aria-label="${label('Back')}">${I.back}</button>
     <span class="av ${isJ ? 'j' : ''}">${isJ ? "" : initials(name)}</span>
     <span class="t"><div class="n">${esc(name)}${isJ ? '' : ' · ' + label('Lead')}</div><div class="s">${esc(status)}</div></span>${isJ ? '' : `<button class="headbtn" data-a="goal">${label('Goals')}</button><button class="headbtn" data-a="graph">${label('Graph')}</button>`}</div>
-    <div class="thread${historyPage?' history':''}" id="thread">${historyPage
+    <div class="thread${historyPage?' history':''}" id="thread">${earlier}${historyPage
       ? older ? bubbles(older) : `<div class="calm">${esc(historyPage.error || word('Loading…'))}</div>`
-      : T || isJ ? bubbles(list.slice(-60)) + thinking : `<div class="calm">${label('Loading…')}</div>`}</div>
-    ${historyPage ? `<div class="notice"><button class="mini" data-a="latest">${label('Latest message')}</button></div>` : ''}${pinned}<div class="bar">`;
+      : T || isJ ? bubbles(shown) + thinking : `<div class="calm">${label('Loading…')}</div>`}</div>
+    ${historyPage ? `<div class="history-nav">${newer}<button data-a="latest">${label('Latest message')}</button></div>` : ''}${pinned}<div class="bar">`;
   if (t && !t.launched) h += `<div class="notice">${label('Start the project to send a message.')}<button class="mini" ${attr({a:'start', team:t.id})}>${label('Start')}</button></div>`;
   const busyMembers = T ? (T.members || []).filter(m => m.status === 'working') : [];
   if (busyMembers.length) {
@@ -948,6 +956,8 @@ document.addEventListener('click', e => {
     case 'decide': act('decide', {id: d.id, allow: d.allow === '1'}, d.allow === '1' ? word('Allow') : word('Deny')); break;
     case 'retry': act('retry', {member: d.member, at: Number(d.at)}, word('Try again')); break;
     case 'open': openChat(d.team, d.anchor); break;
+    case 'earlier': turnHistoryPage(d.anchor); break;
+    case 'newer': turnHistoryPage(null); break;
     case 'latest': showLatest(); break;
     case 'message': chooseMessage((historyPage?.messages || (teamId==='jarvis'?S.jarvis:T?.messages))?.find(m=>m.id===d.id)); break;
     case 'cancel-msg': if (!posting.has(d.box)) { cancelMessage(d.box); render(); } break;
@@ -1068,12 +1078,39 @@ function markOpenChatRead() {
   });
 }
 
+// Only retain message IDs on the way back. The host resolves the
+// inclusive boundary for each page, even when timestamps are equal.
+async function turnHistoryPage(earlier) {
+  const prior = historyPage;
+  if (prior && !prior.messages) return;
+  const newer = [...(prior?.newer || [])];
+  if (earlier && prior) newer.push(prior.anchor);
+  const anchor = earlier || newer.pop();
+  if (!anchor) return;
+  const page = {anchor, newer};
+  historyPage = page;
+  render();
+  await showSearchResult(teamId, page);
+  if (historyPage !== page || view !== 'chat') return;
+  if (!page.messages) {
+    historyPage = prior;
+    render();
+    toast(page.error, true);
+    return;
+  }
+  const thread = $('#thread');
+  if (thread) thread.scrollTop = earlier ? thread.scrollHeight : 0;
+}
+
 async function showSearchResult(id, page) {
   const team = id === 'jarvis' ? S.jarvis_team : id;
   try {
     const response = await api('/api/history?team=' + encodeURIComponent(team) + '&until=' + encodeURIComponent(page.anchor));
     if (historyPage !== page) return;
-    if (response.team !== team || response.messages?.at(-1)?.id !== page.anchor) {
+    if (response.team !== team || !Array.isArray(response.messages) ||
+        response.messages.length > 60 || response.messages.at(-1)?.id !== page.anchor ||
+        response.messages.some(m => !m?.id) ||
+        new Set(response.messages.map(m => m.id)).size !== response.messages.length) {
       throw new Error(word('The server returned an unexpected response.'));
     }
     page.messages = response.messages;
