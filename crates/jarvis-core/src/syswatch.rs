@@ -168,6 +168,13 @@ fn gpus_from(cli: &crate::providers::CliCommand) -> Vec<Gpu> {
         .collect()
 }
 
+fn process_snapshot(script: &str) -> (Vec<Proc>, Vec<Proc>) {
+    match powershell(script).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim()).ok()) {
+        Some(v) => (procs(&v["top"].to_string()), procs(&v["hung"].to_string())),
+        None => (vec![], vec![]),
+    }
+}
+
 /// Takes a full snapshot. Slow (about a second): call it off the UI thread.
 pub fn snapshot() -> Snapshot {
     let (drives, ram_used_gb, ram_total_gb) = drives_and_ram();
@@ -175,10 +182,7 @@ pub fn snapshot() -> Snapshot {
         $top = $p | Select-Object -First 12 Id,Name,@{n='Mb';e={[math]::Round($_.WorkingSet64/1MB)}},Responding; \
         $hung = $p | Where-Object { $_.MainWindowHandle -ne 0 -and -not $_.Responding } | Select-Object Id,Name,@{n='Mb';e={[math]::Round($_.WorkingSet64/1MB)}},Responding; \
         @{top=@($top);hung=@($hung)} | ConvertTo-Json -Depth 3 -Compress";
-    let (top, hung) = match powershell(script).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim()).ok()) {
-        Some(v) => (procs(&v["top"].to_string()), procs(&v["hung"].to_string())),
-        None => (vec![], vec![]),
-    };
+    let (top, hung) = process_snapshot(script);
     Snapshot { drives, ram_used_gb, ram_total_gb, gpus: gpus(), top, hung, taken_ms: crate::model::now_ms() }
 }
 
@@ -244,6 +248,32 @@ pub fn cleanup(i: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn process_snapshot_discards_a_stalled_list_and_accepts_the_next_reading() {
+        use std::time::{Duration, Instant};
+
+        // Simulate the output contract without reading this computer's process list.
+        let records = "$worker = @{Id=22;Name='Worker';Mb=512;Responding=$true}; \
+            $held = @{Id=33;Name='Held';Mb=256;Responding=$false}; \
+            @{top=@($worker,$held);hung=@($held)} | ConvertTo-Json -Depth 3 -Compress";
+        let check_records = || {
+            let (top, hung) = process_snapshot(records);
+            assert_eq!(top.iter().map(|p| p.pid).collect::<Vec<_>>(), [22, 33]);
+            assert_eq!(hung.len(), 1);
+            assert_eq!(hung[0].name, "Held");
+            assert!(!hung[0].responding);
+        };
+        check_records();
+        let now = Instant::now();
+        let (top, hung) = process_snapshot(&format!("Start-Sleep -Seconds 5; {records}"));
+        let elapsed = now.elapsed();
+        println!("System process probe with five-second fixture: {elapsed:?}, {} rows", top.len());
+        assert!(top.is_empty() && hung.is_empty(), "snapshot accepted a stale process list");
+        assert!(elapsed < Duration::from_secs(4), "snapshot waited for the stalled process list");
+        check_records();
+    }
 
     #[cfg(windows)]
     #[test]
