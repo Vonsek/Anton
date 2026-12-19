@@ -101,6 +101,8 @@ pub struct Prefs {
     pub stt_service: String,
     /// Local Whisper model: "small" ("Bättre", small-q5_1) or "base" ("Snabb", base-q5_1).
     pub voice_model: String,
+    /// Display language for the desktop, independent of voice recognition.
+    pub ui_language: String,
     pub voice_language: String,
     /// Terms passed to Whisper as its initial prompt so names and English words are spelled right.
     pub voice_glossary: Vec<String>,
@@ -184,6 +186,7 @@ impl Default for Prefs {
             voice_rate: 0,
             stt_service: "local".into(),
             voice_model: "small".into(),
+            ui_language: "sv".into(),
             voice_language: "sv".into(),
             voice_glossary: DEFAULT_VOICE_GLOSSARY.iter().map(|w| w.to_string()).collect(),
             voice_conversation: false,

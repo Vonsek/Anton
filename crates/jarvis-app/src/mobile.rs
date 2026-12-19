@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const PAGE: &str = include_str!("../mobile/index.html");
-const WORDS: &str = include_str!("../../../locales/translations.json");
+use crate::language::JSON as WORDS;
 const ICON: &[u8] = include_bytes!("../../../assets/jarvis-256.png");
 // The phone uses the desktop typeface: regular text, semibold names, medium labels.
 const FONT_TEXT: &[u8] = include_bytes!("../../../assets/fonts/Manrope-400.ttf");

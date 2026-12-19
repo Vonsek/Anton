@@ -388,6 +388,7 @@ impl JarvisApp {
             attachments: HashMap::new(),
             search: String::new(),
         };
+        app.prefs = jarvis_core::prefs::Prefs::load(&app.store);
         // Tests stay quiet: no background computer checks, no speech, no Windows toasts.
         app.prefs.pc_watch = false;
         app.prefs.speak_replies = false;

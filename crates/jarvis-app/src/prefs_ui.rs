@@ -134,8 +134,24 @@ pub fn general(app: &mut JarvisApp, ui: &mut egui::Ui) {
     let p = &mut app.prefs;
     let look = &mut app.theme;
     let mut changed = false;
+    let words = crate::language::Words::new(&p.ui_language);
+    let language = words.text("Language");
+    let picker = egui::ComboBox::from_id_salt("interface-language")
+        .selected_text(format!("{language}   ·   {}", words.name()))
+        .width(ui.available_width().min(280.0))
+        .show_ui(ui, |ui| {
+            for choice in crate::language::Words::languages() {
+                if ui.selectable_label(p.ui_language == choice.id, &choice.name).clicked() {
+                    p.ui_language.clone_from(&choice.id);
+                    changed = true;
+                    ui.close();
+                }
+            }
+        }).response;
+    theme::accessible(ui, &picker, egui::Role::ComboBox, language, picker.rect, R_SM);
+    ui.add_space(S2);
     if cfg!(windows) {
-        changed |= ui.checkbox(&mut p.global_anton, "Öppna Anton med Ctrl+Alt+Mellanslag").changed();
+        changed |= ui.checkbox(&mut p.global_anton, words.text("Open Anton with Ctrl+Alt+Space")).changed();
     }
     changed |= section(ui, "Agenterna", |ui| {
         let mut c = false;

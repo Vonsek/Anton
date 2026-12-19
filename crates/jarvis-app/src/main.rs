@@ -14,6 +14,7 @@ mod goal;
 mod home;
 mod horizon;
 mod logs;
+mod language;
 mod lab;
 mod subscriptions;
 mod settings;

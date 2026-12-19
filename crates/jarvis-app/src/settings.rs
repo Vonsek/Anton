@@ -38,14 +38,15 @@ fn empty_state(ui: &mut egui::Ui, glyph: &str, text: &str, action: &str) -> bool
 }
 
 /// The settings in groups, in the order an owner looks for them.
-const GROUPS: [(&str, &[(SettingsTab, &str)]); 4] = [
-    ("Du och Anton", &[(SettingsTab::General, "Allmänt"), (SettingsTab::Voice, "Röst"), (SettingsTab::Memory, "Minne"), (SettingsTab::Usage, "Förbrukning"), (SettingsTab::Budget, "Budget")]),
-    ("Dator och telefon", &[(SettingsTab::Computer, "Dator"), (SettingsTab::Connections, "Kopplingar")]),
-    ("AI och konton", &[(SettingsTab::Providers, "Motorer"), (SettingsTab::Accounts, "Konton"), (SettingsTab::Keys, "API-nycklar")]),
-    ("Team och om", &[(SettingsTab::Templates, "Mallar"), (SettingsTab::Migrate, "Flytta från Agent Teams AI"), (SettingsTab::About, "Om Anton")]),
+pub(crate) const GROUPS: [(&str, &[(SettingsTab, &str)]); 4] = [
+    ("You and Anton", &[(SettingsTab::General, "General"), (SettingsTab::Voice, "Voice"), (SettingsTab::Memory, "Memory"), (SettingsTab::Usage, "Usage"), (SettingsTab::Budget, "Budget")]),
+    ("Computer and phone", &[(SettingsTab::Computer, "Computer"), (SettingsTab::Connections, "Connections")]),
+    ("AI and accounts", &[(SettingsTab::Providers, "Providers"), (SettingsTab::Accounts, "Accounts"), (SettingsTab::Keys, "API keys")]),
+    ("Teams and app", &[(SettingsTab::Templates, "Templates"), (SettingsTab::Migrate, "Import from Agent Teams AI"), (SettingsTab::About, "About Anton")]),
 ];
 
 pub fn settings(app: &mut JarvisApp, ui: &mut egui::Ui, tab: SettingsTab) {
+    let words = crate::language::Words::new(&app.prefs.ui_language);
     let full = ui.available_rect_before_wrap();
     ui.allocate_rect(full, egui::Sense::hover());
     let nav_w = if full.width() > 900. { 254.0 } else { 216.0 };
@@ -55,13 +56,13 @@ pub fn settings(app: &mut JarvisApp, ui: &mut egui::Ui, tab: SettingsTab) {
     ui.scope_builder(egui::UiBuilder::new().max_rect(nav.shrink2(egui::vec2(S3, 0.0))).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
         egui::ScrollArea::vertical().id_salt("settings-nav").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(S4);
-            ui.label(RichText::new("Inställningar").font(semibold(24.0)).color(pal().ink));
+            ui.label(RichText::new(words.text("Settings")).font(semibold(24.0)).color(pal().ink));
             for (group, items) in GROUPS {
                 ui.add_space(S3);
-                ui.label(RichText::new(group).font(medium(12.0)).color(pal().ink3));
+                ui.label(RichText::new(words.text(group)).font(medium(12.0)).color(pal().ink3));
                 ui.add_space(S1);
                 for (t, label) in items {
-                    if nav_item(ui, tab == *t, *t, label).clicked() {
+                    if nav_item(ui, tab == *t, *t, words.text(label)).clicked() {
                         app.go(Route::Settings(*t));
                     }
                 }
@@ -69,13 +70,13 @@ pub fn settings(app: &mut JarvisApp, ui: &mut egui::Ui, tab: SettingsTab) {
             ui.add_space(S4);
         });
     });
-    let title = GROUPS.iter().flat_map(|(_, i)| i.iter()).find(|(t, _)| *t == tab).map(|(_, l)| *l).unwrap_or("Inställningar");
+    let title = GROUPS.iter().flat_map(|(_, i)| i.iter()).find(|(t, _)| *t == tab).map(|(_, l)| *l).unwrap_or("Settings");
     ui.scope_builder(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
         egui::ScrollArea::vertical().id_salt(("settings-body", title)).auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::new().inner_margin(egui::Margin { left: 40, right: 40, top: 24, bottom: 40 }).show(ui, |ui| {
                 // A readable measure, never wider than the window. (set_max_width can grow a ui, so take the min.)
                 ui.set_max_width(ui.available_width().min(860.0));
-                ui.label(RichText::new(title).font(semibold(28.0)).color(pal().ink));
+                ui.label(RichText::new(words.text(title)).font(semibold(28.0)).color(pal().ink));
                 ui.add_space(S4);
                 match tab {
                     SettingsTab::Providers => providers(app, ui),

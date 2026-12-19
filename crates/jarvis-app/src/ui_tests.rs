@@ -1781,6 +1781,42 @@ fn subscription_center_opens_from_settings() {
 }
 
 #[test]
+fn desktop_language_changes_the_shell_and_survives_reopen() {
+    let env = seed();
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Settings(SettingsTab::General));
+    settle(&mut h);
+    h.get_by_label("Språk").click();
+    settle(&mut h);
+    h.get_by_label("English").click();
+    settle(&mut h);
+    let prefs: serde_json::Value = serde_json::from_str(&store(&env).get_meta("prefs").unwrap()).unwrap();
+    assert_eq!(prefs["ui_language"], "en");
+    assert!(h.query_by_label("Language").is_some());
+    drop(h);
+    let mut reopened = harness(&env);
+    settle(&mut reopened);
+    reopened.get_by_label("Settings").click();
+    settle(&mut reopened);
+    assert_eq!(reopened.query_all_by_label("General").count(), 2, "translated tab and its heading");
+    reopened.get_by_label("Language").click();
+    settle(&mut reopened);
+    reopened.get_by_label("Svenska").click();
+    settle(&mut reopened);
+    assert!(reopened.query_by_label("Språk").is_some());
+}
+
+#[test]
+fn desktop_settings_open_general_from_the_conversation_sidebar() {
+    let env = seed();
+    let mut h = harness(&env);
+    settle(&mut h);
+    h.get_by_label("Inställningar").click();
+    settle(&mut h);
+    assert_eq!(h.state().route, Route::Settings(SettingsTab::General));
+}
+
+#[test]
 fn project_owner_can_grant_and_revoke_automatic_review_for_one_source_only() {
     let env = seed();
     let s = store(&env);

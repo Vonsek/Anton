@@ -60,9 +60,10 @@ pub fn brand(p: &egui::Painter, origin: egui::Pos2) {
 
 /// The owner always returns to the same personal conversation.
 fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
+    let words = crate::language::Words::new(&app.prefs.ui_language);
     let c = pal();
     let (r, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 46.0), Sense::click());
-    theme::accessible(ui, &resp, egui::Role::Link, "Anton, startsidan", r, R_SM);
+    theme::accessible(ui, &resp, egui::Role::Link, words.text("Anton, home"), r, R_SM);
     brand(ui.painter(), r.left_center()+egui::vec2(10.0,0.0));
     ui.painter().text(r.right_center()-egui::vec2(6.0,0.0),egui::Align2::RIGHT_CENTER,activity,medium(12.0),c.accent_ink);
     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -104,7 +105,7 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
                     .desired_width((ui.available_width() - tail_w).max(60.0))
                     .font(egui::FontId::proportional(14.0))
                     .text_color(c.cover_ink)
-                    .hint_text(RichText::new("Sök i samtal…").size(14.0).color(c.cover_dim));
+                    .hint_text(RichText::new(format!("{}…", words.text("Search conversations"))).size(14.0).color(c.cover_dim));
                 let resp = ui.add(edit);
                 crate::text_menu::attach(resp, &mut app.search);
                 if app.search.is_empty() {
@@ -113,8 +114,8 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
                     });
                 } else {
                     let clear = ui.add(egui::Button::new(RichText::new("\u{E4F6}").size(12.0).color(c.cover_dim)).frame(false));
-                    theme::accessible(ui, &clear, egui::Role::Button, "Rensa sökning", clear.rect, R_SM);
-                    if clear.on_hover_text("Rensa sökning (Esc)").clicked() {
+                    theme::accessible(ui, &clear, egui::Role::Button, words.text("Clear search"), clear.rect, R_SM);
+                    if clear.on_hover_text(format!("{} (Esc)", words.text("Clear search"))).clicked() {
                         app.search.clear();
                     }
                 }
@@ -122,7 +123,7 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
         });
 
     ui.add_space(S3);
-    ui.label(RichText::new("Samtal").font(medium(12.0)).color(c.cover_dim));
+    ui.label(RichText::new(words.text("Conversations")).font(medium(12.0)).color(c.cover_dim));
     ui.add_space(S1);
 
     let mut rows: Vec<(Option<String>, String, RunStatus, String, usize)> = Vec::new();
@@ -201,17 +202,17 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
             }
             if rows.is_empty() && no_hits {
                 ui.add_space(S1);
-                ui.label(RichText::new("Inga träffar").size(12.0).color(c.cover_dim));
+                ui.label(RichText::new(words.text("No matches")).size(12.0).color(c.cover_dim));
             }
         }
     });
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         let in_settings = matches!(app.route, Route::Settings(_));
-        if quiet_row(ui, in_settings, "\u{E270}", "Inställningar").clicked() {
-            app.go(Route::Settings(SettingsTab::Providers));
+        if quiet_row(ui, in_settings, "\u{E270}", words.text("Settings")).clicked() {
+            app.go(Route::Settings(SettingsTab::General));
         }
-        if quiet_row(ui, false, "\u{E2D8}", "Kortkommandon").on_hover_text("F1").clicked() {
+        if quiet_row(ui, false, "\u{E2D8}", words.text("Keyboard shortcuts")).on_hover_text("F1").clicked() {
             app.dialog = Some(crate::app::Dialog::Shortcuts);
         }
     });
