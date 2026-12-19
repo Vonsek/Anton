@@ -3263,28 +3263,29 @@ pub fn check_lead_after_qa(
             "Teamledaren får aldrig merga, pusha eller tagga; QA utför release efter klartecken.".into(),
         ));
     }
-    let mut s = store.conn().prepare(&format!(
-        "SELECT {VERIFIED_COLS} FROM org_verified_results
-         WHERE commit_sha=?1 AND status='pass' AND origin='runner'
-         ORDER BY verified_at DESC, rowid DESC"
-    ))?;
-    let rows = s
-        .query_map(params![sha], verified_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let req = requester.trim();
-    for row in rows {
+    // This action has no team or task scope. A narrower check cannot authorize
+    // release of a whole revision. Check the last verdict, including failures.
+    let latest = store.conn().query_row(
+        &format!(
+            "SELECT {VERIFIED_COLS} FROM org_verified_results
+             WHERE commit_sha=?1 AND origin='runner' AND kind='test'
+               AND task_id IS NULL AND team_id IS NULL AND project_id IS NULL
+             ORDER BY verified_at DESC, rowid DESC LIMIT 1"
+        ),
+        [sha],
+        verified_from_row,
+    ).optional()?;
+    if let Some(row) = latest {
         let verifier = row.verified_by.trim();
         let author = row.commit_author.trim();
-        if verifier.is_empty() || author.is_empty() {
-            continue;
+        if row.status == VerificationStatus::Pass
+            && !verifier.is_empty()
+            && !author.is_empty()
+            && !verifier.eq_ignore_ascii_case(requester.trim())
+            && !verifier.eq_ignore_ascii_case(author)
+        {
+            return Ok(Ok(row));
         }
-        if !req.is_empty() && verifier.eq_ignore_ascii_case(req) {
-            continue;
-        }
-        if verifier.eq_ignore_ascii_case(author) {
-            continue;
-        }
-        return Ok(Ok(row));
     }
     Ok(Err(format!(
         "Saknar godkänd QA-verifiering (runner) på commit '{sha}' av annan medlem än författare och beställare."
@@ -5084,6 +5085,33 @@ mod tests {
         .unwrap();
         assert_eq!(rule.verdict, PolicyVerdict::Block);
         assert_eq!(lookup_policy_verdict(&store, "spend").unwrap(), PolicyVerdict::Block);
+    }
+
+    #[test]
+    fn d4_release_does_not_inherit_a_task_or_invalidated_qa_pass() {
+        let store = Store::open_in_memory().unwrap();
+        let sha = "c".repeat(40);
+        let allowed = || check_lead_after_qa(&store, &sha, "planner", "QA").unwrap().is_ok();
+        let record = |kind: &str, verdict: &str, task: Option<&str>, by: &str| {
+            store.conn().execute(
+                "INSERT INTO org_verified_results(id, task_id, kind, commit_sha, branch, status,
+                 summary, verified_by, verified_at, origin, commit_author)
+                 VALUES(?1, ?2, ?3, ?4, 'main', ?5, 'test', ?6, 10, 'runner', 'developer')",
+                params![new_id(), task, kind, sha, verdict, by],
+            ).unwrap();
+        };
+        record("test", "pass", Some("single-item"), "QA");
+        assert!(!allowed(), "a task check is not release QA");
+        record("build", "pass", None, "QA");
+        assert!(!allowed(), "compiling is not testing");
+        record("test", "pass", None, "QA");
+        assert!(allowed());
+        record("test", "fail", None, "QA");
+        assert!(!allowed(), "later failure must revoke the pass");
+        record("test", "pass", None, "QA");
+        assert!(allowed());
+        record("test", "pass", None, "developer");
+        assert!(!allowed(), "a self review may not fall back to an old approval");
     }
 
     #[test]
