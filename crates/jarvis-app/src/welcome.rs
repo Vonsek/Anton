@@ -290,9 +290,16 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
     let art_w = (total*0.595).min((cy-bar_y-8.)*2.7);
     let center = Pos2::new(left+total*0.773,cy);
     let hit = Rect::from_center_size(center,vec2(art_w*0.74,art_w*0.6));
-    let voice = app.prefs.voice_input;
+    let hands_free = app.services.voice.is_conversation();
+    let voice = app.prefs.voice_input || hands_free;
     let orb = ui.interact(hit,egui::Id::unique("start-glod"),Sense::click());
-    let tip = if voice { words.text("Talk to Anton") } else { words.text("Open the main conversation") };
+    let tip = if hands_free {
+        words.text("End voice mode")
+    } else if voice {
+        words.text("Talk to Anton")
+    } else {
+        words.text("Open the main conversation")
+    };
     theme::accessible(ui,&orb,egui::Role::Button,tip,hit,R_LG);
     let hover = crate::motion::hover(ui.ctx(),orb.id,orb.hovered());
     let drift = if crate::motion::reduced() { egui::Vec2::ZERO } else {

@@ -608,6 +608,9 @@ pub fn composer(
     voice_team: Option<&str>,
 ) -> Option<Sent> {
     let words = Words::new(&app.prefs.ui_language);
+    // Hands-free mode has its own setting. Keep its stop button reachable
+    // even if push-to-talk is disabled.
+    let voice = voice || app.services.voice.is_conversation();
     let field_id = egui::Id::unique(("composer", key));
     let id = field_id.with("selection");
     let sending = app.sending(key);
@@ -794,8 +797,10 @@ pub fn mic_button(app: &mut JarvisApp, ui: &mut egui::Ui, target_team: Option<&s
     let phase = app.services.voice.phase.clone();
     let key = app.prefs.voice_key.clone();
     let who = if target_team.is_some() { "leaden" } else { "Anton" };
+    let hands_free = app.services.voice.is_conversation();
     let tip = match phase {
         Phase::Idle => format!("Prata med {who}: klicka, eller håll {key}"),
+        Phase::Listening(_) if hands_free => Words::new(&app.prefs.ui_language).text("End voice mode").into(),
         Phase::Listening(_) => "Lyssnar… klicka för att skicka".into(),
         // The first time, the local speech model may still be downloading.
         Phase::Transcribing => match crate::voice::download_status() {
@@ -813,10 +818,18 @@ pub fn mic_button(app: &mut JarvisApp, ui: &mut egui::Ui, target_team: Option<&s
         p.rect_filled(r, CornerRadius::same(R_SM), if live { theme::wash(pal().red) } else { theme::alpha(pal().sunken, h) });
     }
     if live {
-        let level = *app.services.voice.level.lock().unwrap();
+        let level = if app.prefs.reduce_motion || motion::reduced() {
+            0.0
+        } else {
+            *app.services.voice.level.lock().unwrap()
+        };
         p.circle_stroke(r.center(), 10.0 + 6.0 * level, Stroke::new(1.5, theme::alpha(pal().red, 0.6)));
     }
-    p.text(r.center(), egui::Align2::CENTER_CENTER, "\u{E326}", egui::FontId::proportional(20.0), c);
+    if hands_free {
+        p.rect_filled(egui::Rect::from_center_size(r.center(), vec2(10.0, 10.0)), 2, c);
+    } else {
+        p.text(r.center(), egui::Align2::CENTER_CENTER, "\u{E326}", egui::FontId::proportional(20.0), c);
+    }
     if resp.on_hover_text(tip).clicked() {
         match phase {
             Phase::Idle => crate::services::start_listening(app, target_team.map(str::to_string)),

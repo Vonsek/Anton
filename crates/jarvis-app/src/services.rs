@@ -504,6 +504,15 @@ pub fn start_listening(app: &mut JarvisApp, target_team: Option<String>) {
 pub fn stop_listening(app: &mut JarvisApp) {
     app.services.voice_key_capture = false;
     if app.services.voice.is_conversation() {
+        app.services.voice.stop_conversation();
+        app.services.voice_target = None;
+        app.services.voice_key_down = true;
+        app.prefs.voice_conversation = false;
+        if !app.save_prefs() {
+            // save_prefs reports the error and restores the disk settings.
+            // Keep the mic off even if the stored preference is still on.
+            app.prefs.voice_conversation = false;
+        }
         return;
     }
     if !app.prefs.voice_input {
