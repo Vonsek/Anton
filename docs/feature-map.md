@@ -70,6 +70,8 @@ The Windows UI tests use fictional projects. Set `JARVIS_SHOTS` to an empty fold
 <summary>Resources and memory</summary>
 
 - Etiketter: `Allmänt`, `Language`, `Språk`, `Minne`, `Vad Anton har lärt sig`, `Spara projektminne`, `Köa nattuppdrag`, `Skapa återställningspunkt`, `Testa Rust-kopia`, `Visuell QA av Anton`, `Klistra in`, `Markera allt`, `Testa Windows-notis`
+- **Test Node.js copy** (Swedish **Testa Node.js-kopia**) runs the built-in node:test runner on a temporary copy. Use package.json and JavaScript test files such as test/sum.test.mjs or tests/sum.spec.cjs. It runs no npm scripts and installs no packages. The runner needs file summaries, at least one passing case and a successful full run. Use Node.js 24. A root Cargo or Python manifest takes priority.
+- **Allow automatic Node.js tests in a copy** (Swedish **Tillåt automatiska Node.js-tester i kopia**) grants the reviewer permission for that one project and test suite. Only allow trusted code. Test files have your local operating system permissions. A separate verdict is required after a successful test.
 - `Test Python copy` (`Testa Python-kopia`) runs standard-library unittest discovery in the copied `tests/` folder. A Python project needs a `pyproject.toml`. Mixed projects with a root Cargo manifest use the locked Rust suite.
 - `Allow automatic Python tests in a copy` (`Tillåt automatiska Python-tester i kopia`) and `Allow automatic Rust tests in a copy` are separate choices. Revoke the current choice before switching. Existing grants apply only to Rust. The reviewer still needs a fresh verdict for the tested source.
 - Run trusted code only. The copy has the user's operating system permissions. Empty suites and runs with no passing test cannot approve a review.

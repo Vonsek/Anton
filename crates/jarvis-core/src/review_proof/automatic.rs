@@ -54,7 +54,7 @@ impl Grant {
         ensure!(
             !grant.id.trim().is_empty()
                 && grant.source.is_absolute() && grant.source.parent().is_some()
-                && matches!(grant.suite, Check::Rust | Check::Python),
+                && matches!(grant.suite, Check::Rust | Check::Python | Check::Node),
             "Invalid automatic test permission."
         );
         Ok(grant)
@@ -83,7 +83,7 @@ pub fn access(s: &Store, team: &str) -> Result<Access> {
 
 fn project_source(path: &Path, suite: Check) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "Select a project folder.");
-    ensure!(matches!(suite, Check::Rust | Check::Python), "Unsupported review suite.");
+    ensure!(matches!(suite, Check::Rust | Check::Python | Check::Node), "Unsupported review suite.");
     suite.require_layout(path)?;
     let dir = path.canonicalize()?;
     ensure!(dir.parent().is_some(), "Välj en projektmapp.");
@@ -145,7 +145,7 @@ pub(crate) fn selected(s: &Store, caller: &Member) -> Result<bool> {
 
 pub(crate) fn schema() -> Value {
     json!({"name":"request_review_tests",
-        "description":"Ask the local lab to run the permitted suite (offline Cargo or Python unittest) on a copy of this review. The owner must have enabled testing for this project. Wait for the lab inbox result, inspect the diff independently and only then report TEST PASS or request changes.",
+        "description":"Ask the local lab to run the permitted suite (offline Cargo, Python unittest or node:test) on a copy of this review. The owner must have enabled testing for this project. Wait for the lab inbox result, inspect the diff independently and only then report TEST PASS or request changes.",
         "inputSchema":{"type":"object","additionalProperties":false,
           "properties":{"number":{"type":"integer","minimum":1}},"required":["number"]}})
 }

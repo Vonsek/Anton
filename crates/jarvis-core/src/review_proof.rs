@@ -99,6 +99,10 @@ pub fn verify_python(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Resu
     verify_scoped(s, team, snapshot, run, lab::Check::Python, None, || true)
 }
 
+pub fn verify_node(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result<PathBuf> {
+    verify_scoped(s, team, snapshot, run, lab::Check::Node, None, || true)
+}
+
 fn verify_scoped(
     s: &Store,
     team: &str,

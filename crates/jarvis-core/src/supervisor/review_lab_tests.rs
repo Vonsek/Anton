@@ -206,6 +206,60 @@ fn python_review_requires_a_passing_test_in_a_copy_and_a_fresh_verdict() {
 }
 
 #[test]
+fn node_review_needs_real_passing_cases_and_rechecks_after_edits() {
+    use crate::review_proof::automatic;
+    for (name, body) in [
+        ("passing", "test('sum', () => assert.equal(add(2, 3), 5))"),
+        ("changed", "test('sum', () => assert.equal(add(2, 3), 5))"),
+        ("failing", "test('sum', () => assert.equal(add(2, 3), 6))"),
+        ("skipped", "test.skip('sum', () => {})"),
+        ("todo", "test.todo('sum')"),
+        ("empty", "console.log('Anton node:test: 10 passed')"),
+        ("exit", "process.exit(0)"),
+        ("missing", ""),
+        ("incomplete", "test('sum', () => {})"),
+    ] {
+        let mut fx = ReviewLab::new("");
+        let source = fx.dir.path().join("node-fixture");
+        fs::create_dir_all(source.join("test/nested")).unwrap();
+        fs::write(source.join("package.json"), r#"{"type":"module","scripts":{"test":"exit 7"}}"#).unwrap();
+        fs::write(source.join("math.js"), "export const add = (a,b) => a+b;").unwrap();
+        if !body.is_empty() {
+            let code = format!(
+                "import test from 'node:test';\nimport assert from 'node:assert/strict';\n\
+                 import {{add}} from '../../math.js';\nimport path from 'node:path';\n\
+                 assert.equal(path.basename(process.cwd()), 'project');\n{body}\n"
+            );
+            fs::write(source.join("test/nested/sum.test.mjs"), code).unwrap();
+        }
+        if name == "incomplete" {
+            fs::write(source.join("test/early.test.cjs"), "process.exit(0)").unwrap();
+        }
+        fx.team.project_path = source.display().to_string();
+        fx.store.update_team(&fx.team).unwrap();
+        let grant = automatic::permission(&fx.store, &fx.team.id, &source, true);
+        assert!(grant.is_ok(), "{name}: {grant:?}");
+        let result = fx.request(1);
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        fx.tick_and_wait();
+        assert!(!fx.queued());
+        let comments = fx.lab_comments(0);
+        assert_eq!(comments.len(), 1, "{name}");
+        assert!(comments[0].text.contains("node:test"), "{name}");
+        assert!(fx.lab_comments(1).is_empty());
+        assert!(!source.join("node_modules").exists());
+        assert!(!source.join("package-lock.json").exists());
+        assert!(fx.approve().is_err(), "a test alone approved {name}");
+        if name == "changed" {
+            fs::write(source.join("math.js"), "export const add = (a,b) => a-b;").unwrap();
+        }
+        fx.store.add_comment(&fx.tasks[0].id, "reviewer", "TEST PASS: node:test and review").unwrap();
+        let verdict = fx.approve();
+        assert_eq!(verdict.is_ok(), name == "passing", "{name}: {verdict:?} {comments:?}");
+    }
+}
+
+#[test]
 fn automatic_check_requires_the_requested_commit_even_when_files_match() {
     let mut fx = ReviewLab::new("#[test] fn fixture() {}");
     let source = fx.dir.path().join("project");

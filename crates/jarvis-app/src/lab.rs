@@ -62,6 +62,7 @@ fn execute(dir: &Path, team: &str, source: &Path, action: Action) -> Result<Stri
         let log = match check {
             Check::Rust => jarvis_core::review_proof::verify_rust(&store, team, &snapshot, &run)?,
             Check::Python => jarvis_core::review_proof::verify_python(&store, team, &snapshot, &run)?,
+            Check::Node => jarvis_core::review_proof::verify_node(&store, team, &snapshot, &run)?,
             Check::AntonUi => lab::verify(&snapshot, &run, check)?,
         };
         return Ok(format!(
@@ -106,6 +107,7 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
         for (suite, label) in [
             (Check::Rust, words.text("Allow automatic Rust tests in a copy")),
             (Check::Python, words.text("Allow automatic Python tests in a copy")),
+            (Check::Node, words.text("Allow automatic Node.js tests in a copy")),
         ] {
             let mut active = view.review_access == Access::Allowed(suite);
             let can_change = active || (!view.review_tests && !matches!(last, Some(Status::Busy)));
@@ -139,6 +141,7 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
             ("Återställ senaste i ny mapp", Action::Restore),
             (words.text("Test Rust copy"), Action::Verify(Check::Rust)),
             (words.text("Test Python copy"), Action::Verify(Check::Python)),
+            (words.text("Test Node.js copy"), Action::Verify(Check::Node)),
             ("Visuell QA av Anton", Action::Verify(Check::AntonUi)),
         ] {
             if ui.add(secondary(text)).clicked() {

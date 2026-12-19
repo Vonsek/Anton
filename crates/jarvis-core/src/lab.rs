@@ -8,6 +8,7 @@ pub enum Check {
     #[default]
     Rust,
     Python,
+    Node,
     AntonUi,
 }
 
@@ -24,6 +25,9 @@ impl Check {
         if root.join("pyproject.toml").try_exists()? {
             return Ok(Some(Self::Python));
         }
+        if root.join("package.json").try_exists()? {
+            return Ok(Some(Self::Node));
+        }
         Ok(None)
     }
 
@@ -38,6 +42,12 @@ impl Check {
                     && !root.join("Cargo.toml").try_exists()?,
                 "Select a Python project containing pyproject.toml and a tests folder."
             ),
+            Self::Node => anyhow::ensure!(
+                root.join("package.json").is_file()
+                    && (root.join("test").is_dir() || root.join("tests").is_dir())
+                    && Self::project(root)? == Some(Self::Node),
+                "Select a Node.js project containing package.json and a test or tests folder."
+            ),
         }
         Ok(())
     }
@@ -46,6 +56,7 @@ impl Check {
         match self {
             Self::Rust => "cargo test --workspace --locked --offline",
             Self::Python => "Python unittest discovery in tests/",
+            Self::Node => "node:test discovery in test/ and tests/",
             Self::AntonUi => "Anton UI tests",
         }
     }
@@ -54,6 +65,7 @@ impl Check {
         match self {
             Self::Rust => "cargo-test",
             Self::Python => "python-unittest",
+            Self::Node => "node-test",
             Self::AntonUi => "anton-ui",
         }
     }
@@ -113,21 +125,32 @@ pub(crate) fn verify_while(
     let log = run.join("test.log");
     let file = fs::File::create_new(&log)?;
     let builds = tempfile::tempdir_in(run)?;
-    let mut cmd = if check == Check::Python {
-        let mut python = Command::new(if cfg!(windows) { "python" } else { "python3" });
-        // Only the standard library and this copy. No pip step, inherited
-        // provider tokens, user site packages or bytecode in the source tree.
-        python.env_clear();
+    let mut cmd = if matches!(check, Check::Python | Check::Node) {
+        // Use the built-in runners. Never invoke project install hooks or
+        // inherit provider settings. Test code still has local OS privileges.
+        let mut runner = if check == Check::Python {
+            let mut python = Command::new(if cfg!(windows) { "python" } else { "python3" });
+            python.args(["-I", "-B", "-S", "-X", "utf8", "-c", include_str!("lab/python_suite.py")]);
+            python
+        } else {
+            // Run from a file outside the source snapshot. Eval arguments can
+            // be inherited by test children instead of running their files.
+            let script = builds.path().join("node_suite.cjs");
+            fs::write(&script, include_str!("lab/node_suite.cjs"))?;
+            let mut node = Command::new("node");
+            node.arg(script.canonicalize()?);
+            node
+        };
+        runner.env_clear();
         for name in ["SystemRoot", "WINDIR", "PATH"] {
             if let Some(value) = std::env::var_os(name) {
-                python.env(name, value);
+                runner.env(name, value);
             }
         }
         for name in ["TMP", "TEMP", "TMPDIR"] {
-            python.env(name, builds.path());
+            runner.env(name, builds.path());
         }
-        python.args(["-I", "-B", "-S", "-X", "utf8", "-c", include_str!("lab/python_suite.py")]);
-        python
+        runner
     } else {
         let mut cargo = Command::new("cargo");
         cargo.args(["test", "--locked", "--offline", "-j", "2"])
@@ -174,10 +197,10 @@ pub(crate) fn verify_while(
     let mut passed = false;
     for line in BufReader::new(fs::File::open(&log)?).lines() {
         let line = line?;
-        let proof = if check == Check::Python {
-            line.strip_prefix("Anton unittest: ").and_then(|s| s.strip_suffix(" passed"))
-        } else {
-            line.strip_prefix("test result: ok. ")
+        let proof = match check {
+            Check::Python => line.strip_prefix("Anton unittest: ").and_then(|s| s.strip_suffix(" passed")),
+            Check::Node => line.strip_prefix("Anton node:test: ").and_then(|s| s.strip_suffix(" passed")),
+            Check::Rust | Check::AntonUi => line.strip_prefix("test result: ok. "),
         };
         if let Some(result) = proof {
             passed |= result
