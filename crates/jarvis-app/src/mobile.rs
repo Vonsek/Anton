@@ -6,7 +6,7 @@ use crate::state::TeamView;
 use jarvis_core::model::*;
 use jarvis_core::prefs::Prefs;
 use jarvis_core::store::Store;
-use jarvis_core::supervisor::{humanize_error, one_line, LaunchOptions, Supervisor};
+use jarvis_core::supervisor::{humanize_error, one_line, Supervisor};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::PathBuf;
@@ -727,7 +727,8 @@ fn normalize_linebreaks(s: &str) -> String {
 fn action(ctx: &mut Ctx, what: &str, v: &Value) -> anyhow::Result<String> {
     match what {
         "decide" => {
-            let allow = v["allow"].as_bool().unwrap_or(false);
+            let allow = v["allow"].as_bool()
+                .ok_or_else(|| anyhow::anyhow!("An explicit decision is required."))?;
             ctx.store.decide_permission(&s(v, "id"), allow, if allow { None } else { Some("The user denied this from the phone. Ask them via send_message if you need it.") })?;
             Ok(if allow { "Tillåtet".into() } else { "Nekat".into() })
         }
@@ -766,7 +767,7 @@ fn action(ctx: &mut Ctx, what: &str, v: &Value) -> anyhow::Result<String> {
             }
         }
         "start" => {
-            ctx.sup.launch(&s(v, "team"), LaunchOptions { brief: Some(s(v, "brief")).filter(|b| !b.is_empty()), ..Default::default() })?;
+            ctx.sup.start_from_device(&s(v, "team"), Some(s(v, "brief")))?;
             Ok("Teamet är igång".into())
         }
         "stop" => {
@@ -1323,6 +1324,10 @@ mod tests {
             rt.activity = "Checking the changes".into();
         }).unwrap();
         press();
+        let with_brief = ureq::post(&format!("{}/api/start",e.base))
+            .set("X-Jarvis-Key", &e.token)
+            .send_string(&json!({"team":e.team,"brief":"Do another task"}).to_string());
+        assert_eq!(code(with_brief), 400);
         let active = e.store.runtime(&lead.id);
         assert_eq!(active.status, RunStatus::Working, "second Start reset an active turn");
         assert_eq!(active.activity, "Checking the changes");

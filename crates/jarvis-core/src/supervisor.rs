@@ -302,6 +302,13 @@ pub struct LaunchOptions {
     pub brief: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchIntent {
+    Owner,
+    Automatic,
+    DeviceStart,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LaunchReport {
     pub warnings: Vec<String>,
@@ -1751,13 +1758,20 @@ impl Supervisor {
     }
 
     pub fn launch(&self, team_id: &str, opts: LaunchOptions) -> Result<LaunchReport> {
-        self.launch_checked(team_id, opts, false, None)
+        self.launch_checked(team_id, opts, LaunchIntent::Owner, None)
+    }
+
+    /// The dashboard can be stale or replay a request whose response was lost.
+    /// Check the running state under the same team lock as a normal start.
+    pub fn start_from_device(&self, team_id: &str, brief: Option<String>) -> Result<LaunchReport> {
+        let opts = LaunchOptions { brief: brief.filter(|text| !text.trim().is_empty()), ..Default::default() };
+        self.launch_checked(team_id, opts, LaunchIntent::DeviceStart, None)
     }
 
     /// Opening a window, replaying an update or routing a request is not an
     /// owner command to override a stop. A blocked start leaves the inbox intact.
     pub fn launch_automatically(&self, team_id: &str) -> Result<LaunchReport> {
-        self.launch_checked(team_id, LaunchOptions::default(), true, None)
+        self.launch_checked(team_id, LaunchOptions::default(), LaunchIntent::Automatic, None)
     }
 
     fn team_transition(&self, team_id: &str) -> Arc<Mutex<()>> {
@@ -1778,15 +1792,22 @@ impl Supervisor {
             bail!("The conversation belongs to a different profile.");
         }
         let opts = LaunchOptions { brief: Some(text), ..Default::default() };
-        self.launch_checked(crate::assistant::ID, opts, false, Some(store))?;
+        self.launch_checked(crate::assistant::ID, opts, LaunchIntent::Owner, Some(store))?;
         Ok(())
     }
 
     fn launch_checked(
-        &self, team_id: &str, opts: LaunchOptions, automatic: bool, delivery: Option<&mut Store>,
+        &self, team_id: &str, opts: LaunchOptions, intent: LaunchIntent, delivery: Option<&mut Store>,
     ) -> Result<LaunchReport> {
         let transition = self.team_transition(team_id);
         let _launch = transition.try_lock().map_err(|_| anyhow!("Teamet håller på att starta eller stanna."))?;
+        if intent == LaunchIntent::DeviceStart && self.is_launched(team_id) {
+            if opts.brief.is_some() {
+                bail!("This team is already running. Check the conversation before sending another message.");
+            }
+            return Ok(LaunchReport::default());
+        }
+        let automatic = intent == LaunchIntent::Automatic;
         let mut opened;
         let personal = delivery.is_some();
         let s = match delivery {
