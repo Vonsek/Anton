@@ -12,7 +12,7 @@ pub struct TeamView {
     pub runtime: HashMap<String, MemberRuntime>,
     pub tasks: Vec<Task>,
     pub messages: std::sync::Arc<Vec<Message>>,
-    pub seen_user: i64,
+    pub seen_user: jarvis_core::receipts::Receipt,
     pub logs: std::sync::Arc<Vec<LogEntry>>,
     pub perms: Vec<PermissionRequest>,
     pub inbox: HashMap<String, i64>,
@@ -150,8 +150,7 @@ impl Snapshot {
                 chat_name: jarvis_core::assistant::chat_name(store, &team).to_owned(),
                 tasks: store.tasks(&team.id)?,
                 messages: store.messages(&team.id, 400)?.into(),
-                seen_user: store.get_meta(&format!("seen_user:{}", team.id))
-                    .and_then(|v| v.parse().ok()).unwrap_or_default(),
+                seen_user: jarvis_core::receipts::Receipt::load(store, &team.id)?,
                 logs: store.recent_logs(&team.id, 600)?.into(),
                 perms: store.pending_permissions(Some(&team.id))?,
                 inbox: store.inbox_counts(&team.id)?,

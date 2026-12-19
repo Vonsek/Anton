@@ -687,6 +687,11 @@ impl Store {
 
     /// Short interactive operations must commit as a unit or leave the draft intact.
     pub(crate) fn try_interactive_write<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        self.try_write_now(write)?.ok_or_else(|| anyhow!("Databasen är upptagen. Ändringen sparades inte. Försök igen."))
+    }
+
+    /// Returning None lets a later frame retry a nonessential write.
+    pub(crate) fn try_write_now<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
         let timeout = busy_timeout_of(&self.conn);
         self.conn.busy_timeout(Duration::ZERO)?;
         let result = (|| {
@@ -697,12 +702,12 @@ impl Store {
         })();
         self.conn.busy_timeout(timeout)?;
         match result {
-            Err(e) if is_busy_anyhow(&e) => anyhow::bail!("Databasen är upptagen. Ändringen sparades inte. Försök igen."),
-            other => other,
+            Err(e) if is_busy_anyhow(&e) => Ok(None),
+            other => other.map(Some),
         }
     }
 
-    /// A read receipt is retried by the next frame when another connection owns
+    /// An autosave is retried by the next frame when another connection owns
     /// the write lock. Restore the regular timeout for durable user actions.
     pub fn try_set_meta(&self, key: &str, value: &str) -> Result<bool> {
         let timeout = busy_timeout_of(&self.conn);

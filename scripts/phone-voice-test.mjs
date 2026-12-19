@@ -398,6 +398,38 @@ for (const reduced of [false, true]) {
   const panel = doc.querySelector('#main').innerHTML;
   assert.ok(panel.includes('#9 Current task') && !panel.includes('#5 Later'), 'agent panel lost the current task');
 }
+// Hidden chats, internal notes and updates outside the visible thread are not read.
+{
+  const {phone, requests, doc, state, teamRequests} = makeEnv(false, true);
+  const receipts = () => requests.filter(r => r.url === '/api/read').map(r => JSON.parse(r.opts.body));
+  await settle();
+  const thread = doc.querySelector('#thread');
+  const opened = phone.openChat('A');
+  doc.hidden = true;
+  teamRequests[0]('Visible later');
+  await opened;
+  assert.deepEqual(receipts(), [], 'hidden page sent a receipt');
+  doc.hidden = false;
+  await phone.poll();
+  assert.deepEqual(receipts(), [{team:'A', through:'Visible later'}]);
+  await phone.poll();
+  assert.equal(receipts().length, 1, 'same reply was acknowledged twice');
+  Object.assign(thread, {scrollTop:0, scrollHeight:800, clientHeight:300});
+  state.teams[0].unread = 1;
+  const refresh = phone.pollTeam();
+  teamRequests[1]('Do not clear');
+  await refresh;
+  await phone.poll();
+  assert.equal(receipts().length, 1, 'scrolling through history cleared an unseen reply');
+  thread.scrollTop = 500;
+  await phone.poll();
+  assert.equal(receipts().at(-1).through, 'Do not clear');
+  const internal = phone.pollTeam();
+  teamRequests[2]('Archived', {messages:[{ id:'secret', from:'lead', to:'coder', text:'Private', at:3 }]});
+  await internal;
+  await phone.poll();
+  assert.equal(receipts().length, 2);
+}
 // A slow previous request must not paint or acknowledge another project's messages.
 {
   const {phone, requests, doc, teamRequests} = makeEnv(false, true);
@@ -416,6 +448,8 @@ for (const reduced of [false, true]) {
   assert.ok(chat.includes('Beta current') && !chat.includes('Alpha stale'), 'late Alpha overwrote Beta');
   const acknowledgements = requests.filter(r => r.url === '/api/read').map(r => JSON.parse(r.opts.body).team);
   assert.deepEqual(acknowledgements, ['B'], 'read receipt for a chat that never loaded');
+  assert.deepEqual(requests.filter(r => r.url === '/api/read').map(r => JSON.parse(r.opts.body)),
+    [{team:'B', through:'Beta current'}], 'the server needs the last rendered id');
 }
 // Ignore out-of-order replies even for two refreshes of the same chat.
 {

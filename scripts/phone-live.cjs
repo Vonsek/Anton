@@ -12,7 +12,7 @@ async function phone(browser, language = 'sv') {
     locale: language, viewport: {width: 390, height: 844},
     isMobile: true, hasTouch: true, reducedMotion: 'reduce',
   });
-  const errors = [];
+  const errors = [], receipts = [];
   page.on('pageerror', e => errors.push(e.message));
   const now = Date.now();
   const state = {
@@ -21,7 +21,7 @@ async function phone(browser, language = 'sv') {
     teams: [{id:'home', name:'Anton', jarvis:true, launched:true},
       {id:'one', name:'Project', launched:true, status:'idle', unread:0}],
     jarvis: Array.from({length:60}, (_,i) => ({
-      id:String(i), from:'Anton', text:'Example number ' + i + ' with some extra words', at:now-60000+i
+      id:String(i), from:'Anton', to:'user', text:'Example number ' + i + ' with some extra words', at:now-60000+i
     }))
   };
   const assets = {
@@ -53,16 +53,19 @@ async function phone(browser, language = 'sv') {
         ]
       }]}
     }});
-    if (url.pathname === '/api/read') return route.fulfill({json:{ok:true}});
+    if (url.pathname === '/api/read') {
+      receipts.push(route.request().postDataJSON());
+      return route.fulfill({json:{ok:true}});
+    }
     return route.fulfill({status:404, json:{error:'No fixture for ' + url.pathname}});
   });
   await page.goto('https://anton.test/');
   await page.waitForSelector('.start[data-team="jarvis"]');
-  return {page, state, errors};
+  return {page, state, errors, receipts};
 }
 
 async function liveDraft(browser) {
-  const {page, state, errors} = await phone(browser);
+  const {page, state, errors, receipts} = await phone(browser);
   await page.click('.start[data-team="jarvis"]');
   await page.waitForSelector('#thread .msg');
   // No initial read receipt or navigation may be in flight during the measurement.
@@ -79,7 +82,8 @@ async function liveDraft(browser) {
     return {scroll:thread.scrollTop, id:anchor.dataset.id, y:anchor.getBoundingClientRect().top};
   });
   assert.ok(before.scroll > 0);
-  state.jarvis.push({id:'arrival', from:'Anton', at:Date.now(), text:'Live while typing'});
+  state.teams[0].unread = 1;
+  state.jarvis.push({id:'arrival', from:'Anton', to:'user', at:Date.now(), text:'Live while typing'});
   await page.waitForFunction(() => document.querySelector('#thread')?.textContent.includes('Live while typing'),
     null, {timeout:8000});
   assert.deepEqual(await box.evaluate(el => [
@@ -89,6 +93,10 @@ async function liveDraft(browser) {
   const anchor = page.locator('#thread .msg[data-id="' + before.id + '"]');
   const top = await anchor.evaluate(row => row.getBoundingClientRect().top);
   assert.ok(Math.abs(top - before.y) < 2, 'a new row displaced the message being read');
+  assert.deepEqual(receipts, [{team:'home',through:'59'}], 'a reply was read before it was shown');
+  const ack = page.waitForRequest(request => new URL(request.url()).pathname === '/api/read', {timeout:4000});
+  await page.locator('#thread').evaluate(thread => { thread.scrollTop = thread.scrollHeight; });
+  assert.deepEqual((await ack).postDataJSON(), {team:'home', through:'arrival'});
   assert.deepEqual(errors, []);
   await page.close();
 }

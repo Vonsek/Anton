@@ -731,10 +731,9 @@ fn action(ctx: &mut Ctx, what: &str, v: &Value) -> anyhow::Result<String> {
         }
         "read" => {
             let team = s(v, "team");
-            let newest = ctx.store.messages(&team, 200)?.iter().filter(|m| m.to == USER).map(|m| m.created_at).max();
-            if let Some(n) = newest {
-                ctx.store.set_meta(&format!("seen_user:{team}"), &n.to_string())?;
-            }
+            let through = v.get("through").map(|id| id.as_str()
+                .ok_or_else(|| anyhow::anyhow!("Ogiltigt meddelande."))).transpose()?;
+            jarvis_core::receipts::Receipt::record(&ctx.store, &team, through)?;
             Ok(String::new())
         }
         _ => anyhow::bail!("Okänd åtgärd"),
@@ -794,9 +793,9 @@ fn state(ctx: &Ctx) -> Value {
                 needs.push(json!({"kind": "fix", "team": t.id, "team_name": t.name, "member": m.id, "member_name": m.name, "detail": humanize_error(&why), "at": rt.updated_at}));
             }
         }
-        let seen = ctx.store.get_meta(&format!("seen_user:{}", t.id)).and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let seen = jarvis_core::receipts::Receipt::load(&ctx.store, &t.id).unwrap_or_default();
         let msgs = ctx.store.messages(&t.id, 60).unwrap_or_default();
-        let unread: Vec<&Message> = msgs.iter().filter(|m| m.to == USER && m.from != USER && m.created_at > seen).collect();
+        let unread = seen.unread(&msgs);
         if let Some(m) = unread.iter().max_by_key(|m| m.created_at) {
             needs.push(json!({"kind": "reply", "team": t.id, "team_name": t.name, "from": m.from, "detail": one_line(&m.text, 220), "count": unread.len(), "at": m.created_at}));
         }
@@ -1175,6 +1174,51 @@ mod tests {
         ureq::post(&format!("{}/api/read", e.base)).set("X-Jarvis-Key", &e.token).send_string(&json!({"team": e.team}).to_string()).unwrap();
         let v: Value = ureq::get(&format!("{}/api/state", e.base)).set("X-Jarvis-Key", &e.token).call().unwrap().into_json().unwrap();
         assert_eq!(v["teams"][0]["unread"], 0);
+    }
+
+    #[test]
+    fn read_receipts_disambiguate_replies_in_the_same_millisecond() {
+        let e = env();
+        let first = e.store.messages(&e.team, 10).unwrap().pop().unwrap();
+        let next = e.store.post_display_message(&e.team, "lead", USER, "Next reply").unwrap();
+        rusqlite::Connection::open(e.store.path()).unwrap()
+            .execute("UPDATE messages SET created_at=100 WHERE team_id=?1", [&e.team]).unwrap();
+        let receipt = |id: &str| {
+            ureq::post(&format!("{}/api/read", e.base)).set("X-Jarvis-Key", &e.token)
+                .send_string(&json!({"team":e.team,"through":id}).to_string()).unwrap();
+            let state: Value = ureq::get(&format!("{}/api/state", e.base))
+                .set("X-Jarvis-Key", &e.token).call().unwrap().into_json().unwrap();
+            state["teams"][0]["unread"].as_u64().unwrap()
+        };
+        assert_eq!(receipt(&first.id), 1);
+        assert_eq!(receipt(&next.id), 0);
+        assert_eq!(receipt(&first.id), 0);
+    }
+
+    #[test]
+    fn read_receipts_stop_at_the_last_rendered_message_and_do_not_move_backwards() {
+        let e = env();
+        let first = e.store.messages(&e.team, 10).unwrap().pop().unwrap();
+        let later = e.store.post_display_message(&e.team, "lead", USER, "Next reply").unwrap();
+        let internal = e.store.post_display_message(&e.team, "lead", "coder", "Private").unwrap();
+        let key = format!("seen_user:{}", e.team);
+        let db = rusqlite::Connection::open(e.store.path()).unwrap();
+        for (msg, time) in [(&first.id, 1000), (&later.id, 2000), (&internal.id, 3000)] {
+            db.execute("UPDATE messages SET created_at=?1 WHERE id=?2",
+                rusqlite::params![time, msg]).unwrap();
+        }
+        let receipt = |id: &str| code(ureq::post(&format!("{}/api/read", e.base))
+            .set("X-Jarvis-Key", &e.token)
+            .send_string(&json!({"team":e.team,"through":id}).to_string()));
+        assert_eq!(receipt(&first.id), 200);
+        assert_eq!(e.store.get_meta(&key).as_deref(), Some("1000"), "unseen reply was cleared");
+        for bad in ["missing", "", &internal.id] {
+            assert_ne!(receipt(bad), 200);
+            assert_eq!(e.store.get_meta(&key).as_deref(), Some("1000"));
+        }
+        assert_eq!(receipt(&later.id), 200);
+        assert_eq!(receipt(&first.id), 200);
+        assert_eq!(e.store.get_meta(&key).as_deref(), Some("2000"));
     }
 
     #[test]

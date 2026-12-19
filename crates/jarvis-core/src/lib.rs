@@ -31,6 +31,7 @@ pub mod quick;
 pub mod quota;
 pub mod migrate;
 pub mod readiness;
+pub mod receipts;
 mod priority;
 pub mod resources;
 pub mod router;

@@ -92,7 +92,7 @@ pub enum ToastKind {
 #[derive(Clone)]
 pub enum UndoAction {
     MoveTask { task_id: String, prev: TaskStatus },
-    MarkRead { team_id: String, prev_seen: i64 },
+    MarkRead(jarvis_core::receipts::Change),
 }
 
 pub struct Toast {
@@ -680,40 +680,32 @@ impl JarvisApp {
         }
     }
 
-    fn seen_key(team_id: &str) -> String {
-        format!("seen_user:{team_id}")
-    }
-
-    /// Messages agents sent to you that you have not looked at yet.
     pub fn unread_for_user(&self, team_id: &str) -> Vec<&Message> {
-        self.snap
-            .team(team_id)
-            .map(|t| t.messages.iter().filter(|m| m.to == USER && m.from != USER && m.created_at > t.seen_user).collect())
-            .unwrap_or_default()
+        self.snap.team(team_id).map(|t| t.seen_user.unread(&t.messages)).unwrap_or_default()
     }
 
     pub fn mark_read(&mut self, team_id: &str) {
-        let Some(team) = self.snap.assistant.iter_mut().chain(self.snap.teams.iter_mut())
-            .find(|t| t.id() == team_id) else { return };
-        let Some(newest) = team.messages.iter().rev().find(|m| m.to == USER) else { return };
-        if newest.created_at <= team.seen_user { return; }
-        match self.store.try_set_meta(&Self::seen_key(team_id), &newest.created_at.to_string()) {
-            Ok(true) => team.seen_user = newest.created_at,
-            Ok(false) => {} // Busy writer. Retry while the chat is still visible.
-            Err(e) => self.toast_err(format!("Läskvittot kunde inte sparas. {e:#}")),
-        }
+        self.record_read(team_id, false);
     }
 
     pub fn mark_read_with_undo(&mut self, team_id: &str) {
-        let key = Self::seen_key(team_id);
-        let prev_seen = self.store.get_meta(&key).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
-        let newest = self.snap.team(team_id).and_then(|t| t.messages.iter().filter(|m| m.to == USER).map(|m| m.created_at).max());
-        if let Some(n) = newest {
-            if prev_seen < n {
-                let _ = self.store.set_meta(&key, &n.to_string());
-                self.dirty = true;
-                self.toast_undo("Markerad som läst", UndoAction::MarkRead { team_id: team_id.to_string(), prev_seen });
+        self.record_read(team_id, true);
+    }
+
+    fn record_read(&mut self, team_id: &str, with_undo: bool) {
+        let Some(team) = self.snap.assistant.iter_mut().chain(self.snap.teams.iter_mut())
+            .find(|t| t.id() == team_id) else { return };
+        let Some(newest) = team.seen_user.unread(&team.messages).last().copied() else { return };
+        match jarvis_core::receipts::Receipt::try_advance(&self.store, team_id, &newest.id) {
+            Ok(Some(change)) => {
+                team.seen_user = change.current.clone();
+                if with_undo && change.advanced() {
+                    self.toast_undo("Markerad som läst", UndoAction::MarkRead(change));
+                }
             }
+            Ok(None) if with_undo => self.toast_err("Databasen är upptagen. Försök igen."),
+            Ok(None) => {} // Retry while the chat is visible.
+            Err(e) => self.toast_err(format!("Läskvittot kunde inte sparas. {e:#}")),
         }
     }
 
@@ -751,10 +743,10 @@ impl JarvisApp {
                     self.toast("Ångrat");
                 }
             }
-            UndoAction::MarkRead { team_id, prev_seen } => {
-                let _ = self.store.set_meta(&Self::seen_key(&team_id), &prev_seen.to_string());
-                self.dirty = true;
-                self.toast("Ångrat");
+            UndoAction::MarkRead(change) => {
+                if self.act(change.undo(&self.store)).is_some() {
+                    self.toast("Ångrat");
+                }
             }
         }
     }
@@ -1100,6 +1092,33 @@ impl eframe::App for JarvisApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_read_receipt_cannot_rewind_another_device_or_undo_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+        let mut app = JarvisApp::headless(&egui::Context::default(), dir.path().into(), sup).unwrap();
+        jarvis_core::assistant::ensure(&mut app.store, dir.path()).unwrap();
+        let id = jarvis_core::assistant::ID;
+        let s = Store::open(&db).unwrap();
+        let old = s.post_display_message(id, "lead", USER, "Visible on desktop").unwrap();
+        let key = format!("seen_user:{id}");
+        s.set_meta(&key, "0").unwrap();
+        app.refresh();
+        let future = (old.created_at + 1000).to_string();
+        s.set_meta(&key, &future).unwrap();
+        app.mark_read(id);
+        assert_eq!(s.get_meta(&key), Some(future.clone()), "stale snapshot undid a receipt from the phone");
+
+        s.set_meta(&key, "0").unwrap();
+        app.refresh();
+        app.mark_read_with_undo(id);
+        let undo = app.toasts.last_mut().unwrap().undo.take().unwrap();
+        s.set_meta(&key, &future).unwrap();
+        app.run_undo(undo);
+        assert_eq!(s.get_meta(&key), Some(future), "undo cleared a newer receipt from the phone");
+    }
 
     #[test]
     fn reopening_anton_respects_the_builders_stop_and_global_pause() {

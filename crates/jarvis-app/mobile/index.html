@@ -819,7 +819,7 @@ document.addEventListener('click', e => {
     case 'attach': attachTarget = d.box; $('#filepick').click(); break;
     case 'rm-file': if (attached[d.box]) { attached[d.box].splice(Number(d.idx), 1); render(); } break;
     case 'goal': if (teamId && teamId !== 'jarvis') { view='goal'; render(); pollTeam(); } break;
-    case 'goal-back': view='chat'; render(); break;
+    case 'goal-back': view='chat'; render(); markOpenChatRead(); break;
     case 'graph': if (teamId && teamId !== 'jarvis') { view = 'graph'; render(); pollTeam(); scrollTo(0,0); } break;
     case 'agent': agentName = d.name || agentName; view = 'agent'; render(); scrollTo(0,0); break;
     case 'zin': setZoom(gzoom * 1.25); break;
@@ -872,12 +872,29 @@ async function stopWork(id) {
   await poll(); await pollTeam();
 }
 
-// Messages that arrive while a chat is open are read; no act() here, it would poll again.
+// The list and the detail request are independent. Send only the id of a
+// displayed reply, never "everything currently in this team on Windows".
+const readThrough = new Map();
 function markOpenChatRead() {
-  if (view !== 'chat' || !teamId || (teamId !== 'jarvis' && T?.id !== teamId)) return;
+  if (document.hidden || view !== 'chat' || !teamId || (teamId !== 'jarvis' && T?.id !== teamId)) return;
+  const thread = $('#thread');
+  if (!thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight > 2) return;
   const id = teamId === 'jarvis' ? S.jarvis_team : teamId;
-  const t = S.teams.find(x => x.id === id);
-  if (t && t.unread) { t.unread = 0; api('/api/read', {team: id}).catch(() => {}); }
+  const list = teamId === 'jarvis' ? S.jarvis : T.messages;
+  const reply = list.findLast(m => m.to === 'user' && m.from !== 'user');
+  if (!id || !reply?.id || readThrough.get(id) === reply.id) return;
+  const row = $('#thread .msg[data-id="' + CSS.escape(reply.id) + '"]');
+  if (!row) return;
+  const frame = thread.getBoundingClientRect?.(), box = row.getBoundingClientRect?.();
+  if (frame && box && (box.bottom <= frame.top || box.top >= frame.bottom)) return;
+  readThrough.set(id, reply.id);
+  api('/api/read', {team:id, through:reply.id}).catch(error => {
+    if (readThrough.get(id) === reply.id) {
+      // Keep the server badge. Retry on the next visible poll.
+      readThrough.delete(id);
+      if (view === 'chat' && !document.hidden && $('#thread') === thread) toast(error.message, true);
+    }
+  });
 }
 
 async function openChat(id) {
@@ -886,7 +903,7 @@ async function openChat(id) {
   teamApplied = teamSent; // Invalidate the previous visit, including A → B → A.
   view = 'chat'; teamId = id; T = null; gzoom = 1; agentName = null; render();
   if (id !== 'jarvis') await pollTeam();
-  else if (S.jarvis_team) await act('read', {team: S.jarvis_team}, false);
+  else markOpenChatRead();
 }
 
 // Updating the text around an editor must not disconnect it. Re-focusing a
@@ -965,6 +982,7 @@ function render() {
   document.querySelectorAll('textarea').forEach(grow);
   const nt = $('#thread');
   if (nt) {
+    nt.onscroll = markOpenChatRead;
     nt.scrollTop = atBottom ? nt.scrollHeight : keep;
     if (anchor) {
       const row = rows().find(item => item.dataset.id === anchor.dataset.id);
@@ -993,8 +1011,8 @@ async function poll() {
     const newest = S.jarvis.filter(m => m.from !== 'user').at(-1);
     if (newest) { if (firstLoad) lastSpoken = newest.at; else if (newest.at > lastSpoken) { lastSpoken = newest.at; if (speakOn || convOn) say(newest.text); } }
     firstLoad = false;
-    markOpenChatRead();
     render();
+    markOpenChatRead();
   } catch (e) {
     if (request < stateApplied) return;
     stateApplied = request;
@@ -1008,11 +1026,10 @@ async function pollTeam() {
     const next = await api('/api/team?id=' + encodeURIComponent(id));
     if (id !== teamId || request <= teamApplied) return;
     if (next.id !== id) throw new Error(word('The server returned an unexpected response.'));
-    const first = !T;
     teamApplied = request;
     T = next;
     render();
-    if (first && view === 'chat') await act('read', {team: id}, false);
+    markOpenChatRead();
   } catch (e) {
     if (id === teamId && request >= teamApplied && !T) toast(e.message, true);
   }
