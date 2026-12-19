@@ -13,6 +13,7 @@ pub struct WelcomeState {
     /// When Anton was last closed (ms), if ever.
     pub since: Option<i64>,
     pub leaving: Option<Instant>,
+    pub(crate) delivered: bool,
     /// Picks today's greeting.
     pub seed: u64,
     name: std::cell::OnceCell<String>,
@@ -21,7 +22,7 @@ pub struct WelcomeState {
 impl WelcomeState {
     pub fn new(since: Option<i64>) -> Self {
         let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        WelcomeState { started: Instant::now(), since, leaving: None, seed, name: Default::default() }
+        WelcomeState { started: Instant::now(), since, leaving: None, delivered: false, seed, name: Default::default() }
     }
 }
 
@@ -349,7 +350,7 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
         let mut draft = std::mem::take(&mut app.idea);
         let voice = app.prefs.voice_input;
         if let Some(message) = crate::conv::composer(app, ui, "home", &mut draft, words.text("Write to Anton…"), None, voice, None) {
-            if leaving.is_none() && app.build_idea_with_files(&message.text, &message.files) {
+            if leaving.is_none() && app.submit_composer(ui.ctx(), "home", &draft, message, None) {
                 crate::conv::clear(app, ui, "home", &mut draft);
                 sent = true;
             }
@@ -449,7 +450,7 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
     let key = !editing && ui.ctx().memory(|m| m.focused().is_none()) && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
     let _ = &resp;
     let st = app.welcome.as_mut().unwrap();
-    if st.leaving.is_none() && (sent || chat || bresp.clicked() || key) {
+    if st.leaving.is_none() && (sent || st.delivered || chat || bresp.clicked() || key) {
         st.leaving = Some(Instant::now());
         if let Some(ms) = notes_at {
             let _ = app.store.set_meta("patch_seen", &ms.to_string());

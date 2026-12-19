@@ -94,6 +94,7 @@ impl JarvisApp {
     }
 
     fn request_stop(&mut self, team: &str, request: Request) {
+        self.outbox.cancel(Some(team));
         if let Some(pending) = self.stops.pending.get_mut(team) {
             pending.extend(request);
             return;

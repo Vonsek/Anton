@@ -195,7 +195,7 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
             let mut draft = std::mem::take(&mut app.idea);
             let voice = app.prefs.voice_input;
             if let Some(sent) = crate::conv::composer(app, ui, "home", &mut draft, words.text("Write to Anton…"), None, voice, None) {
-                if app.build_idea_with_files(&sent.text, &sent.files) {
+                if app.submit_composer(ui.ctx(), "home", &draft, sent, None) {
                     crate::conv::clear(app, ui, "home", &mut draft);
                 }
             }

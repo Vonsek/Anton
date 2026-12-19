@@ -7,10 +7,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    // Only the desktop delivery worker may wait for a competing writer.
+    // Other interactive callers must return immediately with their draft.
+    delivery_cancelled: Option<Arc<AtomicBool>>,
 }
 
 /// Every connection waits this long for another connection's write.
@@ -514,7 +518,7 @@ impl Store {
             .with_context(|| format!("Kan inte öppna databasen {}", path.display()))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let schema_guard = crate::migration::prepare(&conn, path, BUSY_DEADLINE)?;
-        let store = Store { conn, path: path.to_path_buf() };
+        let store = Store { conn, path: path.to_path_buf(), delivery_cancelled: None };
         store.retry_write(|| {
             // Most opens find WAL already on; asking for it again wants a lock we do not need.
             let mode: String = store.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap_or_default();
@@ -536,12 +540,28 @@ impl Store {
         Ok(store)
     }
 
+    /// A background send uses an initialized profile. Never recreate, migrate
+    /// or change the journal of a profile while the window is closing.
+    pub fn open_delivery(path: &Path, cancelled: Arc<AtomicBool>) -> Result<Store> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_secs(3))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Store { conn, path: path.to_owned(), delivery_cancelled: Some(cancelled) })
+    }
+
+    pub(crate) fn check_delivery(&self) -> Result<()> {
+        if self.delivery_cancelled.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            bail!("Meddelandet avbröts.");
+        }
+        Ok(())
+    }
+
     /// Open an existing profile without schema work or write permissions.
     /// Background observers can use a short timeout and retain the last good view.
     pub fn open_reader(path: &Path, timeout: Duration) -> Result<Store> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(timeout)?;
-        Ok(Store { conn, path: path.to_owned() })
+        Ok(Store { conn, path: path.to_owned(), delivery_cancelled: None })
     }
 
     /// Keep a full display refresh on one committed version, even if a model
@@ -560,7 +580,7 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
-        let store = Store { conn, path: PathBuf::from(":memory:") };
+        let store = Store { conn, path: PathBuf::from(":memory:"), delivery_cancelled: None };
         store.migrate()?;
         Ok(store)
     }
@@ -706,6 +726,15 @@ impl Store {
 
     /// Short interactive operations must commit as a unit or leave the draft intact.
     pub(crate) fn try_interactive_write<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.delivery_cancelled.is_some() {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn, rusqlite::TransactionBehavior::Immediate,
+            )?;
+            self.check_delivery()?;
+            let result = write()?;
+            tx.commit()?;
+            return Ok(result);
+        }
         self.try_write_now(write)?.ok_or_else(|| anyhow!("Databasen är upptagen. Ändringen sparades inte. Försök igen."))
     }
 
@@ -1627,7 +1656,13 @@ impl Store {
 
     /// The composer keeps its draft until the message and its inbox rows are committed.
     pub fn send_owner_message(&mut self, team_id: &str, to: &str, text: &str) -> Result<Message> {
-        match self.send_message_for(team_id,USER,to,text,Duration::ZERO) {
+        self.check_delivery()?;
+        let wait = if self.delivery_cancelled.is_some() {
+            Duration::from_secs(3)
+        } else {
+            Duration::ZERO
+        };
+        match self.send_message_for(team_id, USER, to, text, wait) {
             Err(e) if is_busy_anyhow(&e) => bail!("Databasen är upptagen. Meddelandet skickades inte. Försök igen."),
             result => result,
         }
@@ -1676,6 +1711,7 @@ impl Store {
                 created_at: now_ms(),
             };
             let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
+            self.check_delivery()?;
             tx.execute(
                 "INSERT INTO messages(id,team_id,sender,recipient,text,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![msg.id, msg.team_id, msg.from, msg.to, msg.text, msg.created_at],

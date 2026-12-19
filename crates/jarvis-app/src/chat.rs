@@ -143,7 +143,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
             let voice = app.prefs.voice_input;
             let mut draft = std::mem::take(&mut app.ui_for(&id).draft);
             if let Some(sent) = crate::conv::composer(app, ui, &key, &mut draft, words.text("Write a message"), Some(words.text("Lead")), voice, Some(id.as_str())) {
-                if app.send_with_files(&id, lead, &sent.text, &sent.files) {
+                if app.submit_composer(ui.ctx(), &key, &draft, sent, Some((&id, lead))) {
                     app.reading.latest();
                     crate::conv::clear(app, ui, &key, &mut draft);
                     app.ui_for(&id).conversation = lead.to_string();

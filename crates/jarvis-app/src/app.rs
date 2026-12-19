@@ -1,5 +1,6 @@
 //! Application state, routing and every user action.
 
+mod outbox;
 mod stops;
 #[cfg(test)]
 mod delivery_tests;
@@ -213,6 +214,7 @@ pub struct JarvisApp {
     check_updates: bool,
     reader: Option<crate::snapshot_reader::SnapshotReader>,
     stops: stops::Stops,
+    outbox: outbox::Outbox,
     /// Ljust, mörkt or as Windows (Inställningar › Allmänt). Saved with the layout.
     pub theme: crate::theme::ThemeChoice,
     /// Files waiting to go with the next message, per composer.
@@ -273,6 +275,7 @@ impl JarvisApp {
             check_updates: true,
             reader: None,
             stops: Default::default(),
+            outbox: Default::default(),
             theme: persisted.theme,
             attachments: HashMap::new(),
             search: String::new(),
@@ -388,6 +391,7 @@ impl JarvisApp {
             check_updates: false,
             reader: None,
             stops: Default::default(),
+            outbox: Default::default(),
             theme: crate::theme::ThemeChoice::Light,
             attachments: HashMap::new(),
             search: String::new(),
@@ -525,6 +529,7 @@ impl JarvisApp {
 
     fn maybe_refresh(&mut self) {
         self.poll_stops();
+        self.poll_outbox();
         if let Some((at, retry)) = self.pending_checkpoint {
             if Instant::now() >= retry {
                 self.record_checkpoint(at);
@@ -1066,6 +1071,7 @@ impl eframe::App for JarvisApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.record_checkpoint(now_ms());
+        self.outbox.cancel(None);
         self.reader.take();
         // Let the last queued task transitions and profile readers close.
         self.sup.stop_all_and_wait(Duration::from_millis(750));

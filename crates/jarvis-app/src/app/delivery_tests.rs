@@ -32,6 +32,83 @@ impl Conversation {
             .build_ui_state(|ui, app: &mut JarvisApp| app.frame(ui), app);
         Self { window, directory }
     }
+
+    fn send(&mut self, welcome: bool) -> Duration {
+        let h = &mut self.window;
+        h.state_mut().idea = "Vad är klockan?".into();
+        if welcome {
+            let mut start = crate::welcome::WelcomeState::new(None);
+            start.started = Instant::now() - Duration::from_secs(3);
+            h.state_mut().welcome = Some(start);
+        }
+        h.run_steps(6);
+        let writer = rusqlite::Connection::open(self.directory.path().join("jarvis.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let blocker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(750));
+            writer.execute_batch("ROLLBACK").unwrap();
+        });
+        let start = Instant::now();
+        h.get_by_label("Send \u{E396}").click();
+        h.run_steps(3);
+        let elapsed = start.elapsed();
+        println!("Send and three frames under a 750ms writer (welcome={welcome}): {elapsed:?}");
+        let draft = h.state().idea.clone();
+        let leaving = h.state().welcome.as_ref().and_then(|w| w.leaving);
+        if !welcome {
+            h.state_mut().idea = "Another draft".into();
+        }
+        blocker.join().unwrap();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "send waited for the writer: {elapsed:?}"
+        );
+        assert_eq!(
+            draft, "Vad är klockan?",
+            "draft disappeared before delivery"
+        );
+        assert!(leaving.is_none(), "welcome closed before delivery");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            h.run_steps(2);
+            if h.state().store.messages(assistant::ID, 10).unwrap().len() >= 2
+                && (!welcome || h.state().idea.is_empty())
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.run_steps(4);
+        let messages = h.state().store.messages(assistant::ID, 10).unwrap();
+        assert_eq!(messages.len(), 2, "one local answer and one request");
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m.from == USER && m.text == "Vad är klockan?")
+                .count(),
+            1
+        );
+        assert_eq!(h.state().idea, if welcome { "" } else { "Another draft" });
+        assert!(!h.state().sup.is_launched(assistant::ID));
+        if welcome {
+            assert!(h
+                .state()
+                .welcome
+                .as_ref()
+                .is_none_or(|w| w.leaving.is_some()));
+        }
+        elapsed
+    }
+}
+
+#[test]
+fn desktop_delivery_never_blocks_chat_or_discards_a_new_draft() {
+    Conversation::new(false).send(false);
+}
+
+#[test]
+fn desktop_delivery_waits_for_confirmation_before_leaving_welcome() {
+    Conversation::new(true).send(true);
 }
 
 #[test]
@@ -69,5 +146,115 @@ fn desktop_delivery_keeps_all_picks_and_no_partial_copy_when_a_file_disappears()
     assert!(
         !uploads.exists() || std::fs::read_dir(uploads).unwrap().next().is_none(),
         "orphaned copy"
+    );
+}
+
+impl Conversation {
+    fn open_project(&mut self) -> String {
+        let project = Team {
+            id: new_id(),
+            name: "Fjord".into(),
+            description: String::new(),
+            project_path: self.directory.path().display().to_string(),
+            permission_mode: PermissionMode::Ask,
+            isolate_plugins: false,
+            created_at: now_ms(),
+        };
+        let lead = Member::new(&project.id, "Riley", true);
+        let app = self.window.state_mut();
+        app.store.create_team(&project, &[lead]).unwrap();
+        app.refresh();
+        app.go(Route::Team(project.id.clone()));
+        self.window.run_steps(12);
+        project.id
+    }
+}
+
+#[test]
+fn desktop_delivery_while_switching_projects_keeps_the_next_draft_and_sends_only_once() {
+    let mut chat = Conversation::new(false);
+    let id = chat.open_project();
+    let key = format!("team-{id}");
+    let h = &mut chat.window;
+    let first = chat.directory.path().join("first.txt");
+    let later = chat.directory.path().join("later.txt");
+    std::fs::write(&first, b"example").unwrap();
+    std::fs::write(&later, b"next").unwrap();
+    h.state_mut().ui_for(&id).draft = "Review the file".into();
+    h.state_mut().attachments.insert(key.clone(), vec![first]);
+    h.run_steps(4);
+    let writer = rusqlite::Connection::open(chat.directory.path().join("jarvis.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    h.get_by_label("Send \u{E396}").click();
+    h.run_steps(4);
+    assert!(h.state().sending(&key));
+    assert!(h.query_by_label("Send \u{E396}").is_none());
+    h.state_mut().ui_for(&id).draft = "Next draft".into();
+    h.state_mut()
+        .attachments
+        .get_mut(&key)
+        .unwrap()
+        .push(later.clone());
+    h.state_mut().go(Route::Home);
+    h.state_mut().idea = "Personal".into();
+    writer.execute_batch("ROLLBACK").unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while h.state().sending(&key) {
+        assert!(Instant::now() < until, "background send never returned");
+        h.run_steps(2);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(h.state().route, Route::Home);
+    assert_eq!(h.state().idea, "Personal");
+    assert_eq!(h.state_mut().ui_for(&id).draft, "Next draft");
+    assert_eq!(h.state().attachments[&key], [later]);
+    let messages = h.state().store.messages(&id, 10).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].to, "Riley");
+    assert!(messages[0].text.contains("first.txt"));
+    assert!(!messages[0].text.contains("later.txt"));
+    let lead = h.state().store.lead(&id).unwrap();
+    assert_eq!(h.state().store.pending_inbox(&lead.id).unwrap().len(), 1);
+}
+
+#[test]
+fn desktop_delivery_cancelled_while_waiting_does_not_send_or_leave_an_orphan() {
+    let mut chat = Conversation::new(false);
+    let id = chat.open_project();
+    let key = format!("team-{id}");
+    let source = chat.directory.path().join("private.txt");
+    std::fs::write(&source, b"example").unwrap();
+    let uploads = jarvis_core::uploads::uploads_dir(chat.directory.path(), &id);
+    let h = &mut chat.window;
+    h.state_mut().ui_for(&id).draft = "Wait".into();
+    h.state_mut()
+        .attachments
+        .insert(key.clone(), vec![source.clone()]);
+    h.run_steps(3);
+    let writer = rusqlite::Connection::open(chat.directory.path().join("jarvis.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    h.get_by_label("Send \u{E396}").click();
+    h.run_steps(3);
+    let until = Instant::now() + Duration::from_secs(2);
+    while !uploads.exists() || std::fs::read_dir(&uploads).unwrap().next().is_none() {
+        assert!(Instant::now() < until, "copy did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.state_mut().stop(&id);
+    writer.execute_batch("ROLLBACK").unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while h.state().sending(&key) {
+        assert!(Instant::now() < until, "cancel never completed");
+        h.run_steps(2);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.state().sup.stop_all_and_wait(Duration::from_secs(3));
+    assert!(h.state().store.messages(&id, 10).unwrap().is_empty());
+    assert_eq!(h.state_mut().ui_for(&id).draft, "Wait");
+    assert_eq!(h.state().attachments[&key], [source.clone()]);
+    assert_eq!(std::fs::read(source).unwrap(), b"example");
+    assert!(
+        std::fs::read_dir(uploads).unwrap().next().is_none(),
+        "cancel left an orphan"
     );
 }

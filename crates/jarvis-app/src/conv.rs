@@ -128,11 +128,27 @@ struct Selection {
     saved: Option<String>,
 }
 
+pub(crate) fn set_delivery_pending(ctx: &egui::Context, key: &str, pending: bool) {
+    let id = egui::Id::unique(("composer", key)).with("sending");
+    ctx.data_mut(|d| {
+        if pending { d.insert_temp(id, true); } else { d.remove::<bool>(id); }
+    });
+}
+
+pub(crate) fn clear_selection(ctx: &egui::Context, key: &str) {
+    let id = egui::Id::unique(("composer", key)).with("selection");
+    ctx.data_mut(|d| {
+        d.remove::<Selection>(id);
+        d.remove::<bool>(id.with("new"));
+    });
+}
+
 fn select_message(ui: &mut egui::Ui, key: &str, m: &Message, name: &str, words: Words) {
     let edit = m.from == USER;
     let label = if edit { words.text("Edit") } else { words.text("Reply") };
     let button = egui::Button::new(RichText::new(label).size(12.).color(pal().ink2)).frame(false);
-    if ui.add(button).clicked() {
+    let sending = ui.data(|d| d.get_temp::<bool>(egui::Id::unique(("composer", key)).with("sending")).unwrap_or(false));
+    if ui.add_enabled(!sending, button).clicked() {
         let id = egui::Id::unique(("composer",key)).with("selection");
         let body = jarvis_core::quick::strip_marker(&m.text).unwrap_or(&m.text);
         let sample: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect();
@@ -319,6 +335,7 @@ pub fn composer(
     let words = Words::new(&app.prefs.ui_language);
     let field_id = egui::Id::unique(("composer", key));
     let id = field_id.with("selection");
+    let sending = app.sending(key);
     let mut selection = ui.data(|d| d.get_temp::<Selection>(id));
     if let Some(sel) = &mut selection {
         if ui.data_mut(|d| d.remove_temp::<bool>(id.with("new"))).unwrap_or(false) {
@@ -330,7 +347,7 @@ pub fn composer(
             focus(ui.ctx(),key);
         }
         let cancel = ui.horizontal(|ui| {
-            let cancel = ui.add(ghost(words.text("Cancel"))).clicked();
+            let cancel = ui.add_enabled(!sending, ghost(words.text("Cancel"))).clicked();
             let caption = if sel.saved.is_some() {
                 words.text("Editing only changes the history").to_owned()
             } else { format!("{} · {}",words.text("Reply"),sel.quote) };
@@ -377,7 +394,7 @@ pub fn composer(
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new(format!("\u{E39A} {name}")).size(12.0).color(pal().ink)).on_hover_text(f.display().to_string());
-                                if ui.add(egui::Button::new(RichText::new("\u{E4F6}").size(12.0).color(pal().ink2)).frame(false)).on_hover_text(words.text("Remove attachment")).clicked() {
+                                if ui.add_enabled(!app.file_in_flight(key, f), egui::Button::new(RichText::new("\u{E4F6}").size(12.0).color(pal().ink2)).frame(false)).on_hover_text(words.text("Remove attachment")).clicked() {
                                     remove = Some(i);
                                 }
                             });
@@ -422,6 +439,10 @@ pub fn composer(
                 }
                 if voice { mic_button(app,ui,voice_team); }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if sending {
+                        ui.add(egui::Spinner::new().size(22.0)).on_hover_text(words.text("Sending…"));
+                        return;
+                    }
                     let can = !draft.trim().is_empty() || !files.is_empty();
                     let ready = motion::ease_out(motion::hover(ui.ctx(), field_id.with("ready"), can));
                     let button = egui::Button::new("")
@@ -445,7 +466,7 @@ pub fn composer(
                 });
             });
         });
-    if send && (!draft.trim().is_empty() || !files.is_empty()) {
+    if !sending && send && (!draft.trim().is_empty() || !files.is_empty()) {
         let mut text = draft.trim().to_string();
         if let Some(sel) = selection {
             if let Some(saved) = sel.saved {
@@ -466,7 +487,7 @@ pub fn composer(
 /// After a message went out: empty the field and the attachments, keep the focus.
 pub fn clear(app: &mut JarvisApp, ui: &egui::Ui, key: &str, draft: &mut String) {
     draft.clear();
-    ui.data_mut(|d| d.remove::<Selection>(egui::Id::unique(("composer",key)).with("selection")));
+    clear_selection(ui.ctx(), key);
     app.attachments.remove(key);
     ui.ctx().memory_mut(|m| m.request_focus(egui::Id::unique(("composer", key))));
 }

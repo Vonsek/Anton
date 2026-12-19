@@ -171,7 +171,9 @@ pub fn send(
     text: &str,
     files: &[PathBuf],
 ) -> Result<Option<String>> {
+    store.check_delivery()?;
     ensure(store, data_dir)?;
+    store.check_delivery()?;
     if files.is_empty() {
         if let Some(reply) = crate::roadmap::watch::handle(store, text)? {
             sup.signal_work();
