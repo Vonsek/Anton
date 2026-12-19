@@ -1352,6 +1352,91 @@ mod tests {
     }
 
     #[test]
+    fn phone_delivery_and_desktop_follow_one_private_handoff_after_a_long_stop() {
+        use jarvis_core::{adaptive, assistant, delegation, mcp};
+        let e = env_with_resolver(Arc::new(|_| Some(jarvis_core::providers::CliCommand::plain("fixture"))));
+        let send = || {
+            let ticket = format!("{:032x}", 781);
+            let request = json!({"team":"jarvis", "text":"Build the calendar view"});
+            code(ureq::post(&format!("{}/api/say", e.base))
+                .set("X-Jarvis-Key", &e.token).set("Idempotency-Key", &ticket)
+                .send_string(&request.to_string()))
+        };
+        let get = |path: &str| ureq::get(&format!("{}{path}",e.base))
+            .set("X-Jarvis-Key", &e.token).call().unwrap().into_json::<Value>().unwrap();
+        let db = e.store.path().to_owned();
+        let ctx = |team: &str, member: &str| mcp::McpContext {
+            db: db.clone(),team_id: team.into(),member:member.into(),approval_timeout:std::time::Duration::ZERO,
+        };
+        let direct = ctx(assistant::ID, assistant::NAME);
+        assert_eq!(send(), 200);
+        assert_eq!(send(), 200);
+        let mut desktop = Store::open(&db).unwrap();
+        let me = desktop.member_by_name(assistant::ID,assistant::NAME).unwrap().unwrap();
+        let owner = desktop.pending_inbox(&me.id).unwrap();
+        assert_eq!(owner.len(),1);
+        desktop.mark_delivered(&me.id,&[owner[0].id.clone()]).unwrap();
+        // Exercise the real tool boundary. Only model choices and the final wording are fixtures.
+        let job = json!({"team":"Calendar","roles":["developer"],"text":"Implement the calendar filter"});
+        let first = mcp::call_tool(&direct, &mut desktop, "start_team", &job);
+        assert_eq!(first["isError"],false,"{first}");
+        let project = desktop.team_by_name("Calendar").unwrap().unwrap();
+        assert_eq!(desktop.members(&project.id).unwrap().len(),3);
+        let lead = desktop.lead(&project.id).unwrap();
+        assert_eq!(lead.provider, Provider::Antigravity);
+        let dev = desktop.member_by_name(&project.id,"developer").unwrap().unwrap();
+        assert_eq!(dev.model,adaptive::FLASH);
+        assert_eq!(desktop.member_by_name(&project.id,"reviewer").unwrap().unwrap().provider,lead.provider);
+        let pending = desktop.pending_inbox(&lead.id).unwrap();
+        assert_eq!(pending.len(),1);
+        let id = pending[0].id.clone();
+        let stop = ureq::post(&format!("{}/api/stop",e.base)).set("X-Jarvis-Key",&e.token)
+            .send_string(&json!({"team":project.id}).to_string());
+        assert_eq!(code(stop),200);
+        assert!(delegation::is_owner_stopped(&desktop,&project.id));
+        drop(desktop);
+        // A budget or owner pause may last far longer than the ordinary dedupe window.
+        let db_writer = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(db_writer.execute("UPDATE org_routed_requests SET created_at=1 WHERE message_id=?1",[&id]).unwrap(),1);
+        drop(db_writer);
+        let mut desktop = Store::open(&db).unwrap();
+        let second = mcp::call_tool(&direct, &mut desktop, "start_team", &job);
+        assert_eq!(second["isError"],false,"{second}");
+        assert_eq!(desktop.pending_inbox(&lead.id).unwrap().len(),1,"a long pause duplicated the request");
+        assert!(second.to_string().contains(&id));
+        assert!(delegation::requested_starts(&desktop).unwrap().is_empty());
+        let start = ureq::post(&format!("{}/api/start",e.base)).set("X-Jarvis-Key",&e.token)
+            .send_string(&json!({"team":project.id}).to_string());
+        assert_eq!(code(start),200);
+        desktop.mark_delivered(&lead.id,std::slice::from_ref(&id)).unwrap();
+        let leader = ctx(&project.id,&lead.name);
+        let report = json!({"request":id,"text":"Internal handoff, waiting for approval"});
+        for expected_error in [false,true] {
+            let result = mcp::call_tool(&leader, &mut desktop,"report_to_anton",&report);
+            assert_eq!(result["isError"],expected_error,"{result}");
+        }
+        let inbox = desktop.pending_inbox(&me.id).unwrap();
+        assert_eq!(inbox.len(),1);
+        assert_eq!(inbox[0].from,delegation::RESULT);
+        desktop.mark_delivered(&me.id,&[inbox[0].id.clone()]).unwrap();
+        desktop.post_display_message(assistant::ID,assistant::NAME,USER,"The filter is awaiting review.").unwrap();
+        assert_eq!(send(),200);
+        let state = get("/api/state");
+        let phone = state["jarvis"].as_array().unwrap();
+        let snap = crate::state::Snapshot::load(&desktop,&[],&[]).unwrap();
+        let view = snap.assistant.unwrap();
+        let visible = view.messages.iter().filter(|m| view.owner_message(m)).collect::<Vec<_>>();
+        assert_eq!(visible.len(),2);
+        assert_eq!(phone.len(),visible.len());
+        for (row,item) in phone.iter().zip(visible) {
+            assert_eq!(row["id"],item.id);
+            assert_eq!(row["text"],item.text);
+        }
+        assert_eq!(phone[1]["from"],assistant::NAME);
+        assert!(get("/api/search?q=Internal%20handoff")["hits"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn phone_delivery_retry_after_lost_ack_keeps_one_inbox_entry() {
         let e = env();
         let post = |id: &str, body: &Value| code(ureq::post(&format!("{}/api/say", e.base))
