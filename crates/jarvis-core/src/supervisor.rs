@@ -3176,11 +3176,6 @@ impl Supervisor {
             return Ok(StartResult::Deferred);
         }
         self.assign_child_to_job(pid);
-        if let (Some(text), Some(mut stdin)) = (inv.stdin, child.stdin.take()) {
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(text.as_bytes());
-            });
-        }
         // Atomically commit all mandatory post-spawn writes (inbox delivery + runtime + PID identity)
         // in one BEGIN IMMEDIATE transaction. If any write fails, all roll back together, the child
         // is killed and reaped, and the run reservation is closed before releasing the running slot.
@@ -3208,6 +3203,14 @@ impl Supervisor {
                 &format!("Fel efter processstart: {err:#}"),
             );
             return Err(err);
+        }
+        // A piped worker must not see an instruction whose delivery was rolled back.
+        if let (Some(text), Some(mut stdin)) = (inv.stdin, child.stdin.take()) {
+            self.spawn_worker(move || {
+                if let Err(error) = stdin.write_all(text.as_bytes()) {
+                    eprintln!("Failed to send the prompt to worker PID {pid}: {error}");
+                }
+            });
         }
         // Nonessential turn-start logging is best-effort so a log write failure never aborts a
         // freshly started child or leaves a stale PID behind.
