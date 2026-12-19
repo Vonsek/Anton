@@ -1,0 +1,170 @@
+//! End to end checks against a temporary Git repository and real offline Cargo.
+use super::*;
+use crate::{
+    model::{new_id, Member, PermissionMode, Provider, Team},
+    org::{latest_runner_test, VerificationStatus},
+};
+use std::fs;
+
+fn git(source: &Path, args: &[&str]) -> String {
+    let mut cmd = std::process::Command::new("git");
+    crate::providers::hide_window(&mut cmd);
+    let output = cmd
+        .current_dir(source)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=.git/no-hooks",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    store: Store,
+    team: Team,
+    task: Task,
+    head: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("repo");
+        fs::create_dir_all(source.join("src")).unwrap();
+        fs::write(
+            source.join("Cargo.toml"),
+            "[package]\nname='fixture'\nversion='1.0.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"fixture\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join("src/lib.rs"),
+            r#"#[test] fn check() {
+            assert!(!std::path::Path::new("../../fail").exists());
+        }"#,
+        )
+        .unwrap();
+        fs::write(source.join(".gitignore"), "ignored.rs\n").unwrap();
+        git(&source, &["init", "-b", "main"]);
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "-m", "Implement #1"]);
+        let head = git(&source, &["rev-parse", "HEAD"]);
+        let mut store = Store::open_in_memory().unwrap();
+        let team = Team {
+            id: new_id(),
+            name: "Example".into(),
+            description: String::new(),
+            project_path: source.to_str().unwrap().into(),
+            permission_mode: PermissionMode::Auto,
+            isolate_plugins: false,
+            created_at: 0,
+        };
+        let mut lead = Member::new(&team.id, "lead", true);
+        lead.prompt = crate::templates::NEON_GATE.into();
+        let mut reviewer = Member::new(&team.id, "reviewer", false);
+        reviewer.provider = Provider::Antigravity;
+        store
+            .create_team(
+                &team,
+                &[lead, reviewer, Member::new(&team.id, "developer", false)],
+            )
+            .unwrap();
+        let mut task = store
+            .create_task(&team.id, "Feature", "", Some("developer"), "lead")
+            .unwrap();
+        task.status = TaskStatus::Review;
+        store.update_task_checked(&task, "developer", false).unwrap();
+        Self {
+            dir,
+            store,
+            team,
+            task,
+            head,
+        }
+    }
+
+    fn run(&self, name: &str) -> Result<PathBuf> {
+        let snapshot = self.dir.path().join(format!("{name}-archive"));
+        archive::snapshot_source(Path::new(&self.team.project_path), &snapshot)?;
+        verify_rust(&self.store, &self.team.id, &snapshot, &self.dir.path().join(name))
+    }
+
+    fn approval(&self) -> Result<()> {
+        let mut task = self.task.clone();
+        task.status = TaskStatus::Done;
+        self.store
+            .add_comment(&task.id, "reviewer", "TEST PASS: cargo test")
+            .unwrap();
+        self.store.update_task_checked(&task, "reviewer", false)
+    }
+}
+
+#[test]
+fn cargo_evidence_tracks_only_the_reviewed_git_task_and_its_latest_verdict() {
+    let f = Fixture::new();
+    let mut other = f
+        .store
+        .create_task(&f.team.id, "Something else", "", None, "lead")
+        .unwrap();
+    other.status = TaskStatus::Review;
+    f.store.update_task_checked(&other, "developer", false).unwrap();
+    let latest = |id: &str| latest_runner_test(&f.store, &f.team.id, Some(id)).unwrap();
+    let log = f.run("first").unwrap();
+    let receipt = latest(&f.task.id).expect("no runner evidence for a real cargo test");
+    assert_eq!(receipt.status, VerificationStatus::Pass);
+    assert_eq!(receipt.commit_sha, f.head);
+    assert_eq!(receipt.branch, "main");
+    assert_eq!(receipt.artifact_path.as_deref(), log.to_str());
+    assert!(
+        receipt.commit_author.is_empty(),
+        "never attribute a Git user to a member"
+    );
+    assert!(latest(&other.id).is_none());
+    fs::write(f.dir.path().join("fail"), "").unwrap();
+    assert!(f.run("retry").is_err());
+    assert_eq!(latest(&f.task.id).unwrap().status, VerificationStatus::Fail);
+    assert!(f.approval().is_err());
+}
+
+#[test]
+fn failed_cargo_retry_invalidates_earlier_digest_before_reviewer_approval() {
+    let f = Fixture::new();
+    f.run("pass").unwrap();
+    fs::write(f.dir.path().join("fail"), "").unwrap();
+    assert!(f.run("fail-again").is_err());
+    assert!(f.approval().is_err(), "a stale pass was reused");
+    assert_eq!(f.store.task(&f.task.id).unwrap().status, TaskStatus::Review);
+}
+
+#[test]
+fn ignored_local_source_is_not_the_head_revision() {
+    let f = Fixture::new();
+    fs::write(
+        Path::new(&f.team.project_path).join("ignored.rs"),
+        "// local only",
+    )
+    .unwrap();
+    f.run("local").unwrap();
+    assert!(latest_runner_test(&f.store, &f.team.id, Some(&f.task.id))
+        .unwrap()
+        .is_none());
+    f.approval().unwrap();
+}

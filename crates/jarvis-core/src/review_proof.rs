@@ -30,8 +30,7 @@ pub(crate) fn candidate(s: &Store, t: &Task, actor: &str) -> Result<Option<Strin
         return Ok(None);
     }
     let current = s.task(&t.id)?;
-    if current.status != TaskStatus::Review
-        || !crate::adaptive::managed(&s.lead(&current.team_id)?.prompt)
+    if current.status != TaskStatus::Review || !crate::adaptive::managed(&s.lead(&current.team_id)?.prompt)
     {
         return Ok(None);
     }
@@ -47,9 +46,7 @@ pub(crate) fn candidate(s: &Store, t: &Task, actor: &str) -> Result<Option<Strin
 pub(crate) fn require(s: &Store, t: &Task, candidate: Option<&str>) -> Result<()> {
     let saved: Option<String> = s
         .conn()
-        .query_row("SELECT value FROM meta WHERE key=?1", [key(&t.id)], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT value FROM meta WHERE key=?1", [key(&t.id)], |r| r.get(0))
         .optional()?;
     if saved.is_none() && candidate.is_none() {
         return Ok(());
@@ -60,47 +57,95 @@ pub(crate) fn require(s: &Store, t: &Task, candidate: Option<&str>) -> Result<()
     Ok(())
 }
 
+mod revision;
+
 pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result<PathBuf> {
     let source = PathBuf::from(s.team(team)?.project_path);
-    let mut pending = Vec::new();
-    if crate::adaptive::managed(&s.lead(team)?.prompt) {
-        for task in s.tasks(team)? {
-            if task.status == TaskStatus::Review {
-                if let Some(round) = marker(s, &task.id)? {
-                    pending.push((task.id, round));
-                }
-            }
-        }
-    }
     let report = archive::verify_archive(snapshot)?;
     ensure!(report.ok, "Testkopian är ändrad");
-    let digest = archive::sha256_hex(&serde_json::to_vec(&report.manifest.entries)?);
-    let log = lab::verify(snapshot, run, lab::Check::Rust)?;
+    let entries = &report.manifest.entries;
+    let digest = archive::sha256_hex(&serde_json::to_vec(entries)?);
+    let mut pending = Vec::new();
+    let attempt = format!("running:{}", crate::model::new_id());
+    {
+        // Invalidate the previous digest before releasing the DB lock. A late
+        // result from an earlier attempt may not approve the current round.
+        let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
+        let managed = crate::adaptive::managed(&s.lead(team)?.prompt);
+        for task in s.tasks(team)? {
+            if task.status != TaskStatus::Review {
+                continue;
+            }
+            let round = marker(s, &task.id)?;
+            if managed && round.is_none() {
+                continue;
+            }
+            s.set_meta(&key(&task.id), &attempt)?;
+            pending.push((task, round));
+        }
+        tx.commit()?;
+    }
     if pending.is_empty() {
-        return Ok(log);
+        return lab::verify(snapshot, run, lab::Check::Rust);
+    }
+    ensure!(
+        archive::source_digest(&source)? == digest,
+        "Testkopian är inaktuell."
+    );
+    let revision = revision::Revision::clean(&source, entries)?;
+    ensure!(!run.try_exists()?, "Välj en ny mapp för testresultatet.");
+    let result = lab::verify(snapshot, run, lab::Check::Rust);
+    let log = run.join("test.log");
+    if result.is_err() && !log.is_file() {
+        return result;
     }
     ensure!(
         archive::source_digest(&source)? == digest
-            && archive::source_digest(&run.join("project"))? == digest,
+            && archive::source_digest(&run.join("project"))? == digest
+            && revision::Revision::clean(&source, entries)? == revision,
         "Källkoden ändrades under kontrollen. Kör om testerna."
     );
-    let tx =
-        rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
     ensure!(
         Path::new(&s.team(team)?.project_path) == source,
         "Projektmappen har ändrats"
     );
-    for (id, round) in pending {
-        let task = s.task(&id)?;
-        if task.status == TaskStatus::Review && marker(s, &id)?.as_ref() == Some(&round) {
-            s.set_meta(&key(&id), &format!("{round}:{digest}"))?;
-            s.add_comment(
-                &id,
-                "[lab]",
-                &format!("cargo test --workspace --locked --offline · godkänd källkopia {digest}"),
-            )?;
+    for (before, round) in pending {
+        let task = s.task(&before.id)?;
+        let current: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1 AND value=?2)",
+            rusqlite::params![key(&task.id), attempt],
+            |r| r.get(0),
+        )?;
+        if !current
+            || task.team_id != team
+            || task.status != TaskStatus::Review
+            || task.updated_at != before.updated_at
+            || marker(s, &task.id)? != round
+        {
+            continue;
         }
+        if let Some(rev) = &revision {
+            rev.record(s, &task, &log, result.is_ok())?;
+        }
+        let verdict = if result.is_ok() {
+            if let Some(round) = round {
+                s.set_meta(&key(&task.id), &format!("{round}:{digest}"))?;
+            }
+            "godkänd"
+        } else {
+            s.set_meta(&key(&task.id), "failed")?;
+            "underkänd"
+        };
+        s.add_comment(
+            &task.id,
+            "[lab]",
+            &format!("cargo test --workspace --locked --offline · {verdict} källkopia {digest}"),
+        )?;
     }
     tx.commit()?;
-    Ok(log)
+    result
 }
+
+#[cfg(test)]
+mod tests;

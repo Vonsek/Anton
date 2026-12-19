@@ -216,7 +216,7 @@ fn matched_tokens(needles: &[String], haystack: &[String]) -> usize {
     n
 }
 
-fn refers_to_number(text: &str, number: i64) -> bool {
+pub(crate) fn refers_to_number(text: &str, number: i64) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
