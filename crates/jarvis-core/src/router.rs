@@ -507,6 +507,39 @@ mod tests {
     }
 
     #[test]
+    fn neon_policy_budget_limits_model_and_effort_on_resumed_retries() {
+        use crate::supervisor::{route_turn, Budget};
+        let m = member(Provider::Antigravity, "gemini-4-neon-xhigh", Effort::XHigh);
+        let mut prefs = crate::prefs::Prefs::default();
+        for mode in [UsageMode::Balanced, UsageMode::Max] {
+            prefs.usage_mode = mode;
+            for pin in ["gemini-4-hydrogen-low", "gemini-4-neon-xhigh"] {
+                let routed = |budget| route_turn(
+                    &prefs, budget, "Product", &m, &[msg("yes")], true, Some(Tier::T3), true, Some(pin),
+                ).unwrap();
+                assert_eq!(routed(Budget::Fine), (Tier::T4, m.model.clone(), Effort::XHigh));
+                let tight = routed(Budget::Tight);
+                assert_eq!(tight, (Tier::T4, "gemini-4-neon-low".into(), Effort::Low),
+                    "an effort flag must not reverse the budget limit on {mode:?} with pin {pin}");
+            }
+        }
+    }
+
+    #[test]
+    fn neon_policy_model_badges_follow_actual_eco_turns() {
+        use crate::supervisor::{route_turn, Budget};
+        let m = member(Provider::Antigravity, "gemini-4-neon-high", Effort::High);
+        let mut prefs = crate::prefs::Prefs::default();
+        prefs.usage_mode = UsageMode::Eco;
+        let (_, actual, _) = route_turn(
+            &prefs, Budget::Fine, "Product", &m, &[msg("status?")], false, None, false, None,
+        ).unwrap();
+        assert_eq!(actual, "gemini-4-neon-low");
+        assert!(used_model_fits(m.provider, &m.model, &actual), "missing actual model: {actual}");
+        assert!(!used_model_fits(m.provider, &m.model, "gemini-4-hydrogen-low"));
+    }
+
+    #[test]
     fn routes_gemini_models_per_tier_and_never_exceeds_configured() {
         let neon = member(Provider::Antigravity, "gemini-4-neon-high", Effort::High);
         assert_eq!(route(Tier::T0, UsageMode::Balanced, &neon), (Some("gemini-4-hydrogen-low".into()), Effort::Low));
