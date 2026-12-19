@@ -429,6 +429,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phone_replies_keep_distinct_ids_for_same_second_and_text() {
+        let rows = parse_ntfy(
+            r#"{"event":"message","id":"a","time":10,"message":"again"}
+{"event":"message","id":"b","time":10,"message":"again"}
+{"event":"message","id":"a","time":10,"message":"again"}"#,
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].1, "again");
+        assert_ne!(rows[0], rows[1], "the poll discarded the only way to distinguish two taps");
+        assert_eq!(rows[0], rows[2], "the same event needs a stable identity across retries");
+    }
+
+    #[test]
+    fn phone_replies_reject_old_or_invalid_retry_buttons() {
+        for text in [
+            "retry:worker", "retry:", "retry:working:123:worker", "retry:error:123:",
+            "retry:error:-1:worker", "retry:paused:unknown:worker", "retry::123:worker",
+        ] {
+            assert!(
+                !matches!(parse_reply(text), PhoneReply::Retry(_) | PhoneReply::Say(_)),
+                "an invalid button must not run a turn or become an owner message: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn phone_replies_parse() {
         let t = "{\"event\":\"open\"}\n{\"event\":\"message\",\"time\":5,\"message\":\"allow:abc\"}\n{\"event\":\"message\",\"time\":6,\"message\":\"Bygg en ny knapp\"}\n";
         let r = parse_ntfy(t);
