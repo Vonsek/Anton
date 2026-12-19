@@ -169,3 +169,45 @@ class UsageLabels(unittest.TestCase):
         for key in ("Could not create the account folder.", "Could not save the account."):
             self.assertIn(key, labels)
         self.assertLess(module.index("create_dir_all("), module.index("store.add_account("))
+
+    def test_api_key_controls_explain_consent_without_unmasking_values(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        page = source.split("fn keys(", 1)[1].split("fn migrate(", 1)[0]
+        labels = self.labels(page)
+        for key in ("Add key", "Remove key", "Remove {key}?", "Share with agents",
+                    "Share this key with agents when they run", "Add API key", "Key name",
+                    "Value", "Save encrypted", "Cancel", "Key saved and encrypted."):
+            self.assertIn(key, labels)
+        self.assertIn("&k.masked", page)
+        self.assertIn("singleline(&mut value).password(true)", page)
+        self.assertIn("attach_secret(resp, &mut value)", page)
+        self.assertIn("set_secret_share(&k.id, share)", page)
+        self.assertIn("jarvis_core::secrets::seal(value.trim())", page)
+        self.assertIn("jarvis_core::secrets::mask(value.trim())", page)
+        self.assertIn("ConfirmAction::DeleteKey", page)
+
+    def test_billing_warning_matches_the_saved_name_and_appears_in_both_views(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        page = source.split("fn keys(", 1)[1].split("fn migrate(", 1)[0]
+        self.assertIn("changes_billing(name.trim())", page)
+        self.assertIn("put_secret(name.trim()", page)
+        self.assertIn("billing_notice(words, &k.name)", page)
+        self.assertIn("billing_notice(words, &name)", page)
+        warning = "Sharing this key switches agents from your subscription to API billing."
+        self.assertIn(warning, self.labels(page))
+        for value in self.messages[warning]:
+            self.assertIn("API", value)
+        self.assertIn("abonnemang", self.messages[warning][self.languages.index("sv")])
+
+    def test_key_name_guidance_preserves_the_environment_variable_example(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        dialog = source.split("pub fn add_key_dialog(", 1)[1].split("fn migrate(", 1)[0]
+        self.assertIn("Words::new(&app.prefs.ui_language)", dialog)
+        labels = self.labels(dialog)
+        for key in ("Enter a name and a value.", "Enter a value.", "Correct the key name first."):
+            self.assertIn(key, labels)
+        for key in ("For example, DEEPSEEK_API_KEY or EMAIL_PASSWORD",
+                    "Use an environment variable name such as DEEPSEEK_API_KEY."):
+            self.assertIn(key, labels)
+            for value in self.messages[key]:
+                self.assertEqual(value.count("DEEPSEEK_API_KEY"), 1)

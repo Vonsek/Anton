@@ -85,7 +85,7 @@ pub fn settings(app: &mut JarvisApp, ui: &mut egui::Ui, tab: SettingsTab) {
                 match tab {
                     SettingsTab::Providers => providers(app, ui, words),
                     SettingsTab::Accounts => accounts(app, ui, words),
-                    SettingsTab::Keys => keys(app, ui),
+                    SettingsTab::Keys => keys(app, ui, words),
                     SettingsTab::Migrate => migrate(app, ui),
                     SettingsTab::Templates => templates(app, ui),
                     SettingsTab::About => about(app, ui),
@@ -568,18 +568,22 @@ pub fn add_account_dialog(app: &mut JarvisApp, ctx: &egui::Context, mut name: St
     Some(Dialog::AddAccount { name, provider })
 }
 
-fn keys(app: &mut JarvisApp, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        intro(ui, "Nycklarna låses med ditt Windows-konto, så bara du kan läsa dem. De visas aldrig i klartext.");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !app.snap.secrets.is_empty() && ui.add(primary("+ Lägg till nyckel")).clicked() {
-                app.dialog = Some(Dialog::AddKey { name: String::new(), value: String::new(), share: true });
-            }
-        });
+fn keys(app: &mut JarvisApp, ui: &mut egui::Ui, words: crate::language::Words) {
+    let add = format!("+ {}", words.text("Add key"));
+    ui.horizontal_wrapped(|ui| {
+        intro(ui, words.text("Anton encrypts keys for your Windows account and displays only a masked value."));
+        if !app.snap.secrets.is_empty() && ui.add(primary(&add)).clicked() {
+            app.dialog = Some(Dialog::AddKey { name: String::new(), value: String::new(), share: true });
+        }
     });
     ui.add_space(8.0);
     let list = app.snap.secrets.clone();
-    if list.is_empty() && empty_state(ui, "\u{E2D6}", "Inga nycklar sparade än. Lägg till en, eller hämta dem under \"Flytta från Agent Teams AI\".", "+ Lägg till nyckel") {
+    if list.is_empty() && empty_state(
+        ui,
+        "\u{E2D6}",
+        &words.text("No keys saved yet. Add one or use {import}.").replace("{import}", words.text("Import from Agent Teams AI")),
+        &add,
+    ) {
         app.dialog = Some(Dialog::AddKey { name: String::new(), value: String::new(), share: true });
     }
     for k in list {
@@ -588,62 +592,92 @@ fn keys(app: &mut JarvisApp, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&k.name).monospace().strong());
                 ui.label(RichText::new(&k.masked).monospace().color(pal().ink2));
-                ui.label(small(format!("· från {}", k.source)));
+                if k.source == "manuellt" {
+                    ui.label(small(words.text("Added manually")));
+                } else {
+                    ui.label(small(format!("{} · {}", words.text("Source"), k.source)));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(ghost("\u{E4A6}")).clicked() {
-                        app.dialog = Some(Dialog::Confirm { title: format!("Ta bort {}?", k.name), body: "Nyckeln tas bort från Anton.".into(), action: ConfirmAction::DeleteKey(k.id.clone()) });
+                    if ui.add(ghost("\u{E4A6}")).on_hover_text(words.text("Remove key")).clicked() {
+                        app.dialog = Some(Dialog::Confirm {
+                            title: words.text("Remove {key}?").replace("{key}", &k.name),
+                            body: words.text("This removes the key from Anton.").into(),
+                            action: ConfirmAction::DeleteKey(k.id.clone()),
+                        });
                     }
                     let mut share = k.share;
-                    if ui.checkbox(&mut share, "Ge till agenter").changed() {
+                    if ui.checkbox(&mut share, words.text("Share with agents")).changed() {
                         let r = app.store.set_secret_share(&k.id, share);
                         app.act(r);
                     }
                 });
             });
-            if jarvis_core::secrets::changes_billing(&k.name) {
-                ui.label(RichText::new("Obs: den här nyckeln gör att agenter betalar via API i stället för ditt abonnemang.").size(12.0).color(pal().ochre));
+            if let Some(notice) = billing_notice(words, &k.name) {
+                ui.label(RichText::new(notice).size(12.0).color(pal().ochre));
             }
         });
         ui.add_space(4.0);
     }
 }
 
+// Match the exact name passed to put_secret, including when pasted with spaces.
+fn billing_notice(words: crate::language::Words, name: &str) -> Option<&'static str> {
+    jarvis_core::secrets::changes_billing(name.trim())
+        .then(|| words.text("Sharing this key switches agents from your subscription to API billing."))
+}
+
+#[test]
+fn billing_warning_uses_the_saved_name_and_selected_language() {
+    let en = crate::language::Words::new("en");
+    let sv = crate::language::Words::new("sv");
+    let notice = billing_notice(en, "OPENAI_API_KEY").expect("billing warning");
+    assert_eq!(billing_notice(en, "  OPENAI_API_KEY  "), Some(notice));
+    assert!(billing_notice(sv, "OPENAI_API_KEY").unwrap().contains("abonnemang"));
+    assert_eq!(billing_notice(en, "PROJECT_TAG"), None);
+}
+
 pub fn add_key_dialog(app: &mut JarvisApp, ctx: &egui::Context, mut name: String, mut value: String, mut share: bool) -> Option<Dialog> {
+    let words = crate::language::Words::new(&app.prefs.ui_language);
     let mut save = false;
     let mut cancel = false;
     let resp = egui::Modal::new(egui::Id::unique("add-key"))
         .frame(egui::Frame::new().fill(pal().page).corner_radius(CornerRadius::same(theme::R_LG)).inner_margin(egui::Margin::same(24)))
         .show(ctx, |ui| {
             ui.set_width(480.0);
-            ui.label(heading("Lägg till API-nyckel"));
-            ui.label(RichText::new("Namn på nyckel").size(12.0).color(pal().ink2));
-            let resp = ui.add(egui::TextEdit::singleline(&mut name).hint_text("t.ex. DEEPSEEK_API_KEY eller EPOST_LOSENORD").desired_width(f32::INFINITY));
+            ui.label(heading(words.text("Add API key")));
+            ui.label(RichText::new(words.text("Key name")).size(12.0).color(pal().ink2));
+            let resp = ui.add(egui::TextEdit::singleline(&mut name).hint_text(words.text("For example, DEEPSEEK_API_KEY or EMAIL_PASSWORD")).desired_width(f32::INFINITY));
             crate::text_menu::attach(resp, &mut name);
-            ui.label(RichText::new("Värde").size(12.0).color(pal().ink2));
+            ui.label(RichText::new(words.text("Value")).size(12.0).color(pal().ink2));
             let resp = ui.add(egui::TextEdit::singleline(&mut value).password(true).desired_width(f32::INFINITY));
             crate::text_menu::attach_secret(resp, &mut value);
-            ui.checkbox(&mut share, "Ge nyckeln till agenterna när de körs");
-            if jarvis_core::secrets::changes_billing(&name) {
-                ui.colored_label(pal().ochre, "Den här nyckeln byter agenterna från abonnemang till API-betalning om den ges till dem.");
+            ui.checkbox(&mut share, words.text("Share this key with agents when they run"));
+            if let Some(notice) = billing_notice(words, &name) {
+                ui.colored_label(pal().ochre, notice);
             }
-            if let Err(e) = jarvis_core::secrets::validate_env_name(&name) {
-                if !name.is_empty() {
-                    ui.colored_label(pal().red, e.to_string());
-                }
+            let valid = jarvis_core::secrets::validate_env_name(&name).is_ok();
+            if !valid && !name.trim().is_empty() {
+                ui.colored_label(pal().red, words.text("Use an environment variable name such as DEEPSEEK_API_KEY."));
             }
             ui.add_space(10.0);
+            let ok = valid && !value.trim().is_empty();
+            let why = if name.trim().is_empty() {
+                words.text("Enter a name and a value.")
+            } else if value.trim().is_empty() {
+                words.text("Enter a value.")
+            } else {
+                words.text("Correct the key name first.")
+            };
+            if !ok {
+                ui.label(RichText::new(why).size(12.0).color(pal().ink2));
+            }
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ok = jarvis_core::secrets::validate_env_name(&name).is_ok() && !value.trim().is_empty();
-                    let why = if name.trim().is_empty() { "Ange ett namn och värde" } else if value.trim().is_empty() { "Ange ett värde" } else { "Rätta namnet ovan först" };
-                    if primary_when(ui, ok, "Spara krypterat", why).clicked() {
+                    if primary_when(ui, ok, words.text("Save encrypted"), why).clicked() {
                         save = true;
                     }
-                    if ui.add(secondary("Avbryt")).clicked() {
+                    if ui.add(secondary(words.text("Cancel"))).clicked() {
                         cancel = true;
-                    }
-                    if !ok {
-                        ui.label(RichText::new(why).size(12.0).color(pal().ink2));
                     }
                 });
             });
@@ -656,7 +690,7 @@ pub fn add_key_dialog(app: &mut JarvisApp, ctx: &egui::Context, mut name: String
             app.store.put_secret(name.trim(), &sealed, &jarvis_core::secrets::mask(value.trim()), share, "manuellt")
         });
         if app.act(r).is_some() {
-            app.toast("Nyckeln är sparad krypterat");
+            app.toast(words.text("Key saved and encrypted."));
             return None;
         }
     }
