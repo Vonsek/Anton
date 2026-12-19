@@ -1228,18 +1228,18 @@ impl Store {
         let changed = next.title.trim() != current.title || next.description != current.description;
         if next.status == TaskStatus::Done {
             if actor != reviewer.name || current.status != TaskStatus::Review || changed {
-                bail!("Bara granskare via Neon, Claude eller Codexn får godkänna en oförändrad uppgift i review.");
+                bail!("Bara granskare via Neon, Claude eller Codex får godkänna en oförändrad uppgift i review.");
             }
             crate::review_proof::require(self,next,proof)?;
             let report: Option<String> = self.conn.query_row(
                 "SELECT text FROM task_comments WHERE task_id=?1 AND author=?2 AND rowid >
-                 (SELECT MAX(rowid) FROM task_comments WHERE task_id=?1 AND author='[review]')
+                 (SELECT MAX(rowid) FROM task_comments WHERE task_id=?1 AND author IN ('[review]', '[lab]'))
                  ORDER BY rowid DESC LIMIT 1",
                 params![next.id, reviewer.name], |r| r.get(0),
             ).optional()?;
             if !report.as_deref().and_then(|s| s.strip_prefix("TEST PASS:"))
                 .is_some_and(|s| !s.trim().is_empty()) {
-                bail!("Kör testerna och kommentera TEST PASS: <kommando och resultat> i denna granskning.");
+                bail!("Kör testerna och kommentera TEST PASS: <kommando och resultat> efter det senaste testresultatet i denna granskning.");
             }
         } else if current.status != TaskStatus::Review || changed {
             self.add_comment(&next.id, "[review]", "Väntar på ny testkörning av granskaren.")?;

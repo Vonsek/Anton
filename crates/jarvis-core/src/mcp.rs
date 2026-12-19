@@ -1368,6 +1368,10 @@ mod tests {
         let done=json!({"number":1,"status":"done"});
         assert_eq!(call_tool(&ctx,&mut s,"update_task",&done)["isError"],true);
         std::fs::write(&file,body).unwrap();
+        let premature=call_tool(&ctx,&mut s,"update_task",&done);
+        assert_eq!(premature["isError"],true,"approval predated the lab result: {premature}");
+        assert_eq!(s.task(&task.id).unwrap().status,TaskStatus::Review);
+        s.add_comment(&task.id,"reviewer","TEST PASS: cargo test --offline, one passed").unwrap();
         let pass=call_tool(&ctx,&mut s,"update_task",&done);
         assert_eq!(pass["isError"],false,"{pass}");
         assert_eq!(call_tool(&ctx,&mut s,"update_task",&json!({"number":1,"status":"review"}))["isError"],false);
