@@ -484,8 +484,7 @@ fn members_panel(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::Team
                             }
                             s if s.is_busy() => {
                                 if ui.add(secondary("Avbryt").min_size(vec2(0.0, 32.0))).on_hover_text("Avbryter bara denna agents tur").clicked() {
-                                    let r = app.sup.interrupt(&m.id);
-                                    app.act(r);
+                                    app.interrupt_member(tv.id(), &m.id);
                                 }
                             }
                             _ => {}

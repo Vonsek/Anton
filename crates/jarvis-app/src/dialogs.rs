@@ -856,6 +856,7 @@ fn relaunch(app: &mut JarvisApp, ctx: &egui::Context, mut st: RelaunchState) -> 
             fresh_sessions: st.fresh,
             brief: None,
         };
+        if app.check_stopping(&st.team_id) { return Some(Dialog::Relaunch(st)); }
         let r = app.sup.relaunch(&st.team_id, opts);
         match r {
             Ok(rep) => {

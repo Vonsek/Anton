@@ -1,5 +1,7 @@
 //! Application state, routing and every user action.
 
+mod stops;
+
 use crate::state::Snapshot;
 use crate::theme;
 use egui::{Color32, RichText};
@@ -208,6 +210,7 @@ pub struct JarvisApp {
     pub(crate) release: crate::snapshot_reader::Release,
     check_updates: bool,
     reader: Option<crate::snapshot_reader::SnapshotReader>,
+    stops: stops::Stops,
     /// Ljust, mörkt or as Windows (Inställningar › Allmänt). Saved with the layout.
     pub theme: crate::theme::ThemeChoice,
     /// Files waiting to go with the next message, per composer.
@@ -266,6 +269,7 @@ impl JarvisApp {
             release: Default::default(),
             check_updates: true,
             reader: None,
+            stops: Default::default(),
             theme: persisted.theme,
             attachments: HashMap::new(),
             search: String::new(),
@@ -379,6 +383,7 @@ impl JarvisApp {
             release: Default::default(),
             check_updates: false,
             reader: None,
+            stops: Default::default(),
             theme: crate::theme::ThemeChoice::Light,
             attachments: HashMap::new(),
             search: String::new(),
@@ -511,6 +516,7 @@ impl JarvisApp {
     }
 
     fn maybe_refresh(&mut self) {
+        self.poll_stops();
         if let Some((at, retry)) = self.pending_checkpoint {
             if Instant::now() >= retry {
                 self.record_checkpoint(at);
@@ -596,6 +602,7 @@ impl JarvisApp {
     }
 
     pub fn launch(&mut self, team_id: &str, opts: LaunchOptions) -> bool {
+        if self.check_stopping(team_id) { return false; }
         match self.sup.launch(team_id, opts) {
             Ok(rep) => {
                 self.toast("Teamet är igång");
@@ -610,29 +617,6 @@ impl JarvisApp {
                 self.dirty = true;
                 false
             }
-        }
-    }
-
-    pub fn stop(&mut self, team_id: &str) {
-        if self.act(self.sup.stop(team_id)).is_some() {
-            self.toast("Teamet är stoppat");
-        }
-    }
-
-    /// Stops what a team is doing right now (every running turn) without shutting it down.
-    pub fn stop_work(&mut self, team_id: &str) {
-        let busy: Vec<String> = self
-            .snap
-            .team(team_id)
-            .map(|t| t.members.iter().filter(|m| t.rt(&m.id).status.is_busy()).map(|m| m.id.clone()).collect())
-            .unwrap_or_default();
-        let mut ok = true;
-        for id in busy {
-            let r = self.sup.interrupt(&id);
-            ok &= self.act(r).is_some();
-        }
-        if ok {
-            self.toast(if team_id == jarvis_core::assistant::ID { "Anton har stannat." } else { "Stoppat. Teamet väntar på nästa uppdrag." });
         }
     }
 
@@ -662,6 +646,7 @@ impl JarvisApp {
     /// Sends a message with files the owner attached. The lead gets a `Bifogad fil:`
     /// line per file so it can read them from disk.
     pub fn send_with_files(&mut self, team_id: &str, to: &str, text: &str, files: &[PathBuf]) -> bool {
+        if self.check_stopping(team_id) { return false; }
         let Some(uploaded) = self.store_uploads(team_id, files) else { return false };
         self.send_uploads(team_id, to, text, &uploaded)
     }
@@ -1320,6 +1305,50 @@ mod tests {
         app.last_poll = aged;
         app.maybe_refresh();
         assert_ne!(app.last_refresh, aged);
+    }
+
+    #[test]
+    fn desktop_stop_buttons_do_not_wait_for_a_busy_writer_and_eventually_stop() {
+        let mut timings = Vec::new();
+        for stop_team in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("jarvis.db");
+            let project = dir.path().join("crates/jarvis-app");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("Cargo.toml"), "").unwrap();
+            let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(),
+                Arc::new(|_| Some(jarvis_core::providers::CliCommand::plain("fake-cli"))));
+            let ctx = egui::Context::default();
+            let mut app = JarvisApp::headless(&ctx, dir.path().into(), sup).unwrap();
+            let team = jarvis_core::selfbuild::ensure_team(&mut app.store, dir.path()).unwrap();
+            app.sup.launch(&team.id, LaunchOptions::default()).unwrap();
+            let lead = app.store.lead(&team.id).unwrap();
+            app.store.update_runtime(&lead.id, |rt| rt.status = RunStatus::Working).unwrap();
+            app.refresh();
+            app.start_snapshot_reader(&ctx).unwrap();
+            let writer = rusqlite::Connection::open(&db).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let worker = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(750));
+                writer.execute_batch("ROLLBACK").unwrap();
+            });
+            let started = Instant::now();
+            if stop_team { app.stop(&team.id); } else { app.stop_work(&team.id); }
+            let elapsed = started.elapsed();
+            println!("desktop stop (whole team = {stop_team}) with 750ms SQLite writer: {elapsed:?}");
+            worker.join().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while app.store.runtime(&lead.id).status.is_busy() && Instant::now() < deadline {
+                app.maybe_refresh();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!app.store.runtime(&lead.id).status.is_busy());
+            assert_eq!(app.sup.is_launched(&team.id), !stop_team);
+            assert_eq!(jarvis_core::delegation::is_owner_stopped(&app.store, &team.id), stop_team);
+            app.sup.stop_all_and_wait(Duration::from_secs(4));
+            timings.push(elapsed);
+        }
+        assert!(timings.iter().all(|t| *t < Duration::from_millis(150)), "stop blocked the desktop: {timings:?}");
     }
 
     /// A toast is readable from its first frame (it never starts faint), and with
