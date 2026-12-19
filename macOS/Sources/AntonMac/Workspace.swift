@@ -163,7 +163,12 @@ final class Workspace: ObservableObject {
     }
 
     func refresh() async {
-        guard let service, poll == nil, !working else { return }
+        guard !working else { return }
+        await loadLatest()
+    }
+
+    private func loadLatest() async {
+        guard let service, poll == nil else { return }
         let request = UUID()
         poll = request
         defer { if poll == request { poll = nil } }
@@ -262,18 +267,39 @@ final class Workspace: ObservableObject {
         do {
             let team = try await service.decode(TeamDetail.self, service.api.team(id))
             guard team.id == id else { throw JarvisError.decoding }
-            for member in team.members where member.status == "working" && !member.id.isEmpty {
+            var problem: Error?
+            for member in team.members where member.status == "working" {
                 guard identity == generation else { return }
-                try await service.action(service.api.interrupt(member: member.id))
+                try Task.checkCancellation()
+                if member.id.isEmpty {
+                    problem = problem ?? JarvisError.decoding
+                    continue
+                }
+                do {
+                    try await service.action(service.api.interrupt(member: member.id))
+                } catch {
+                    // A turn may have finished between the snapshot and our
+                    // interrupt. Other members still need their own request.
+                    switch error as? JarvisError {
+                    case .unauthorized?, .switchedOff?: throw error
+                    default: problem = problem ?? error
+                    }
+                }
             }
+            if let problem { throw problem }
         } catch {
             guard identity == generation else { return }
             fail(error, fallback: "The Windows PC could not perform this action.")
         }
-        if identity == generation {
-            working = false
-            await refresh()
-        }
+        await finishControl(identity)
+    }
+
+    // Until Windows sends the next snapshot, stale buttons can still be
+    // visible. Do not let a second tap approve or start the same work.
+    private func finishControl(_ identity: UUID) async {
+        guard identity == generation else { return }
+        await loadLatest()
+        if identity == generation { working = false }
     }
 
     func perform(_ operation: (API) -> URLRequest) async {
@@ -287,10 +313,7 @@ final class Workspace: ObservableObject {
             guard identity == generation else { return }
             fail(error, fallback: "The Windows PC could not perform this action.")
         }
-        if generation == identity {
-            working = false
-            await refresh()
-        }
+        await finishControl(identity)
     }
 }
 
