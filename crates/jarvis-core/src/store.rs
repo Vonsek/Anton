@@ -2500,6 +2500,66 @@ mod tests {
     }
 
     #[test]
+    fn retired_delivery_rejects_late_direct_messages_and_keeps_history() {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = team_with(&mut store, &["analyst"]);
+        let lead = store.lead(&team.id).unwrap();
+        let analyst = store.member_by_name(&team.id, "analyst").unwrap().unwrap();
+        let args = serde_json::json!({"member":"analyst"});
+        crate::control::execute(&store, &lead, "agent_stop", &args).unwrap();
+        let queued = store.send_owner_message(&team.id, "analyst", "Keep this request").unwrap();
+        assert!(crate::control::execute(&store, &lead, "agent_retire", &args).is_err());
+        assert_eq!(store.pending_inbox(&analyst.id).unwrap(), [queued.clone()]);
+        store.mark_delivered(&analyst.id, &[queued.id.clone()]).unwrap();
+        crate::control::execute(&store, &lead, "agent_retire", &args).unwrap();
+
+        assert!(store.send_owner_message(&team.id, " Analyst ", "From a stale window").is_err());
+        assert!(store.send_message(&team.id, "lead", "analyst", "From an old plan").is_err());
+        assert!(store.pending_inbox(&analyst.id).unwrap().is_empty());
+        assert_eq!(store.messages(&team.id, 10).unwrap(), [queued]);
+    }
+
+    #[test]
+    fn retired_delivery_keeps_interrupted_work_available_for_deliberate_retry() {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = team_with(&mut store, &["analyst"]);
+        let lead = store.lead(&team.id).unwrap();
+        let analyst = store.member_by_name(&team.id, "analyst").unwrap().unwrap();
+        let msg = store.send_owner_message(&team.id, "analyst", "Record this once").unwrap();
+        store.mark_delivered(&analyst.id, std::slice::from_ref(&msg.id)).unwrap();
+        store.fail_turn(&analyst.id, std::slice::from_ref(&msg.id), "Interrupted", true).unwrap();
+        assert!(store.pending_inbox(&analyst.id).unwrap().is_empty());
+        let args = serde_json::json!({"member":"analyst"});
+        assert!(crate::control::execute(&store, &lead, "agent_retire", &args).is_err());
+        assert_eq!(crate::control::state(&store, &analyst.id).unwrap(), "active");
+        assert_eq!(store.held_inputs(&analyst.id).unwrap(), [msg.id]);
+    }
+
+    #[test]
+    fn retired_delivery_excludes_retired_members_from_broadcasts_but_keeps_paused_queues() {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = team_with(&mut store, &["analyst", "paused", "active"]);
+        let lead = store.lead(&team.id).unwrap();
+        let member = |name| store.member_by_name(&team.id, name).unwrap().unwrap();
+        let analyst = member("analyst");
+        let paused = member("paused");
+        let active = member("active");
+        crate::control::execute(&store, &lead, "agent_retire", &serde_json::json!({"member":"analyst"})).unwrap();
+        store.set_meta(&crate::control::key(&paused.id), "stopped_by_owner").unwrap();
+        let first = store.send_message(&team.id, "lead", "team", "Brief").unwrap();
+        let second = store.send_owner_message(&team.id, "all", "Clarification").unwrap();
+        assert!(store.pending_inbox(&analyst.id).unwrap().is_empty());
+        assert_eq!(store.pending_inbox(&lead.id).unwrap(), [second.clone()]);
+        for id in [&paused.id, &active.id] {
+            let inbox = store.pending_inbox(id).unwrap();
+            assert_eq!(inbox.len(), 2);
+            assert!(inbox.contains(&first) && inbox.contains(&second));
+        }
+        assert_eq!(crate::control::state(&store, &paused.id).unwrap(), "stopped_by_owner");
+        assert_eq!(store.messages(&team.id, 10).unwrap().len(), 2);
+    }
+
+    #[test]
     fn flash_only_neon_returns_actionable_feedback_to_developer() {
         let mut s = Store::open_in_memory().unwrap();
         let t = team_with(&mut s, &["developer","reviewer"]);
