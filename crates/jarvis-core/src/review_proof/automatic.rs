@@ -217,7 +217,14 @@ impl Job {
         Ok(())
     }
 
-    fn execute(&self, s: &Store, team: &str, root: &Path, log: &Path) -> Result<PathBuf> {
+    fn execute(
+        &self,
+        s: &Store,
+        team: &str,
+        root: &Path,
+        log: &Path,
+        running: impl Fn() -> bool,
+    ) -> Result<PathBuf> {
         {
             // Reserve before doing any work. A restart may report an interrupted
             // attempt, but cannot repeat a command just because the queue survived.
@@ -247,13 +254,20 @@ impl Job {
             &snapshot,
             &temp.path().join("run"),
             Some((self, log)),
+            running,
         )
     }
 
-    pub(crate) fn run(&self, s: &Store, team: &str, home: &Path) -> Result<()> {
+    pub(crate) fn run(
+        &self,
+        s: &Store,
+        team: &str,
+        home: &Path,
+        running: impl Fn() -> bool,
+    ) -> Result<()> {
         let root = home.join("lab").join(archive::sha256_hex(team.as_bytes()));
         let log = root.join(format!("auto-{}.log", new_id()));
-        let result = self.execute(s, team, &root, &log);
+        let result = self.execute(s, team, &root, &log, running);
         let hint = if log.is_file() {
             format!(" · {}", log.display())
         } else {

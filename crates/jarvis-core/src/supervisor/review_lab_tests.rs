@@ -276,3 +276,60 @@ fn a_previous_attempt_cannot_start_again_after_a_restart() {
     assert_eq!(fx.store.pending_inbox(&fx.reviewer.id).unwrap().len(), 1);
     assert!(fx.approve().is_err());
 }
+
+#[test]
+fn revoking_test_permission_stops_an_active_cargo_tree() {
+    let mut fx = ReviewLab::new(
+        "#[test] fn wait() { std::thread::sleep(std::time::Duration::from_secs(8)); }",
+    );
+    assert_eq!(fx.request(1)["isError"], false);
+    fx.sup.tick().unwrap();
+    let team = &fx.team.id;
+    let root = fx
+        .dir
+        .path()
+        .join("lab")
+        .join(crate::archive::sha256_hex(team.as_bytes()));
+    let start = Instant::now();
+    loop {
+        let testing = root.is_dir()
+            && fs::read_dir(&root).unwrap().any(|entry| {
+                let path = entry.unwrap().path().join("run/test.log");
+                fs::read_to_string(path).is_ok_and(|text| text.contains("running 1 test"))
+            });
+        if testing {
+            break;
+        }
+        assert!(
+            fx.sup.inner.lock().unwrap().workers > 0 && start.elapsed() < Duration::from_secs(65),
+            "the fixture test did not start"
+        );
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let before = Instant::now();
+    crate::review_proof::automatic::permission(
+        &fx.store,
+        team,
+        Path::new(&fx.team.project_path),
+        false,
+    )
+    .unwrap();
+    while fx.sup.inner.lock().unwrap().workers > 0 && before.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let elapsed = before.elapsed();
+    eprintln!("revocation to cleanup {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "revoked code was still running after cancellation"
+    );
+    assert_eq!(fx.sup.inner.lock().unwrap().workers, 0);
+    assert!(!fx.queued());
+    assert!(fx.lab_comments(0).is_empty());
+    assert!(fx.store.pending_inbox(&fx.reviewer.id).unwrap().is_empty());
+    assert!(fx.sup.resource_status().active.is_empty());
+    assert!(fs::read_dir(root)
+        .unwrap()
+        .all(|e| !e.unwrap().path().is_dir()));
+    assert!(fx.approve().is_err());
+}

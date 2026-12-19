@@ -9,6 +9,43 @@ pub enum Check {
 }
 
 pub fn verify(snapshot: &Path, run: &Path, check: Check) -> Result<PathBuf> {
+    verify_while(snapshot, run, check, None)
+}
+
+/// Stop only the process started for this test. Reap it before deleting the
+/// copy and releasing its resource lease.
+fn guarded_status(
+    cmd: &mut std::process::Command,
+    permitted: &dyn Fn() -> Result<()>,
+) -> Result<std::process::ExitStatus> {
+    use std::time::Duration;
+    permitted()?;
+    let mut child = cmd.spawn()?;
+    let reason = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => break anyhow::Error::from(error),
+        }
+        if let Err(error) = permitted() {
+            break error;
+        }
+        std::thread::sleep(Duration::from_millis(180));
+    };
+    crate::supervisor::kill_tree(child.id());
+    if child.try_wait()?.is_none() {
+        child.kill()?;
+    }
+    child.wait()?;
+    Err(reason)
+}
+
+pub(crate) fn verify_while(
+    snapshot: &Path,
+    run: &Path,
+    check: Check,
+    permitted: Option<&dyn Fn() -> Result<()>>,
+) -> Result<PathBuf> {
     use anyhow::ensure;
     use std::{
         fs,
@@ -57,7 +94,10 @@ pub fn verify(snapshot: &Path, run: &Path, check: Check) -> Result<PathBuf> {
     } else {
         cmd.arg("--workspace");
     }
-    let status = cmd.status();
+    let status = match permitted {
+        Some(guard) => guarded_status(&mut cmd, guard),
+        None => cmd.status().map_err(Into::into),
+    };
     builds.close()?;
     let status = status?;
     ensure!(

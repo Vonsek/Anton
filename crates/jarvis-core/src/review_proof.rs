@@ -82,7 +82,7 @@ pub mod automatic;
 mod revision;
 
 pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result<PathBuf> {
-    verify_scoped(s, team, snapshot, run, None)
+    verify_scoped(s, team, snapshot, run, None, || true)
 }
 
 fn verify_scoped(
@@ -91,6 +91,7 @@ fn verify_scoped(
     snapshot: &Path,
     run: &Path,
     scope: Option<(&automatic::Job, &Path)>,
+    running: impl Fn() -> bool,
 ) -> Result<PathBuf> {
     let source = PathBuf::from(s.team(team)?.project_path);
     let report = archive::verify_archive(snapshot)?;
@@ -135,7 +136,19 @@ fn verify_scoped(
     );
     let revision = revision::Revision::clean(&source, entries)?;
     ensure!(!run.try_exists()?, "Välj en ny mapp för testresultatet.");
-    let result = lab::verify(snapshot, run, lab::Check::Rust);
+    let permitted = || {
+        ensure!(running(), "Review interrupted by team shutdown.");
+        if let Some((job, _)) = scope {
+            job.ensure_current(s, team)?;
+        }
+        Ok(())
+    };
+    let result = if scope.is_some() {
+        lab::verify_while(snapshot, run, lab::Check::Rust, Some(&permitted))
+    } else {
+        lab::verify(snapshot, run, lab::Check::Rust)
+    };
+    permitted()?;
     let run_log = run.join("test.log");
     if result.is_err() && !run_log.is_file() {
         return result;
@@ -158,9 +171,7 @@ fn verify_scoped(
         Path::new(&s.team(team)?.project_path) == source,
         "Projektmappen har ändrats"
     );
-    if let Some((job, _)) = scope {
-        job.ensure_current(s, team)?;
-    }
+    permitted()?;
     for (before, round) in pending {
         let task = s.task(&before.id)?;
         let current: bool = tx.query_row(

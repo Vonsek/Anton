@@ -57,7 +57,7 @@ impl Supervisor {
             if sup.is_launched(&id) {
                 if let Err(e) = sup
                     .store()
-                    .and_then(|store| job.run(&store, &id, &sup.data_dir))
+                    .and_then(|store| job.run(&store, &id, &sup.data_dir, || sup.is_launched(&id)))
                 {
                     eprintln!("Review lab {id}: {e:#}");
                 }
