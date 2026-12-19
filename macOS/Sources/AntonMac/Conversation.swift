@@ -1,0 +1,246 @@
+import SwiftUI
+import JarvisKit
+import UniformTypeIdentifiers
+
+struct PairWindow: View {
+    @ObservedObject var model: Workspace
+    @Environment(\.words) var words
+    @State private var privateLink = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack { Spacer(); LanguagePicker() }.padding(24)
+            Spacer(minLength: 10)
+            Horizon(phase: model.working ? "Tänker" : nil)
+                .frame(width: 212, height: 170).accessibilityHidden(true)
+            Text("Anton").font(.custom("InstrumentSerif-Regular", size: 62)).padding(.bottom, 14)
+            Text(words("Connect to your Windows PC")).font(.title2.weight(.semibold))
+            Text(words("On Windows, open Settings and choose Connections. Copy the private link and paste it here."))
+                .multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 430).padding(.top, 8)
+            HStack(spacing: 12) {
+                Image(systemName: "link").foregroundStyle(.secondary)
+                SecureField(words("Private link"), text: $privateLink).textFieldStyle(.plain)
+                    .onSubmit { connect() }.disabled(model.working)
+                if model.working {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(words("Connect")) { connect() }.buttonStyle(.borderedProminent)
+                        .controlSize(.large).disabled(privateLink.isEmpty)
+                }
+            }
+            .padding(.leading, 14).padding(.trailing, 5).padding(.vertical, 5)
+            .background(.regularMaterial, in: .rect(cornerRadius: 13))
+            .overlay(RoundedRectangle(cornerRadius: 13).stroke(.primary.opacity(0.13)))
+            .frame(width: 450).padding(.top, 24)
+            Label(words("The link stays in the Keychain on this Mac."), systemImage: "lock")
+                .font(.callout).foregroundStyle(.secondary).padding(.top, 12)
+            Spacer(minLength: 16)
+            Spacer(minLength: 10)
+        }
+    }
+
+    private func connect() {
+        let link = privateLink
+        privateLink = ""
+        Task { await model.pair(link) }
+    }
+}
+
+struct Conversation: View {
+    @ObservedObject var model: Workspace
+    @Environment(\.words) var words
+    @Environment(\.colorScheme) var scheme
+    @Environment(\.accessibilityReduceMotion) var reduced
+    @FocusState private var typing: Bool
+    @State private var files = false
+    @State private var follow = true
+    private var palette: Palette { Palette(dark: scheme == .dark) }
+    private var selected: TeamSummary? {
+        model.state.teamID(for: model.chat).flatMap { model.state.snapshot?.team($0) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let request = approval {
+                PermissionView(permission: request, model: model).padding(.bottom, 10)
+            }
+            if model.state.isLoading(model.chat) {
+                Spacer()
+                ProgressView().controlSize(.small)
+                Spacer()
+            } else if model.lines.isEmpty {
+                Spacer(minLength: 14)
+                Horizon(phase: selected?.phase).frame(width: 224, height: 179).accessibilityHidden(true)
+                Text(words("What would you like to do?"))
+                    .font(.custom("InstrumentSerif-Regular", size: 43)).multilineTextAlignment(.center)
+                    .minimumScaleFactor(0.7).lineLimit(2).padding(.bottom, 30)
+            } else {
+                history.id(model.chat)
+            }
+            if selected?.leadBusy == true {
+                HStack {
+                    Horizon(phase: selected?.phase ?? "Tänker").frame(width: 38, height: 30)
+                    Text(words("Thinking…")).foregroundStyle(.secondary)
+                    Spacer()
+                    Button(words("Stop")) { Task { await model.stopWork() } }
+                        .disabled(!model.online || model.working)
+                }.padding(.bottom, 10)
+            }
+            if selected?.launched == false, let id = model.chat.teamID {
+                HStack {
+                    Text(words("Start the project to send a message.")).foregroundStyle(.secondary)
+                    Button(words("Start")) { Task { await model.perform { $0.start(team: id) } } }
+                        .disabled(!model.online || model.working)
+                }
+            } else {
+                composer
+            }
+            if model.lines.isEmpty && !model.state.isLoading(model.chat) { Spacer() }
+        }
+        .padding(.horizontal, 34).padding(.bottom, 26).frame(maxWidth: 794)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: model.chat) { _, _ in follow = true; typing = true }
+        .fileImporter(isPresented: $files, allowedContentTypes: [.data]) { result in
+            switch result {
+            case .success(let url): model.draft.file = url
+            case .failure: model.alert = "Could not read the file. Choose a file smaller than 50 MB."
+            }
+        }
+    }
+
+    private var approval: Permission? {
+        let id = model.state.teamID(for: model.chat)
+        return model.state.permissions(for: model.chat).first
+            ?? model.state.urgentNeeds.first(where: { $0.team == id && $0.permission != nil })?.permission
+    }
+
+    private var history: some View {
+        let lines = model.lines
+        return ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 22) {
+                    ForEach(lines) { line in
+                        message(line).id(line.id).transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    Color.clear.frame(height: 1).id("end")
+                        .onAppear { follow = true }.onDisappear { follow = false }
+                }.padding(.vertical, 18)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !follow {
+                    Button { follow = true; reader.scrollTo("end", anchor: .bottom) } label: {
+                        Image(systemName: "arrow.down.circle.fill").font(.title)
+                    }.buttonStyle(.plain).accessibilityLabel(words("Latest message"))
+                }
+            }
+            .onAppear { reader.scrollTo("end", anchor: .bottom) }
+            .onChange(of: lines.last?.id) { _, _ in
+                guard follow || lines.last?.isMine == true else { return }
+                withAnimation(reduced ? nil : .smooth(duration: 0.28)) { reader.scrollTo("end", anchor: .bottom) }
+            }
+            .animation(reduced ? nil : .smooth(duration: 0.26), value: lines.last?.id)
+        }
+    }
+
+    private func message(_ line: ThreadLine) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            if line.isMine { Spacer(minLength: 46) }
+            VStack(alignment: line.isMine ? .trailing : .leading, spacing: 7) {
+                if !line.isMine {
+                    HStack(spacing: 7) {
+                        if model.chat == .jarvis {
+                            Horizon(phase: nil, still: true).frame(width: 35, height: 28)
+                        }
+                        Text(verbatim: model.title).font(.headline)
+                    }
+                }
+                MessageBody(text: line.text, mine: line.isMine)
+                    .padding(.horizontal, line.isMine ? 16 : 0).padding(.vertical, line.isMine ? 11 : 0)
+                    .background(line.isMine ? palette.line : .clear, in: .rect(cornerRadius: 17))
+                    .opacity(line.isPending ? 0.64 : 1)
+                HStack(spacing: 13) {
+                    Text(Date(timeIntervalSince1970: TimeInterval(line.at) / 1000), style: .time)
+                        .font(.caption.monospacedDigit())
+                    if !line.isPending {
+                        Button { model.draft.reply = line; typing = true } label: { Image(systemName: "arrowshape.turn.up.left") }
+                            .help(words("Reply")).accessibilityLabel(words("Reply"))
+                            .disabled(model.draft.editing != nil || model.working)
+                        if line.isMine && line.messageID != nil {
+                            Button { model.edit(line); typing = true } label: { Image(systemName: "pencil") }
+                                .help(words("Edit")).accessibilityLabel(words("Edit")).disabled(model.working)
+                        }
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            if !NSPasteboard.general.setString(line.text, forType: .string) { model.alert = "Copy failed" }
+                        } label: { Image(systemName: "doc.on.doc") }
+                            .help(words("Copy")).accessibilityLabel(words("Copy"))
+                    }
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+            if !line.isMine { Spacer(minLength: 0) }
+        }
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let file = model.draft.file {
+                preview(file.lastPathComponent, action: words("Remove attachment")) { model.draft.file = nil }
+            }
+            if let reply = model.draft.reply {
+                preview(reply.text, action: words("Cancel")) { model.draft.reply = nil }
+            } else if model.draft.editing != nil {
+                preview(words("Edit"), action: words("Cancel")) { model.cancelEdit() }
+            }
+            HStack(alignment: .bottom, spacing: 11) {
+                Button { files = true } label: { Image(systemName: "paperclip").font(.title3).frame(width: 30, height: 34) }
+                    .buttonStyle(.plain).disabled(model.draft.editing != nil).foregroundStyle(.secondary)
+                    .help(words("Attach file")).accessibilityLabel(words("Attach file"))
+                TextField(words("Write a message"), text: $model.draft.text, axis: .vertical)
+                    .focused($typing).textFieldStyle(.plain).font(.system(size: 16)).lineLimit(1...7)
+                    .frame(minHeight: 34).onSubmit { submit() }
+                Button { submit() } label: {
+                    Image(systemName: model.draft.editing == nil ? "arrow.up" : "checkmark")
+                        .font(.system(size: 17, weight: .semibold)).foregroundStyle(scheme == .dark ? .black : .white)
+                        .frame(width: 36, height: 36).background(palette.copper, in: Circle())
+                }
+                .buttonStyle(.plain).keyboardShortcut(.return, modifiers: .command)
+                .opacity(model.canSend ? 1 : 0.45).disabled(!model.canSend)
+                .accessibilityLabel(words(model.draft.editing == nil ? "Send" : "Save"))
+            }
+        }
+        .padding(11).background(palette.raised, in: .rect(cornerRadius: 23))
+        .overlay(RoundedRectangle(cornerRadius: 23).stroke(typing ? palette.copper.opacity(0.7) : palette.line))
+        .shadow(color: .black.opacity(0.045), radius: 11, y: 4).disabled(model.working)
+    }
+
+    private func preview(_ text: String, action: String, clear: @escaping () -> Void) -> some View {
+        HStack {
+            Text(verbatim: text).lineLimit(1).foregroundStyle(.secondary)
+            Spacer()
+            Button(action, action: clear).buttonStyle(.plain).foregroundStyle(palette.copper)
+        }.padding(.horizontal, 9)
+    }
+
+    private func submit() {
+        guard model.canSend else { return }
+        follow = true
+        Task { await model.send(); typing = true }
+    }
+}
+
+private struct MessageBody: View {
+    let text: String
+    let mine: Bool
+
+    var body: some View {
+        Group {
+            if !mine, let markdown = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
+                Text(markdown)
+            } else {
+                Text(verbatim: text)
+            }
+        }.font(.system(size: 16)).lineSpacing(5).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+}
