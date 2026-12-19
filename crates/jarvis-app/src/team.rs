@@ -145,7 +145,7 @@ fn tab_row(ui: &mut egui::Ui, words: Words, selected: &mut TeamTab, open: usize,
             // tooltip and accessible name even when only a dot fits.
             let center = egui::pos2(row.left() + (i as f32 + 0.5) * cell_width, row.center().y);
             let hit = egui::Rect::from_center_size(center, vec2(cell_width, row.height()));
-            label = ui.painter().layout_no_wrap(glyph.to_string(), egui::FontId::proportional(18.0), egui::Color32::PLACEHOLDER);
+            label = ui.painter().layout_no_wrap(glyph.to_string(), egui::FontId::proportional(20.0), egui::Color32::PLACEHOLDER);
             (egui::Rect::from_center_size(center, vec2(label.size().x, row.height())), hit)
         } else {
             let r = egui::Rect::from_min_size(egui::pos2(x, row.top()), vec2(width, row.height()));
