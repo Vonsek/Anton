@@ -512,6 +512,14 @@ impl Store {
         Ok(store)
     }
 
+    /// Open an existing profile without schema work or write permissions.
+    /// Background observers can use a short timeout and retain the last good view.
+    pub fn open_reader(path: &Path, timeout: Duration) -> Result<Store> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(timeout)?;
+        Ok(Store { conn, path: path.to_owned() })
+    }
+
     pub fn open_in_memory() -> Result<Store> {
         let conn = Connection::open_in_memory()?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
@@ -2358,6 +2366,21 @@ mod tests {
         // Messages to the user are not queued for anybody.
         s.send_message(&t.id, "dev", "user", "done").unwrap();
         assert!(s.pending_inbox(&lead.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn snapshot_reader_cannot_create_or_mutate_a_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("test.db");
+        assert!(Store::open_reader(&db, Duration::ZERO).is_err());
+        assert!(!db.exists());
+        let writer = Store::open(&db).unwrap();
+        writer.set_meta("probe", "old").unwrap();
+        let reader = Store::open_reader(&db, Duration::from_millis(50)).unwrap();
+        assert_eq!(reader.get_meta("probe").as_deref(), Some("old"));
+        assert!(reader.set_meta("probe", "unexpected").is_err());
+        writer.set_meta("probe", "new").unwrap();
+        assert_eq!(reader.get_meta("probe").as_deref(), Some("new"));
     }
 
     #[test]
