@@ -1555,6 +1555,35 @@ mod tests {
     }
 
     #[test]
+    fn phone_delivery_receipt_names_the_exact_owner_row_on_send_and_replay() {
+        let e = env();
+        for (destination, body) in [
+            (e.team.as_str(), json!({"team":e.team,"text":"Review the design","to":"lead"})),
+            (jarvis_core::assistant::ID, json!({"team":"jarvis","text":"Vad är klockan?"})),
+        ] {
+            let post = |ticket: &str| -> Value {
+                ureq::post(&format!("{}/api/say", e.base))
+                    .set("X-Jarvis-Key", &e.token).set("Idempotency-Key", ticket)
+                    .send_string(&body.to_string()).unwrap().into_json().unwrap()
+            };
+            let mut ids = Vec::new();
+            for index in 0..2 {
+                let key = format!("23000001-9a96-4878-b001-{:012x}", index + if destination == e.team { 0 } else { 2 });
+                let first = post(&key);
+                let repeated = post(&key.replace('-', ""));
+                let messages = e.store.messages(destination, 10).unwrap();
+                let mine: Vec<_> = messages.iter().filter(|m| m.from == USER).collect();
+                assert_eq!(mine.len(), ids.len() + 1);
+                let id = mine.iter().find(|m| !ids.contains(&m.id)).unwrap().id.clone();
+                assert_eq!(first["message_id"], id, "the owner needs the committed row, not a text match");
+                assert_eq!(repeated["message_id"], id, "lost acknowledgement changed the associated message");
+                assert!(!first.to_string().contains(&key));
+                ids.push(id);
+            }
+        }
+    }
+
+    #[test]
     fn phone_delivery_retry_after_lost_ack_keeps_one_inbox_entry() {
         let e = env();
         let post = |id: &str, body: &Value| code(ureq::post(&format!("{}/api/say", e.base))
