@@ -85,6 +85,10 @@ public struct API: Sendable {
         post("api/interrupt", MemberBody(member: member))
     }
 
+    public func retry(member: MemberInfo) -> URLRequest {
+        retry(member: member.id)
+    }
+
     public func retry(member: String) -> URLRequest {
         post("api/retry", MemberBody(member: member))
     }

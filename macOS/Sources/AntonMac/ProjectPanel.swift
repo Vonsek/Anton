@@ -83,7 +83,7 @@ struct ProjectPanel: View {
                             }
                             if member.status == "error" {
                                 Button(words("Try again")) {
-                                    Task { await model.perform { $0.retry(member: member.id) } }
+                                    Task { await model.perform { $0.retry(member: member) } }
                                 }.disabled(!model.online || model.working)
                             }
                         }
