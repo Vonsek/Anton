@@ -207,6 +207,22 @@ pub fn foreground(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.focused && i.viewport().minimized != Some(true))
 }
 
+#[cfg(test)]
+thread_local! {
+    static COMPLETION_NOTICES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn completion_notice(id: &str) -> crate::home::PushItem {
+    #[cfg(test)]
+    COMPLETION_NOTICES.with(|count| count.set(count.get() + 1));
+    crate::home::PushItem {
+        key: format!("completed:{id}"),
+        title: "Uppgift klar på tavlan".into(),
+        detail: "Öppna Anton för att se resultatet.".into(),
+        actions: Vec::new(),
+    }
+}
+
 pub fn notify(app: &mut JarvisApp, ctx: &egui::Context) {
     if let Some(error) = app.services.desktop.error() {
         app.toast_err(error);
@@ -217,12 +233,7 @@ pub fn notify(app: &mut JarvisApp, ctx: &egui::Context) {
     let mut items = crate::home::push_items(app);
     items.extend(app.snap.teams.iter().flat_map(|team| team.tasks.iter())
         .filter(|task| task.status == TaskStatus::Done)
-        .map(|task| crate::home::PushItem {
-            key: format!("completed:{}",task.id),
-            title: "Uppgift klar på tavlan".into(),
-            detail: "Öppna Anton för att se resultatet.".into(),
-            actions: Vec::new(),
-        }));
+        .map(|task| completion_notice(&task.id)));
     let keys: HashSet<String> = items.iter().map(|i| i.key.clone()).collect();
     let Some(seen) = app.services.seen.as_mut() else {
         // First frame: what already waits is not news.
@@ -445,6 +456,52 @@ fn closing_the_profile_waits_for_the_resource_monitor() {
             "shutdown returned while the monitor could still reopen the profile: {too_early:?}");
     assert!(!rx.recv().unwrap());
     dir.close().unwrap();
+}
+
+#[test]
+fn notification_scan_does_not_rebuild_nine_thousand_old_completions() {
+    use jarvis_core::supervisor::Supervisor;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let sup = Supervisor::new(dir.path().join("jarvis.db"),dir.path().into(),"fixture".into(),Arc::new(|_|None));
+    let mut app = JarvisApp::headless(&ctx,dir.path().into(),sup).unwrap();
+    app.prefs.phone_push = false;
+    app.prefs.desktop_notifications = false;
+    let writer = rusqlite::Connection::open(app.store.path()).unwrap();
+    for n in 0..6 {
+        let team = Team {
+            id:format!("board-{n}"), name:format!("Board {n}"), description:String::new(), project_path:String::new(),
+            permission_mode:PermissionMode::Ask, isolate_plugins:false, created_at:now_ms(),
+        };
+        app.store.create_team(&team,&[Member::new(&team.id,"lead",true)]).unwrap();
+        writer.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1500)
+             INSERT INTO tasks(id,team_id,number,title,description,status,assignee,created_by,created_at,updated_at)
+             SELECT ?1||'-task-'||i,?1,i,'Task','', 'done','lead','lead',i,i FROM n", [&team.id],
+        ).unwrap();
+    }
+    app.refresh();
+    notify(&mut app, &ctx);
+    COMPLETION_NOTICES.with(|count| count.set(0));
+    let mut times = Vec::new();
+    for _ in 0..40 {
+        app.services.scan_pending = true;
+        let start = Instant::now();
+        notify(&mut app, &ctx);
+        times.push(start.elapsed().as_micros());
+    }
+    times.sort_unstable();
+    let rebuilt = COMPLETION_NOTICES.with(|count| count.replace(0));
+    println!("Desktop notifications, 9000 done tasks, 40 scans: {rebuilt} notices rebuilt, median {} us, p95 {} us", times[19], times[37]);
+    assert_eq!(rebuilt, 0, "an unrelated message must not rebuild completed notifications");
+    for (status, expected) in [("in_progress", 0), ("done", 1), ("done", 0)] {
+        assert_eq!(writer.execute(
+            "UPDATE tasks SET status=?1,updated_at=updated_at+1 WHERE id='board-4-task-1200'", [status],
+        ).unwrap(), 1);
+        app.refresh();
+        notify(&mut app, &ctx);
+        assert_eq!(COMPLETION_NOTICES.with(|count| count.replace(0)), expected);
+    }
 }
 
 #[test]
