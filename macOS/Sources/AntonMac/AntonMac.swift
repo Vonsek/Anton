@@ -118,7 +118,8 @@ struct Desktop: View {
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let attention = model.chatsNeedingAttention
+        return VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 9) {
                 Horizon(phase: model.state.snapshot?.jarvisSummary?.phase).frame(width: 52, height: 42)
                 Text("Anton").font(.system(size: 24, weight: .semibold)).tracking(-0.9)
@@ -126,11 +127,12 @@ struct Desktop: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     chatButton(.jarvis, name: "Anton", busy: model.state.snapshot?.jarvisSummary?.leadBusy ?? false,
-                               unread: model.state.snapshot?.jarvisSummary?.unread ?? 0)
+                               unread: model.state.snapshot?.jarvisSummary?.unread ?? 0, needsAttention: attention.contains(.jarvis))
                     Text(words("Projects")).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.leading, 12).padding(.top, 20).padding(.bottom, 6)
                     ForEach(model.state.rows.filter { !$0.isJarvis }) { row in
-                        chatButton(row.id, name: row.name, busy: row.busy, unread: row.unread)
+                        chatButton(row.id, name: row.name, busy: row.busy, unread: row.unread,
+                                   needsAttention: attention.contains(row.id))
                     }
                     if model.state.rows.count <= 1 {
                         Text(words("Projects will appear here when you start working with Anton."))
@@ -149,7 +151,7 @@ struct Desktop: View {
         .background(palette.rail.ignoresSafeArea())
     }
 
-    private func chatButton(_ id: ChatID, name: String, busy: Bool, unread: Int) -> some View {
+    private func chatButton(_ id: ChatID, name: String, busy: Bool, unread: Int, needsAttention: Bool) -> some View {
         let active = id == model.chat
         return Button {
             Task { await model.open(id) }
@@ -160,7 +162,12 @@ struct Desktop: View {
                 Text(verbatim: name).font(.body.weight(active ? .semibold : .regular)).lineLimit(1)
                 Spacer(minLength: 0)
                 if unread > 0 { Text("\(unread)").font(.caption.monospacedDigit()).foregroundStyle(palette.copper) }
-                if busy { Circle().fill(palette.mint).frame(width: 6, height: 6).accessibilityLabel(words("Working")) }
+                if needsAttention {
+                    Image(systemName: "exclamationmark.circle.fill").foregroundStyle(palette.copper)
+                        .accessibilityLabel(words("Needs your attention")).help(words("Needs your attention"))
+                } else if busy {
+                    Circle().fill(palette.mint).frame(width: 6, height: 6).accessibilityLabel(words("Working"))
+                }
             }
             .padding(.horizontal, 12).frame(height: 39).contentShape(Rectangle())
             .background(active ? palette.copper.opacity(0.13) : Color.clear, in: .rect(cornerRadius: 10))

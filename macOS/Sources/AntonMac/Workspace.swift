@@ -77,6 +77,60 @@ final class Workspace: ObservableObject {
             && (chat == .jarvis || state.detail?.launched == true)
     }
 
+    // A member can fail more than once. Bind a button to this specific
+    // occurrence and pairing, without carrying internal details into chat.
+    struct Interruption: Hashable {
+        fileprivate let host: UUID
+        fileprivate let team: String
+        fileprivate let member: String
+        fileprivate let at: Int64
+
+        fileprivate init?(_ need: Need, host: UUID) {
+            guard need.kind == .fix, !need.team.isEmpty, need.at > 0,
+                  !need.member.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            self.host = host
+            team = need.team
+            member = need.member
+            at = need.at
+        }
+    }
+
+    private var resumed = Set<Interruption>()
+
+    private func pendingIssue(_ need: Need) -> Interruption? {
+        guard let issue = Interruption(need, host: generation), !resumed.contains(issue) else { return nil }
+        return issue
+    }
+
+    var chatsNeedingAttention: Set<ChatID> {
+        let home = state.teamID(for: .jarvis)
+        return Set(state.urgentNeeds.compactMap { need -> ChatID? in
+            guard !need.team.isEmpty, need.permission != nil || pendingIssue(need) != nil else { return nil }
+            return need.team == home ? .jarvis : .team(need.team)
+        })
+    }
+
+    var approval: Permission? {
+        let id = state.teamID(for: chat)
+        return state.permissions(for: chat).first
+            ?? state.urgentNeeds.first(where: { $0.team == id && $0.permission != nil })?.permission
+    }
+
+    var directInterruption: Interruption? {
+        guard chat == .jarvis, approval == nil, let home = state.teamID(for: chat) else { return nil }
+        for need in state.urgentNeeds where need.team == home {
+            if let issue = pendingIssue(need) { return issue }
+        }
+        return nil
+    }
+
+    func retry(_ issue: Interruption) async {
+        guard directInterruption == issue else { return }
+        await runControl({ $0.retry(member: issue.member, at: issue.at) }) {
+            resumed.insert(issue)
+        }
+    }
+
     private func reduce(_ action: AppAction) -> [Effect] {
         var next = state
         let effects = AppReducer.reduce(&next, action, automaticReads: false)
@@ -132,6 +186,7 @@ final class Workspace: ObservableObject {
         beforeEdit = [:]
         requested = [:]
         unconfirmed = [:]
+        resumed = []
         working = false
         alert = nil
         _ = reduce(.unpaired)
@@ -253,6 +308,10 @@ final class Workspace: ObservableObject {
                 project = detail
             }
             _ = reduce(.stateLoaded(snapshot, at: now))
+            if !resumed.isEmpty {
+                // A successful retry can precede the next Windows status update.
+                resumed.formIntersection(snapshot.needs.compactMap { Interruption($0, host: generation) })
+            }
             if let project { _ = reduce(.detailLoaded(project, at: now)) }
         } catch {
             guard poll == request, !Task.isCancelled else { return }
@@ -396,13 +455,20 @@ final class Workspace: ObservableObject {
     }
 
     func perform(_ operation: (API) -> URLRequest) async {
+        await runControl(operation)
+    }
+
+    private func runControl(_ operation: (API) -> URLRequest, accepted: () -> Void = {}) async {
         guard let service, !working, online else { return }
         let identity = generation
         poll = nil
         working = true
         alert = nil
-        do { try await service.action(operation(service.api)) }
-        catch {
+        do {
+            try await service.action(operation(service.api))
+            guard identity == generation else { return }
+            accepted()
+        } catch {
             guard identity == generation else { return }
             fail(error, fallback: "The Windows PC could not perform this action.")
         }

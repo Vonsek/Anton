@@ -8,7 +8,28 @@ private actor InterruptionHost: HostTransport {
     var needs: [String]
     init(_ needs: [String]) { self.needs = needs }
 
+    private(set) var requests: [URLRequest] = []
+    private var gate: CheckedContinuation<Void, Never>?
+    private var delayed = false
+    private var response = 200
+    func present(_ next: [String]) { needs = next }
+    func respond(with status: Int) { response = status }
+    func holdNextRetry() { delayed = true }
+    func release() { gate?.resume(); gate = nil }
+    var waiting: Bool { gate != nil }
+
     func load(_ request: URLRequest) async throws -> (Int, Data) {
+        if request.url?.path == "/api/retry" {
+            requests.append(request)
+            if delayed {
+                delayed = false
+                await withCheckedContinuation { gate = $0 }
+            }
+            return (response, Data(#"{"ok":true}"#.utf8))
+        }
+        if request.url?.path == "/api/team" {
+            return (200, Data(#"{"id":"p","name":"Atlas","launched":true}"#.utf8))
+        }
         guard request.url?.path == "/api/state" else { return (404, Data()) }
         let state = """
         {"jarvis_team":"home","teams":[{"id":"home","jarvis":true,"name":"Anton","launched":true},
@@ -42,6 +63,92 @@ final class InterruptionTests: XCTestCase {
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             try interrupted.write(to: output.appendingPathComponent("interruption.png"), options: .atomic)
         }
+    }
+
+    @MainActor
+    func testRetryPinsTheErrorAndIgnoresDoubleTapAndDelayedSnapshot() async throws {
+        let host = InterruptionHost([project, direct])
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        XCTAssertEqual(model.chatsNeedingAttention, [.jarvis, .team("p")])
+        let issue = try XCTUnwrap(model.directInterruption)
+        model.draft.text = "A separate thought"
+        await host.holdNextRetry()
+        let first = Task { await model.retry(issue) }
+        for _ in 0..<200 {
+            if await host.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await host.waiting
+        await model.retry(issue)
+        await host.release()
+        await first.value
+        XCTAssertTrue(waiting)
+        await model.refresh()
+        await model.retry(issue)
+        let writes = await host.requests
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertEqual(writes.first?.httpMethod, "POST")
+        struct Retry: Decodable { let member: String; let at: Int64 }
+        let body = try JSONDecoder().decode(Retry.self, from: XCTUnwrap(writes.first?.httpBody))
+        XCTAssertEqual(body.member, "m")
+        XCTAssertEqual(body.at, 1200)
+        XCTAssertNil(model.directInterruption)
+        XCTAssertEqual(model.chatsNeedingAttention, [.team("p")])
+        XCTAssertEqual(model.draft.text, "A separate thought")
+        XCTAssertEqual(model.lines.map(\.text), ["Check the draft"])
+        await host.present([direct.replacingOccurrences(of: "1200", with: "1800")])
+        await model.refresh()
+        XCTAssertNotNil(model.directInterruption)
+        await model.retry(issue)
+        let requests = await host.requests
+        XCTAssertEqual(requests.count, 1, "An old button must not retry a later failure")
+    }
+
+    @MainActor
+    func testRetryRefusesOtherChatsRepairedHostsAndIncompleteErrors() async throws {
+        let host = InterruptionHost([direct])
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        let issue = try XCTUnwrap(model.directInterruption)
+        await model.open(.team("p"))
+        XCTAssertNil(model.directInterruption)
+        XCTAssertEqual(model.chatsNeedingAttention, [.jarvis])
+        await model.retry(issue)
+        model.disconnect()
+        await model.pair(link.replacingOccurrences(of: "pc.", with: "other."))
+        XCTAssertNotNil(model.directInterruption)
+        await model.retry(issue)
+        await host.present([#"{"kind":"fix","team":"home","member":"m"}"#,
+                            #"{"kind":"fix","team":"home","member":" ","at":1200}"#])
+        await model.refresh()
+        XCTAssertNil(model.directInterruption)
+        XCTAssertTrue(model.chatsNeedingAttention.isEmpty)
+        let requests = await host.requests
+        XCTAssertTrue(requests.isEmpty)
+    }
+
+    @MainActor
+    func testApprovalTakesPriorityAndRejectedRetryCanBeTriedAgain() async throws {
+        let approval = #"{"kind":"approve","perm":{"id":"decision","team":"home","tool":"test"}}"#
+        let host = InterruptionHost([direct, approval])
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        XCTAssertNil(model.directInterruption)
+        XCTAssertEqual(model.approval?.id, "decision")
+        await host.present([direct])
+        await model.refresh()
+        let issue = try XCTUnwrap(model.directInterruption)
+        await host.respond(with: 500)
+        await model.retry(issue)
+        XCTAssertNotNil(model.alert)
+        XCTAssertEqual(model.directInterruption, issue)
+        await host.respond(with: 200)
+        await model.retry(issue)
+        XCTAssertNil(model.alert)
+        XCTAssertNil(model.directInterruption)
+        let requests = await host.requests
+        XCTAssertEqual(requests.count, 2)
     }
 
     @MainActor

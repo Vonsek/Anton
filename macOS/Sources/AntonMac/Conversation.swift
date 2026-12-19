@@ -87,8 +87,23 @@ struct Conversation: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let request = approval {
+            if let request = model.approval {
                 PermissionView(permission: request, model: model).padding(.bottom, 10)
+            } else if let issue = model.directInterruption {
+                HStack(spacing: 12) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.title2).foregroundStyle(palette.copper).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(words("Needs your attention")).font(.headline)
+                        Text(words("The Windows PC could not perform this action."))
+                            .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Button(words("Try again")) { Task { await model.retry(issue) } }
+                        .disabled(!model.online || model.working)
+                }
+                .padding(14).background(palette.copper.opacity(0.09), in: .rect(cornerRadius: 14))
+                .padding(.bottom, 10)
             }
             if model.state.isLoading(model.chat) {
                 Spacer()
@@ -141,12 +156,6 @@ struct Conversation: View {
             case .failure: model.alert = "Could not read the file. Choose a file smaller than 50 MB."
             }
         }
-    }
-
-    private var approval: Permission? {
-        let id = model.state.teamID(for: model.chat)
-        return model.state.permissions(for: model.chat).first
-            ?? model.state.urgentNeeds.first(where: { $0.team == id && $0.permission != nil })?.permission
     }
 
     private var history: some View {
