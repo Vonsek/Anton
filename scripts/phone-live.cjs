@@ -506,6 +506,52 @@ async function identicalDraftAfterReplacement(browser) {
   await page.close();
 }
 
+async function liveRoadmapPosition(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  const milestones = ['Design','Build','Verify'].map((title, phase) => ({
+    title, acceptance:'Check each step', done:4,
+    tasks:Array.from({length:8}, (_, i) => ({
+      id:'step-' + phase + '-' + i, team:i % 2 ? 'Hill' : 'River',
+      number:phase * 4 + Math.floor(i / 2) + 1, title:title + ' item ' + i,
+      owner:'Builder', status:i < 4 ? 'done' : 'in_progress',
+      tested_revision:i < 2 ? 'd'.repeat(40) : null, running:i === 0,
+    })),
+  }));
+  milestones[2].tasks[7].status = 'missing';
+  const detail = {
+    id:'one', name:'River', members:[], perms:[], messages:[],
+    tasks:[{n:2, title:'Recent completion', status:'done', who:'Builder'}],
+    goal:{done:6, total:12, planned:0, review:0, working:6, percent:50},
+    roadmap:{title:'Cross-project delivery', done:12, total:24, milestones},
+  };
+  await page.route('**/api/team?*', route => route.fulfill({json:detail}));
+  await page.click('[data-a="open"][data-team="one"]');
+  await page.click('[data-a="goal"]');
+  const map = page.locator('.goalmap');
+  await map.waitFor({timeout:3000});
+  assert.match(await map.locator('.progress').textContent(), /6\/12/);
+  assert.match(await map.locator('.milestones > small').textContent(), /12\/24/);
+  assert.equal(await map.locator('.milestones article').count(), 24);
+  assert.equal(await map.locator('.milestones article').filter({hasText:'Verified by tests'}).count(), 6);
+  assert.equal(await map.locator('.milestones article').filter({hasText:'Running on Windows'}).count(), 3);
+  assert.equal(await map.locator('.milestones article').filter({hasText:'Unavailable'}).count(), 1);
+  const marker = map.locator('.milestones article').filter({hasText:'Build item 3'});
+  const before = await marker.evaluate(row => {
+    const area = row.closest('.goalmap');
+    area.scrollTop += row.getBoundingClientRect().top - area.getBoundingClientRect().top + 12;
+    return row.getBoundingClientRect().top;
+  });
+  assert.ok(await map.evaluate(area => area.scrollTop > 600));
+  milestones[0].acceptance = 'This criterion became longer while I was reading another milestone. '.repeat(5);
+  milestones[1].tasks[3].owner = 'Reviewer';
+  await page.evaluate(() => pollTeam());
+  assert.match(await marker.textContent(), /Hill #6 · Reviewer/);
+  const after = await marker.evaluate(row => row.getBoundingClientRect().top);
+  assert.ok(Math.abs(after - before) < 2, 'a roadmap refresh moved the active row from ' + before + ' to ' + after);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function pageThroughHistory(browser) {
   const {page, state, errors, receipts} = await phone(browser, 'en');
   const all = Array.from({length:159}, (_, i) => ({
@@ -730,6 +776,8 @@ async function main() {
       console.log(engine.name(), 'unavailable history preserved reading position and unseen replies');
       await identicalDraftAfterReplacement(browser);
       console.log(engine.name(), 'identical drafts stayed separate across a rolling message window');
+      await liveRoadmapPosition(browser);
+      console.log(engine.name(), 'cross-project roadmap updates preserved the visible step');
       await pageThroughHistory(browser);
       console.log(engine.name(), 'earlier pages preserved the draft and read position');
       await retryDisplayedFailure(browser);

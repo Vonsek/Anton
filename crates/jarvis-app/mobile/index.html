@@ -881,7 +881,7 @@ function renderGoal() {
       const active=m.tasks.some(t=>t.status==='in_progress');
       return `<section class="stage ${active?'live-stage':''}" style="--tone:var(--${m.done===m.tasks.length?'green':active?'accent':'gray'})">
       <h3>${esc(m.title)}<span>${m.done}/${m.tasks.length}</span></h3><small>${esc(m.acceptance)}</small>
-      ${m.tasks.map(t=>`<article>${esc(t.title)}<small>${esc(t.team)} #${t.number} · ${esc(t.owner||word('Unassigned'))} · ${esc(word(labels[t.status]||'Unavailable'))}</small><small>${esc(evidence(t))}</small></article>`).join('')}</section>`;
+      ${m.tasks.map(t=>`<article data-step="${esc(t.id)}">${esc(t.title)}<small>${esc(t.team)} #${t.number} · ${esc(t.owner||word('Unassigned'))} · ${esc(word(labels[t.status]||'Unavailable'))}</small><small>${esc(evidence(t))}</small></article>`).join('')}</section>`;
     }).join('')}</div>`;
   const title = `<div class="chatview"><div class="chathead"><button class="back" data-a="goal-back" aria-label="${label('Back')}">${I.back}</button><span class="t"><div class="n">${esc(T?.name||word('Project'))}</div><div class="s">${label('Goals')} · ${label('Milestones')}</div></span></div>`;
   if (milestones && !g?.total) return title+'<div class="goalmap">'+milestones+'</div></div>';
@@ -1183,6 +1183,26 @@ function keepEditor(main, html, current) {
   return true;
 }
 
+// A step can move when another team edits an earlier milestone. Keep the
+// visible task anchored by ID, even if a different project uses its number.
+function goalScrollRestorer() {
+  const map = $('.goalmap');
+  if (!map || map.scrollTop <= 0) return;
+  const scroll = map.scrollTop;
+  const top = map.getBoundingClientRect().top;
+  const row = Array.from(map.querySelectorAll('[data-step]')).find(item => item.getBoundingClientRect().bottom > top);
+  const id = row?.dataset.step;
+  const offset = row && row.getBoundingClientRect().top - top;
+  return () => {
+    const next = $('.goalmap');
+    if (!next) return;
+    const match = id && next.querySelector('[data-step="' + CSS.escape(id) + '"]');
+    next.scrollTop = match
+      ? next.scrollTop + match.getBoundingClientRect().top - next.getBoundingClientRect().top - offset
+      : scroll;
+  };
+}
+
 function render() {
   if (!S) return;
   const ae = document.activeElement;
@@ -1210,8 +1230,10 @@ function render() {
   const edge = !atBottom && th.getBoundingClientRect ? th.getBoundingClientRect().top : null;
   const anchor = edge === null ? null : oldRows.find(row => row.getBoundingClientRect().top >= edge);
   const oldTop = anchor?.getBoundingClientRect().top;
+  const restoreGoal = view === 'goal' ? goalScrollRestorer() : null;
   const retained = focused && keepEditor(main, html, ae);
   if (!retained) main.innerHTML = html;
+  restoreGoal?.();
   if (view === 'chat') updateGlod();
   if (main.animate && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
     const timing = {duration: 240, easing: 'cubic-bezier(.2,.8,.2,1)'};
