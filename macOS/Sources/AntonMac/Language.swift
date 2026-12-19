@@ -59,7 +59,8 @@ struct Words {
         switch value {
         case "off": return self("Stopped")
         case "error", "failed": return self("Error")
-        case "working", "in_progress": return self("Working")
+        case "working", "in_progress", "inprogress": return self("Working")
+        case "missing": return self("Unavailable")
         case "paused": return self("Paused")
         case "waiting", "blocked": return self("Waiting")
         case "offline": return self("Offline")
