@@ -1848,25 +1848,34 @@ impl Supervisor {
             if let Some(old_pid) = s.runtime(&m.id).pid {
                 let _ = terminate_persisted_pid(s, team_id, &m.id, &m.name, old_pid, None);
             }
-            s.update_runtime(&m.id, |rt| {
-                rt.status = RunStatus::Idle;
-                rt.pid = None;
-                rt.activity = "Redo".into();
-                rt.last_error = None;
-                if opts.fresh_sessions {
-                    rt.session_id = None;
-                }
-            })?;
         }
+        let start = |store: &Store| -> Result<()> {
+            for m in &roster {
+                store.update_runtime(&m.id, |rt| {
+                    rt.status = RunStatus::Idle;
+                    rt.pid = None;
+                    rt.activity = "Redo".into();
+                    rt.last_error = None;
+                    if opts.fresh_sessions {
+                        rt.session_id = None;
+                    }
+                })?;
+            }
+            if !automatic {
+                crate::delegation::set_owner_stopped(store, team_id, false)?;
+            }
+            store.add_log(team_id, "jarvis", LogKind::System, "Teamet startades")
+        };
         s.check_delivery()?;
-        if automatic {
-            if !crate::delegation::can_auto_start(s, team_id)? {
+        if personal {
+            let text = opts.brief.as_deref().unwrap_or_default();
+            s.send_owner_with(team_id, crate::assistant::NAME, text, start)?;
+        } else {
+            if automatic && !crate::delegation::can_auto_start(s, team_id)? {
                 return Ok(report);
             }
-        } else {
-            crate::delegation::set_owner_stopped(s, team_id, false)?;
+            start(s)?;
         }
-        s.add_log(team_id, "jarvis", LogKind::System, "Teamet startades")?;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.launched.insert(team_id.to_string());
@@ -1879,13 +1888,9 @@ impl Supervisor {
                 inner.fresh_handoffs.remove(&m.id);
             }
         }
-        if let Some(b) = opts.brief.as_deref().filter(|b| !b.trim().is_empty()) {
+        if let Some(b) = opts.brief.as_deref().filter(|b| !personal && !b.trim().is_empty()) {
             let recipient = if team_id == crate::assistant::ID { crate::assistant::NAME } else { "lead" };
-            if personal {
-                s.send_owner_message(team_id, recipient, b)?;
-            } else {
-                s.send_message(team_id, USER, recipient, b)?;
-            }
+            s.send_message(team_id, USER, recipient, b)?;
         }
         Ok(report)
     }

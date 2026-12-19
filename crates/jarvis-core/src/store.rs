@@ -1651,24 +1651,34 @@ impl Store {
     /// Stores a message and queues it for every recipient agent.
     /// `to` is a member name, `team` (everyone except the sender) or `user`.
     pub fn send_message(&mut self, team_id: &str, from: &str, to: &str, text: &str) -> Result<Message> {
-        self.send_message_for(team_id,from,to,text,BUSY_DEADLINE)
+        self.send_message_for(team_id,from,to,text,BUSY_DEADLINE, |_| Ok(()))
     }
 
     /// The composer keeps its draft until the message and its inbox rows are committed.
     pub fn send_owner_message(&mut self, team_id: &str, to: &str, text: &str) -> Result<Message> {
+        self.send_owner_with(team_id, to, text, |_| Ok(()))
+    }
+
+    /// A cold conversation starts only if its first inbox entry commits.
+    pub(crate) fn send_owner_with(
+        &mut self, team_id: &str, to: &str, text: &str, on_queue: impl Fn(&Store) -> Result<()>,
+    ) -> Result<Message> {
         self.check_delivery()?;
         let wait = if self.delivery_cancelled.is_some() {
             Duration::from_secs(3)
         } else {
             Duration::ZERO
         };
-        match self.send_message_for(team_id, USER, to, text, wait) {
+        match self.send_message_for(team_id, USER, to, text, wait, on_queue) {
             Err(e) if is_busy_anyhow(&e) => bail!("Databasen är upptagen. Meddelandet skickades inte. Försök igen."),
             result => result,
         }
     }
 
-    fn send_message_for(&mut self, team_id: &str, from: &str, to: &str, text: &str, deadline: Duration) -> Result<Message> {
+    fn send_message_for(
+        &mut self, team_id: &str, from: &str, to: &str, text: &str, deadline: Duration,
+        on_queue: impl Fn(&Store) -> Result<()>,
+    ) -> Result<Message> {
         if team_id == crate::assistant::ID
             && !((from == USER && to == crate::assistant::NAME)
                 || (from == crate::assistant::NAME && to == USER)
@@ -1729,6 +1739,8 @@ impl Store {
                     )?;
                 }
             }
+            on_queue(self)?;
+            self.check_delivery()?;
             tx.commit()?;
             Ok(msg)
         })
