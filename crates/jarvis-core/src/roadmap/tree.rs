@@ -157,7 +157,7 @@ pub(crate) fn worker_line(store: &Store, team: &str, member: &str) -> Result<Opt
 }
 
 pub(super) fn read(store: &Store, owner: &str) -> Result<Option<Roadmap>> {
-    let running = store.get_meta("running_build_commit");
+    let running = crate::status::running_release_commit(store);
     let mut query=store.conn().prepare(
         "SELECT root.title,g.id,g.title,g.acceptance,l.number,p.name,t.title,t.assignee,t.status,p.project_path,
                 (SELECT tested_revision FROM org_task_test WHERE task_id=t.id AND team_id=t.team_id)

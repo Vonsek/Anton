@@ -1,7 +1,7 @@
 //! One verified status source for the whole system.
 //!
 //! Status is derived from three real sources only: the task board (SQLite), Git (`main` and
-//! local branches) and the release build metadata. It has exactly five states:
+//! local branches) and the running executable. It has exactly five states:
 //!
 //! `planned` -> `in_progress` -> `implemented` -> `tested` -> `active`
 //!
@@ -402,25 +402,24 @@ pub fn release_commit_from_dir(dir: &Path) -> Option<String> {
     None
 }
 
-/// Commit of the release build running now. The GUI records its embedded build commit in
-/// `meta.running_build_commit`; release folder metadata is a fallback.
+/// Only a process that has opened the profile can report the running version.
+/// A release directory and the updater's staged commit describe candidates.
 pub fn running_release_commit(store: &Store) -> Option<String> {
-    for key in ["running_build_commit", "release_commit"] {
-        if let Some(c) = store.get_meta(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-            return Some(c);
-        }
-    }
-    let source = crate::selfbuild::find_source(store)?;
-    let dir = crate::selfbuild::release_dir(&source);
-    release_commit_from_dir(&dir)
+    store.get_meta("running_build_commit")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "unknown")
 }
 
-/// Records the commit embedded in this executable as the running build.
-pub fn record_running_build(store: &Store, commit: &str) {
+/// Clear the previous process's version when the new executable has no stamp.
+pub fn record_running_build(store: &Store, commit: &str) -> Result<()> {
     let c = commit.trim();
-    if !c.is_empty() && c != "unknown" {
-        let _ = store.set_meta("running_build_commit", c);
+    if c.is_empty() || c == "unknown" {
+        return store.retry_write(|| {
+            store.conn().execute("DELETE FROM meta WHERE key='running_build_commit'", [])?;
+            Ok(())
+        });
     }
+    store.set_meta("running_build_commit", c)
 }
 
 /// The single read function: status of a task (#number/title) or feature.
@@ -509,6 +508,7 @@ where
     };
 
     let claimed = task.as_ref().and_then(|t| t.checkout_by.clone());
+    let release = running_release_commit(store);
     let state = derive_state(
         task.is_some(),
         task.as_ref().map(|t| t.status),
@@ -516,12 +516,11 @@ where
         branch.is_some(),
         committed.as_deref(),
         tested_commit.is_some(),
-        running_release_commit(store).as_deref(),
+        release.as_deref(),
         facts.main_commit.as_deref(),
     );
     let Some(state) = state else { return Ok(None) };
 
-    let release = running_release_commit(store);
     let detail = match state {
         State::Planned => "finns på tavlan, inte påbörjad".to_string(),
         State::InProgress => {
@@ -770,6 +769,12 @@ mod tests {
         let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
         assert_eq!(info.state, State::Tested, "{info:?}");
 
+        // A release may be staged on disk or left over from an older process.
+        s.set_meta("release_commit", &main).unwrap();
+        let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+        assert_eq!(info.state, State::Tested, "a staged build is not running");
+        assert!(info.release_commit.is_none());
+
         // Running build is older than main: active != implemented; it stays tested.
         s.set_meta("running_build_commit", &older).unwrap();
         let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
@@ -813,9 +818,11 @@ mod tests {
     #[test]
     fn running_build_commit_meta_wins_and_unknown_is_not_recorded() {
         let (s, _, _, _tmp) = team_and_task(TaskStatus::Todo);
-        record_running_build(&s, "unknown");
+        record_running_build(&s, "unknown").unwrap();
         assert!(s.get_meta("running_build_commit").is_none());
-        record_running_build(&s, "1234567890");
+        record_running_build(&s, "1234567890").unwrap();
         assert_eq!(s.get_meta("running_build_commit").as_deref(), Some("1234567890"));
+        record_running_build(&s, "unknown").unwrap();
+        assert!(running_release_commit(&s).is_none(), "must not inherit a prior process version");
     }
 }

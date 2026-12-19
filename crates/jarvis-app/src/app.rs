@@ -227,9 +227,7 @@ impl JarvisApp {
         sup.use_single_voice();
         theme::install(&cc.egui_ctx);
         let store = Store::open(&data_dir.join("jarvis.db"))?;
-        if let Some(commit) = option_env!("ANTON_BUILD_COMMIT") {
-            jarvis_core::status::record_running_build(&store, commit);
-        }
+        jarvis_core::status::record_running_build(&store, option_env!("ANTON_BUILD_COMMIT").unwrap_or(""))?;
         let persisted: Persisted = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY))
             .unwrap_or_else(|| Persisted { theme: theme::ThemeChoice::Dark, ..Default::default() });
         let mut app = JarvisApp {
@@ -340,9 +338,7 @@ impl JarvisApp {
         sup.use_single_voice();
         theme::install(ctx);
         let store = Store::open(&data_dir.join("jarvis.db"))?;
-        if let Some(commit) = option_env!("ANTON_BUILD_COMMIT") {
-            jarvis_core::status::record_running_build(&store, commit);
-        }
+        jarvis_core::status::record_running_build(&store, option_env!("ANTON_BUILD_COMMIT").unwrap_or(""))?;
         let mut app = JarvisApp {
             snap: Snapshot::default(),
             store,

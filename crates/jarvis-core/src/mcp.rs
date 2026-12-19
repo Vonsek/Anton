@@ -1437,7 +1437,7 @@ mod tests {
         assert_eq!(steps()[0]["tested_revision"],sha);
         assert!(steps()[1]["tested_revision"].is_null());
         assert_eq!(steps()[0]["running"],false);
-        crate::status::record_running_build(&s,&sha);
+        crate::status::record_running_build(&s,&sha).unwrap();
         assert_eq!(steps()[0]["running"],true);
         write("failed",&task.id,"runner","fail");
         assert!(steps()[0]["tested_revision"].is_null());
