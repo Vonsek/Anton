@@ -432,7 +432,7 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
         ui.request_repaint();
     }
     let msgs = &msgs[start..];
-    let mut last_day = String::new();
+    let mut last_day = None;
     // Only animate arrivals in this conversation. Loading older history never replays it.
     let now = ui.input(|i| i.time);
     let reduced = motion::reduced();
@@ -444,9 +444,14 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
     let mut visible = None;
     let mut correction = 0.;
     for (index, m) in msgs.iter().enumerate() {
-        let (day, _) = theme::day_rail(m.created_at);
+        // Different years can share the same displayed weekday and date.
+        // Only format text when drawing the rail for a new local day.
+        let day = chrono::DateTime::from_timestamp_millis(m.created_at)
+            .map(|t| t.with_timezone(&chrono::Local).date_naive());
         if day != last_day {
-            day_rail(ui, m.created_at);
+            if day.is_some() {
+                day_rail(ui, m.created_at);
+            }
             last_day = day;
         }
         let top = ui.cursor().top();
@@ -470,7 +475,8 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
         ui.ctx().request_discard("Keep the visible message in place");
         return false; // The temporarily shifted frame must not mark a reply as read.
     }
-    let reading = ui.stack().kind() == Some(egui::UiKind::ScrollArea)
+    // ScrollArea places a margin frame between the viewport and its content.
+    let reading = ui.stack().contained_in(egui::UiKind::ScrollArea)
         && ui.min_rect().bottom() > clip.bottom() + 1.;
     if let Some((id, top)) = visible.filter(|_| reading) {
         ui.data_mut(|d| d.insert_temp(anchor_id, ReadingAnchor { message: id.clone(), top }));
