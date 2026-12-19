@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 const PAGE: &str = include_str!("../mobile/index.html");
+const WORDS: &str = include_str!("../../../locales/translations.json");
 const ICON: &[u8] = include_bytes!("../../../assets/jarvis-256.png");
 // The phone uses the desktop typeface: regular text, semibold names, medium labels.
 const FONT_TEXT: &[u8] = include_bytes!("../../../assets/fonts/Manrope-400.ttf");
@@ -337,7 +338,8 @@ fn handle(ctx: &mut Ctx, mut req: tiny_http::Request) {
 
     match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
-            let page = PAGE.replace("{{KEY}}", token);
+            // Catalog strings are data, even when they contain an HTML end tag.
+            let page = PAGE.replace("{{KEY}}", token).replace("{{WORDS}}", &WORDS.replace('<', r"\u003c"));
             let cookie = format!("jk={token}; Path=/; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict");
             respond(req, 200, "text/html; charset=utf-8", page.into_bytes(), &[("Set-Cookie", cookie)]);
         }
@@ -999,6 +1001,25 @@ mod tests {
     }
 
     #[test]
+    fn phone_page_serves_the_shared_languages_and_approval_labels() {
+        let e = env();
+        let html = ureq::get(&format!("{}/", e.base))
+            .set("X-Jarvis-Key", &e.token).call().unwrap().into_string().unwrap();
+        let raw = html.split_once(r#"<script type="application/json" id="catalog">"#)
+            .expect("catalog tag").1.split_once("</script>").expect("catalog end").0;
+        let catalog: Value = serde_json::from_str(raw).expect("host must supply JSON");
+        let choices = catalog["languages"].as_array().unwrap();
+        assert_eq!(choices.len(), 21);
+        let sv = choices.iter().position(|x| x["id"] == "sv").unwrap();
+        for (key, translation) in [("Allow", "Tillåt"), ("Deny", "Neka"),
+                ("Attach file", "Bifoga fil"), ("Thinking…", "Tänker…"),
+                ("Pause heavy work", "Pausa allt tungt"), ("Resume", "Återuppta"), ("Stop agent", "Stoppa agent")] {
+            assert_eq!(catalog["messages"][key][sv], translation);
+        }
+        assert!(!raw.contains('<'));
+    }
+
+    #[test]
     fn the_page_puts_no_data_in_inline_handlers() {
         for bad in ["onclick=\"", "oninput=\"", "onchange=\"", "localStorage.setItem('jk'"] {
             assert!(!PAGE.contains(bad), "{bad} lets a team or member name break out into script");
@@ -1012,9 +1033,9 @@ mod tests {
     fn the_phone_page_is_calm_and_reachable() {
         for need in [
             "prefers-color-scheme:dark", "env(safe-area-inset-bottom)", "env(safe-area-inset-left)", "font:-apple-system-body",
-            "prefers-reduced-motion:reduce", "::placeholder", ">Tillåt</button>", ">Neka</button>",
+            "prefers-reduced-motion:reduce", "::placeholder", ">${label('Allow')}</button>", ">${label('Deny')}</button>",
             "<div class=\"bar\">${compose('jarvis'", "case 'stop': stopWork(", "/api/interrupt",
-            "class=\"pinned-needs\"", "Bifoga fil", "/api/upload",
+            "class=\"pinned-needs\"", "label('Attach file')", "/api/upload",
         ] {
             assert!(PAGE.contains(need), "phone page lacks {need}");
         }
@@ -1038,7 +1059,7 @@ mod tests {
         // While the lead works, the chat shows that it is thinking.
         assert!(PAGE.contains("class=\"msg typing\"") && PAGE.contains("@keyframes think"));
         // An unread reply is more important than "Tänker…" in the chat list.
-        assert!(PAGE.contains("busy && !unread ? 'Tänker…'"));
+        assert!(PAGE.contains("busy && !unread ? word('Thinking…')"));
         assert!(!PAGE.contains("Snabbsvar"));
         assert!(PAGE.contains("m.text.slice(2)"));
     }
@@ -1521,7 +1542,7 @@ mod tests {
         assert_eq!(v["mode"], "balanced");
         assert_eq!(v["effective_build_threads"], 4);
 
-        for need in ["Pausa allt tungt", "Återuppta", "Stoppa agent"] {
+        for need in ["label('Pause heavy work')", "label('Resume')", "label('Stop agent')"] {
             assert!(PAGE.contains(need), "phone page must expose {need}");
         }
     }

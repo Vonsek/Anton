@@ -215,12 +215,25 @@ button:active{transform:scale(.97)}
 .respond span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .compose.editing .att,.compose.editing .mic{display:none}
 .compose.editing .send{width:auto;padding-inline:12px;border-radius:20px}
+.language{position:relative;display:grid;place-items:center;flex:none;width:2.75rem;height:2.75rem;color:var(--ink2)}
+.language select{position:absolute;inset:0;width:100%;height:100%;font-size:1rem;cursor:pointer;opacity:0}
+.language:focus-within{outline:2px solid var(--accent-ink);outline-offset:1px}
+#conn{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#top .live{margin-inline-start:auto}
+@media(max-width:370px){#top{gap:.15rem}#conn{position:absolute;clip-path:inset(50%);width:1px}}
+[dir=rtl] #glod.mini{left:auto;right:calc(var(--right) + 3.2rem)}
+[dir=rtl] .back svg,[dir=rtl] .cta span[aria-hidden]{transform:scaleX(-1)}
+[dir=rtl] .live{margin-left:0}
+[dir=rtl] .chat-row,[dir=rtl] .start,[dir=rtl] .stage,[dir=rtl] .msg{text-align:start}
+[dir=rtl] .msg small{direction:rtl}
+[dir=rtl] .start strong{font-family:inherit;font-size:clamp(2rem,8vw,3rem);line-height:1.35}
 </style>
 </head>
 <body>
 <header id="top">
   <div class="brand"><svg viewBox="0 0 27 22" aria-hidden="true"><path d="M0 22 11 0H15L18 6 9 22ZM12 22 20 9 27 22H20L18 18 16 22Z"/></svg>Anton</div>
   <div class="live"><span id="dot" class="dot"></span><span id="conn">Ansluter…</span></div>
+  <label class="icon-btn language"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg><select id="language"></select></label>
   <button id="conv" class="icon-btn" aria-label="Samtalsläge" title="Samtalsläge"></button>
   <button id="speak" class="icon-btn" aria-label="Läs upp svar"></button>
 </header>
@@ -230,6 +243,7 @@ button:active{transform:scale(.97)}
 <main id="main"></main>
 <input id="filepick" type="file" multiple hidden>
 <div id="toast" role="status" aria-live="polite"></div>
+<script type="application/json" id="catalog">{{WORDS}}</script>
 <script src="/glod.js"></script>
 <script>
 const KEY = "{{KEY}}";
@@ -252,8 +266,6 @@ const I = {
 if (location.search.includes('k=')) history.replaceState(null, '', '/');
 
 let lastHtml = '', S = null, view = 'list', teamId = null, T = null, drafts = {}, attached = {}, attachTarget = null, lastSpoken = 0, firstLoad = true, gzoom = 1, agentName = null;
-const stLabel = {working:'Arbetar', waiting:'Vantar pa ditt OK', error:'Fel', idle:'Vantar', paused:'Pausad', offline:'Avstangd'};
-const stWord = s => stLabel[s] || s || '';
 let searchQ = '', searchHits = [], searchTimer = null;
 // Compare accepted replies instead of dropping slow replies on every polling interval.
 let teamSent = 0, teamApplied = 0, stateSent = 0, stateApplied = 0;
@@ -263,31 +275,67 @@ let conv = null;
 let convGen = 0, convStarting = 0;
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const ago = ms => { const s = Math.max(0, (Date.now() - ms) / 1000); return s < 60 ? 'nyss' : s < 3600 ? Math.floor(s/60) + ' min' : s < 86400 ? Math.floor(s/3600) + ' h' : Math.floor(s/86400) + ' d'; };
-
+// The labels ship with the host. A device preference never changes message text,
+// team identifiers, the activity protocol or another client's language.
+const catalog = JSON.parse(document.getElementById('catalog').textContent);
+const languages = catalog.languages;
+function languageIndex(tag) {
+  if (!tag) return -1;
+  const full = languages.findIndex(l => l.id === tag);
+  return full >= 0 ? full : languages.findIndex(l => l.id.split('-')[0] === tag.split('-')[0]);
+}
+const storedLanguage = languageIndex(localStorage.getItem('anton_language'));
+let language = storedLanguage >= 0 ? storedLanguage : Math.max(0, languageIndex(navigator.language));
+const word = key => catalog.messages[key]?.[language] || key;
+const label = key => esc(word(key));
+let relativeTime;
+const phaseNames = {Redo:'Ready',Lyssnar:'Listening',Talar:'Speaking',Analyserar:'Analyzing',
+  'Söker':'Searching','Tänker':'Thinking…',Arbetar:'Working',Kontrollerar:'Checking',
+  'Väntar på dig':'Waiting for approval',Fel:'Error'};
+const statusNames = {working:'Working',waiting:'Waiting for approval',error:'Error',
+  idle:'Waiting',paused:'Paused',offline:'Stopped'};
+const stWord = s => statusNames[s] ? word(statusNames[s]) : s || '';
+function applyLanguage() {
+  const {id, rtl} = languages[language];
+  document.documentElement.lang = id;
+  document.documentElement.dir = rtl ? 'rtl' : 'ltr';
+  relativeTime = new Intl.RelativeTimeFormat(id,{style:'narrow'});
+  $('#language').setAttribute('aria-label',word('Language'));
+  $('#language').value = id;
+  $('#speak').setAttribute('aria-label',word('Read replies aloud'));
+  $('#conv').title = word('Voice mode');
+  setConvBtn();
+  $('#conn').textContent = word(S ? 'Online' : 'Connecting…');
+}
+function ago(ms) {
+  const s = Math.max(0, (Date.now() - ms) / 1000);
+  if (s < 60) return word('Just now');
+  const [size, unit] = s < 3600 ? [60,'minute'] : s < 86400 ? [3600,'hour'] : [86400,'day'];
+  return relativeTime.format(-Math.floor(s/size), unit);
+}
 function toast(t, err) { const e = $('#toast'); e.textContent = t; e.className = 'show' + (err ? ' err' : ''); clearTimeout(e._t); e._t = setTimeout(() => e.className = '', 2600); }
 
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {headers:{'X-Jarvis-Key':KEY}} :
     {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type': body instanceof Blob ? 'audio/wav' : 'application/json'}, body: body instanceof Blob ? body : JSON.stringify(body)});
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || ('Fel ' + r.status));
+  if (!r.ok) throw new Error(j.error || (word('Error') + ' ' + r.status));
   return j;
 }
 async function act(what, body, okText) {
-  try { const r = await api('/api/' + what, body); if (okText !== false) toast(okText || r.message || 'Klart'); await poll(); }
+  try { await api('/api/' + what, body); if (okText !== false) toast(okText || word('Done')); await poll(); }
   catch (e) { toast(e.message, true); }
 }
 
 function setSpeakBtn() { const b = $('#speak'); b.innerHTML = speakOn ? I.spkOn : I.spkOff; b.classList.toggle('on', speakOn); b.setAttribute('aria-pressed', speakOn); }
-$('#speak').onclick = () => { speakOn = !speakOn; localStorage.setItem('speak', speakOn ? '1' : '0'); setSpeakBtn(); say(speakOn ? 'Uppläsning på' : ''); toast(speakOn ? 'Anton läser upp svaren' : 'Uppläsning av'); };
+$('#speak').onclick = () => { speakOn = !speakOn; localStorage.setItem('speak', speakOn ? '1' : '0'); setSpeakBtn(); say(speakOn ? word('Read replies aloud') : ''); toast(word('Read replies aloud') + ' · ' + word(speakOn ? 'Start' : 'Stop')); };
 setSpeakBtn();
 function say(text) {
   if (!text || !window.speechSynthesis) return;
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text.slice(0, 600));
-  u.lang = 'sv-SE';
-  const v = speechSynthesis.getVoices().find(v => v.lang && v.lang.startsWith('sv'));
+  u.lang = languages[language].id;
+  const v = speechSynthesis.getVoices().find(v => v.lang && v.lang.split('-')[0] === u.lang.split('-')[0]);
   if (v) u.voice = v;
   u.onstart = () => updateGlod('Talar');
   u.onend = u.onerror = () => updateGlod();
@@ -296,13 +344,23 @@ function say(text) {
 
 // ---- Conversation mode: listen continuously, send when the owner pauses, speak the reply,
 // and stop speaking when the owner cuts in. Audio goes to the paired PC over /api/voice.
-function setConvBtn() { const b = $('#conv'); if (!b) return; b.innerHTML = I.mic; b.classList.toggle('on', convOn); b.setAttribute('aria-pressed', convOn); b.setAttribute('aria-label', convOn ? 'Samtalsläge på' : 'Samtalsläge'); }
+function setConvBtn() { const b = $('#conv'); if (!b) return; b.innerHTML = I.mic; b.classList.toggle('on', convOn); b.setAttribute('aria-pressed', convOn); b.setAttribute('aria-label', word(convOn ? 'End voice mode' : 'Voice mode')); }
 function convTarget() { return (view === 'chat' && teamId) ? teamId : 'jarvis'; }
-$('#conv').onclick = () => { convOn = !convOn; setConvBtn(); if (convOn) startConv(); else stopConv(); toast(convOn ? 'Samtalsläge på – prata, jag skickar när du tystnar' : 'Samtalsläge av'); };
-setConvBtn();
+$('#conv').onclick = () => { convOn = !convOn; setConvBtn(); if (convOn) startConv(); else stopConv(); toast(convOn ? word('Voice mode sends when you pause.') : word('Voice mode off')); };
+$('#language').innerHTML = languages.map(l => '<option lang="'+esc(l.id)+'" value="'+esc(l.id)+'">'+esc(l.name)+'</option>').join('');
+applyLanguage();
+$('#language').onchange = e => {
+  const index = languageIndex(e.target.value);
+  if (index < 0) return;
+  language = index;
+  localStorage.setItem('anton_language', languages[index].id);
+  applyLanguage();
+  lastHtml = '';
+  render();
+};
 async function startConv() {
   if (conv) return;
-  if (!navigator.mediaDevices?.getUserMedia) { toast('Mikrofonen kräver https-adressen från Tailscale.', true); convOn = false; setConvBtn(); return; }
+  if (!navigator.mediaDevices?.getUserMedia) { toast(word('Microphone access needs the Tailscale HTTPS link.'), true); convOn = false; setConvBtn(); return; }
   // Guard pending getUserMedia: a stop or navigation while the permission prompt is open
   // bumps convGen, so the late stream is closed instead of starting a stale session.
   const token = ++convGen;
@@ -338,7 +396,7 @@ async function startConv() {
     src.connect(proc); proc.connect(ac.destination);
   } catch (err) {
     if (token !== convGen) return;
-    toast('Fick inte använda mikrofonen: ' + err.message, true); convOn = false; setConvBtn();
+    toast(word('Cannot access the microphone') + ' · ' + err.message, true); convOn = false; setConvBtn();
   } finally {
     if (convStarting === token) convStarting = 0;
   }
@@ -374,7 +432,7 @@ async function finishConv(c) {
   try {
     const j = await api('/api/voice?local=1', wav16k(chunks, c.rate));
     if (conv !== c || convGen !== myGen) return; // stopped, restarted or navigated while transcribing
-    toast('Du sa: ' + j.text);
+    toast(word('You') + ' · ' + j.text);
     await sendText(target, j.text);
   } catch (err) {
     if (conv === c && convGen === myGen) toast(err.message, true);
@@ -389,12 +447,12 @@ const attr = o => Object.entries(o).map(([k, v]) => `data-${k}="${esc(v)}"`).joi
 
 // Only what needs a yes or no from the owner. Replies show up as unread chats instead.
 function needCard(n) {
-  if (n.kind === 'approve') { const p = n.perm; return `<div class="card need"><div class="k">${esc(n.team_name)} · ${esc(p.member)} vill</div>
+  if (n.kind === 'approve') { const p = n.perm; return `<div class="card need"><div class="k">${esc(n.team_name)} · ${esc(p.member)} · ${label('Waiting for approval')}</div>
     <div class="title">${esc(p.tool)}</div>${p.detail ? `<div class="mono">${esc(p.detail)}</div>` : ''}
-    <div class="row"><button class="btn" ${attr({a:'decide', id:p.id, allow:'0'})}>Neka</button>
-    <button class="btn go" ${attr({a:'decide', id:p.id, allow:'1'})}>Tillåt</button></div></div>`; }
-  return `<div class="card need fix"><div class="k">${esc(n.team_name)} · ${esc(n.member_name)} har stannat</div>
-    <div class="title">${esc(n.detail)}</div><div class="row"><button class="btn go" ${attr({a:'retry', member:n.member})}>Försök igen</button></div></div>`;
+    <div class="row"><button class="btn" ${attr({a:'decide', id:p.id, allow:'0'})}>${label('Deny')}</button>
+    <button class="btn go" ${attr({a:'decide', id:p.id, allow:'1'})}>${label('Allow')}</button></div></div>`; }
+  return `<div class="card need fix"><div class="k">${esc(n.team_name)} · ${esc(n.member_name)} · ${label('Stopped')}</div>
+    <div class="title">${esc(n.detail)}</div><div class="row"><button class="btn go" ${attr({a:'retry', member:n.member})}>${label('Try again')}</button></div></div>`;
 }
 const urgent = () => S.needs.filter(n => n.kind !== 'reply');
 
@@ -409,7 +467,7 @@ function chooseMessage(m) {
   if ($('#toast').className === 'show') $('#toast').className = '';
   cancelMessage(teamId);
   const edit = m.from === 'user';
-  const name = m.from === 'lead' ? (teamId === 'jarvis' ? 'Anton' : 'Lead') : m.from === 'jarvis' ? 'Anton' : m.from;
+  const name = m.from === 'lead' ? (teamId === 'jarvis' ? 'Anton' : word('Lead')) : m.from === 'jarvis' ? 'Anton' : m.from;
   const quote = name + ': ' + Array.from(m.text.replace(/^⚡ /,'').replace(/\s+/g,' ')).slice(0,140).join('');
   selection.set(teamId,{m,edit,saved:drafts[teamId] || '',quote});
   if (edit) drafts[teamId] = m.text;
@@ -419,14 +477,14 @@ function chooseMessage(m) {
 
 function compose(id, placeholder) {
   const sel = selection.get(id);
-  const prompt = sel ? `<div class="respond"><button ${attr({a:'cancel-msg',box:id})}>Avbryt</button><span>${sel.edit?'Redigerar historiken · Uppdrag körs inte om':esc(sel.quote)}</span></div>` : '';
+  const prompt = sel ? `<div class="respond"><button ${attr({a:'cancel-msg',box:id})}>${label('Cancel')}</button><span>${sel.edit?label('Editing only changes the history'):esc(sel.quote)}</span></div>` : '';
   const list = attached[id] || [];
   const chips = list.length ? `<div class="chips">` + list.map((f, i) =>
-    `<span class="chip"><span>${esc(f.name)}</span><button aria-label="Ta bort bilaga" ${attr({a:'rm-file', box:id, idx:String(i)})}>${I.close}</button></span>`
+    `<span class="chip"><span>${esc(f.name)}</span><button aria-label="${label('Remove attachment')}" ${attr({a:'rm-file', box:id, idx:String(i)})}>${I.close}</button></span>`
   ).join('') + `</div>` : '';
-  return `${prompt}${sel?.edit?"":chips}<div class="compose${sel?.edit?" editing":""}"><button class="att" aria-label="Bifoga fil" ${attr({a:'attach', box:id})}>${I.clip}</button><textarea id="in-${esc(id)}" data-box="${esc(id)}" rows="1" aria-label="${esc(placeholder)}" placeholder="${esc(placeholder)}">${esc(drafts[id] || '')}</textarea>
-    <button class="mic" id="mic-${esc(id)}" data-box="${esc(id)}" aria-label="Håll inne och prata">${I.mic}</button>
-    <button class="send" aria-label="${sel?.edit?'Spara ändring':'Skicka'}" ${attr({a:'send', box:id})}>${sel?.edit?'Spara':I.send}</button></div>`;
+  return `${prompt}${sel?.edit?"":chips}<div class="compose${sel?.edit?" editing":""}"><button class="att" aria-label="${label('Attach file')}" ${attr({a:'attach', box:id})}>${I.clip}</button><textarea id="in-${esc(id)}" data-box="${esc(id)}" rows="1" aria-label="${esc(placeholder)}" placeholder="${esc(placeholder)}">${esc(drafts[id] || '')}</textarea>
+    <button class="mic" id="mic-${esc(id)}" data-box="${esc(id)}" aria-label="${label('Hold to talk')}">${I.mic}</button>
+    <button class="send" aria-label="${label(sel?.edit?'Save':'Send')}" ${attr({a:'send', box:id})}>${sel?.edit?label('Save'):I.send}</button></div>`;
 }
 function grow(t) { const max = parseFloat(getComputedStyle(t).maxHeight) || 140; t.style.height = 'auto'; t.style.height = Math.min(max, t.scrollHeight) + 'px'; t.style.overflowY = t.scrollHeight > max ? 'auto' : 'hidden'; }
 
@@ -435,8 +493,8 @@ function grow(t) { const max = parseFloat(getComputedStyle(t).maxHeight) || 140;
 async function sendText(id, raw) {
   const text = String(raw ?? '').trim();
   if (!text) return;
-  if (id === 'jarvis') await act('say', {text}, 'Anton har fått det');
-  else { await act('say', {text, team: id, to: 'lead'}, 'Skickat till Lead'); await pollTeam(); }
+  if (id === 'jarvis') await act('say', {text}, word('Sent') + ' · Anton');
+  else { await act('say', {text, team: id, to: 'lead'}, word('Sent') + ' · ' + word('Lead')); await pollTeam(); }
 }
 
 async function send(id, textOverride) {
@@ -445,14 +503,14 @@ async function send(id, textOverride) {
   if (posting.has(id)) return;
   const sel = selection.get(id);
   const paths = sel?.edit ? [] : (attached[id] || []).map(f => f.path);
-  if (!text && !paths.length) { toast('Skriv något eller bifoga en fil först', true); return; }
+  if (!text && !paths.length) { toast(word('Type a message or attach a file'), true); return; }
   const original = drafts[id];
   posting.add(id);
   try {
     if (sel?.edit) {
       await api('/api/edit',{team:id,id:sel.m.id,expected:sel.m.text,text});
       cancelMessage(id);
-      toast('Ändringen sparades i historiken');
+      toast(word('Saved in history'));
     } else {
       const body = sel ? '> '+sel.quote+'\n\n'+text : text;
       await api('/api/say',{text:body,...(id==='jarvis'?{}:{team:id,to:'lead'}),...(paths.length?{files:paths}:{})});
@@ -478,21 +536,21 @@ function answerHtml(text) {
   }).join('\n');
 }
 function bubbles(list) {
-  if (!list.length) return '<div class="calm">Inga meddelanden än. Skriv något nedan.</div>';
+  if (!list.length) return `<div class="calm">${label('No messages yet')}</div>`;
   return list.map(m => {
     // A quick answer from the side channel used a marker in old histories.
     const isQuick = m.from !== 'user' && typeof m.text === 'string' && m.text.startsWith('⚡ ');
     const body = isQuick ? m.text.slice(2) : m.text;
-    const who = m.from === 'user' ? 'Du' : m.from === 'lead' ? (teamId === 'jarvis' ? 'Anton' : 'Lead') : m.from === 'jarvis' ? 'Anton' : m.from === 'discord' ? 'Discord' : esc(m.from);
-    const control = m.id ? `<button ${attr({a:'message',id:m.id})}>${m.from==='user'?'Redigera':'Svara'}</button>` : '';
+    const who = m.from === 'user' ? label('You') : m.from === 'lead' ? (teamId === 'jarvis' ? 'Anton' : word('Lead')) : m.from === 'jarvis' ? 'Anton' : m.from === 'discord' ? 'Discord' : esc(m.from);
+    const control = m.id ? `<button ${attr({a:'message',id:m.id})}>${label(m.from==='user'?'Edit':'Reply')}</button>` : '';
     return `<div data-id="${esc(m.id || String(m.at))}" data-at="${Number(m.at)}" class="msg ${m.from === 'user' ? 'me' : ''}"><small>${who==='Anton'?I.mark:''}${who} · ${ago(m.at)}${control}</small>${m.from === 'user' ? esc(body) : answerHtml(body)}</div>`;
   }).join('');
 }
 const initials = n => esc(String(n || '?').replace(/[^\p{L}\p{N}]/gu, '').slice(0, 2).toUpperCase() || '?');
 function greeting() {
   const hour = new Date().getHours();
-  const greeting = hour < 5 || hour >= 18 ? 'God kväll' : hour < 10 ? 'God morgon' : 'Hej';
-  return S.first_name ? greeting + ', <em>' + esc(S.first_name) + '</em>' : 'Hej, jag är <em>Anton</em>';
+  const greeting = label(hour < 5 || hour >= 18 ? 'Good evening' : hour < 10 ? 'Good morning' : 'Hello');
+  return S.first_name ? greeting + ', <em>' + esc(S.first_name) + '</em>' : '<em>Anton</em>';
 }
 
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
@@ -510,13 +568,14 @@ function updateGlod(override) {
   const phase = override || (window.speechSynthesis?.speaking ? 'Talar' :
     rec || conv ? 'Lyssnar' : S.needs.some(n=>n.kind==='approve') ? 'Väntar på dig' :
     active?.phase || (S.needs.some(n=>n.kind==='fix') ? 'Fel' : 'Redo'));
+  const phaseLabel = word(phaseNames[phase] || 'Ready');
   orb.dataset.phase = phase;
   orb.setAttribute('aria-pressed',String(convOn));
-  orb.setAttribute('aria-label', (convOn ? 'Avsluta samtalsläge' : 'Prata med Anton') + ' · ' + phase);
+  orb.setAttribute('aria-label', word(convOn ? 'End voice mode' : 'Talk to Anton') + ' · ' + phaseLabel);
   if (!conv) disk.style.removeProperty?.('--power');
-  if (phase !== 'Redo' && !orb.hidden && !mini) $('#conn').textContent = phase;
-  else if ($('#dot').className === 'dot ok') $('#conn').textContent = 'Live';
-  if (mini && !orb.hidden && $('.chathead .s')) $('.chathead .s').textContent = phase==='Redo' ? 'Din assistent för alla trådar' : phase;
+  if (phase !== 'Redo' && !orb.hidden && !mini) $('#conn').textContent = phaseLabel;
+  else if ($('#dot').className === 'dot ok') $('#conn').textContent = word('Online');
+  if (mini && !orb.hidden && $('.chathead .s')) $('.chathead .s').textContent = phase==='Redo' ? word('Your personal assistant') : phaseLabel;
 }
 orb.onclick = () => $('#conv').click();
 orb.onpointermove = event => {
@@ -532,9 +591,9 @@ reduced.addEventListener?.('change',()=>updateGlod());
 document.addEventListener('visibilitychange',()=>updateGlod());
 
 function chatRow(id, name, sub, last, unread, status, j, busy, quick, waiting) {
-  const prev = quick && !unread ? 'Lead svarar…' : busy && !unread ? 'Tänker…' : last ? (last.from === 'user' ? 'Du: ' : '') + last.text : sub;
-  const badge = waiting ? `<span class="wait-badge" aria-label="${waiting} väntar på ditt OK">${waiting} OK</span>`
-    : unread ? `<span class="unread" aria-label="${unread} olästa">${unread} ${unread === 1 ? 'nytt' : 'nya'}</span>` : '';
+  const prev = quick && !unread ? word('Thinking…') : busy && !unread ? word('Thinking…') : last ? (last.from === 'user' ? word('You') + ' · ' : '') + last.text : sub;
+  const badge = waiting ? `<span class="wait-badge" aria-label="${waiting} · ${label('Waiting for approval')}">${waiting} OK</span>`
+    : unread ? `<span class="unread" aria-label="${unread} · ${label('Unread')}">${unread}</span>` : '';
   return `<button class="chat-row" ${attr({a:'open', team:id})}>
     <span class="av ${j ? 'j' : ''}">${j ? I.mark : initials(name)}${status ? `<span class="dot s-${esc(status)}"></span>` : ''}</span>
     <span class="cr-main"><span class="cr-top"><span class="cr-name">${esc(name)}</span>${last ? `<span class="cr-time">${ago(last.at)}</span>` : ''}</span>
@@ -545,44 +604,44 @@ function chatRow(id, name, sub, last, unread, status, j, busy, quick, waiting) {
 function renderList() {
   const needs = urgent();
   const q = searchQ.trim().toLowerCase();
-  let h = !q && needs.length ? `<h2>Behöver dig <span class="count">${needs.length}</span></h2>` + needs.map(needCard).join('') : '';
+  let h = !q && needs.length ? `<h2>${label('Needs your attention')} <span class="count">${needs.length}</span></h2>` + needs.map(needCard).join('') : '';
   if (!q && S.resources) {
     const r = S.resources;
-    const modeLabel = r.mode === 'balanced' ? 'Balanserat' : r.mode === 'performance' ? 'Prestanda' : 'Tyst';
+    const modeLabel = word(r.mode === 'balanced' ? 'Balanced' : r.mode === 'performance' ? 'Performance' : 'Quiet');
     const btn = r.paused_heavy
-      ? `<button class="btn go" data-a="resume-heavy">Återuppta</button>`
-      : `<button class="btn" data-a="pause-heavy">Pausa allt tungt</button>`;
-    h += `<div class="card"><div class="k">Resurskö · ${esc(modeLabel)} · CPU-temp: ${esc(r.cpu_temp_label || 'saknar mätvärde')}</div>
+      ? `<button class="btn go" data-a="resume-heavy">${label('Resume')}</button>`
+      : `<button class="btn" data-a="pause-heavy">${label('Pause heavy work')}</button>`;
+    h += `<div class="card"><div class="k">${label('Resources')} · ${esc(modeLabel)} · CPU · ${esc(r.cpu_temp_label && r.cpu_temp_label !== 'saknar mätvärde' ? r.cpu_temp_label : word('Unavailable'))}</div>
       <div class="row">${btn}</div></div>`;
   }
-  h += `<div class="search-wrap">${I.search}<input id="search" class="search-in" type="search" aria-label="Sök i samtal" placeholder="Sök i samtal…" value="${esc(searchQ)}">${searchQ ? `<button class="search-clr" data-a="clear-search" aria-label="Rensa sökning">${I.close}</button>` : ''}</div>`;
+  h += `<div class="search-wrap">${I.search}<input id="search" class="search-in" type="search" aria-label="${label('Search conversations')}" placeholder="${label('Search conversations')}…" value="${esc(searchQ)}">${searchQ ? `<button class="search-clr" data-a="clear-search" aria-label="${label('Clear search')}">${I.close}</button>` : ''}</div>`;
   const jl = S.jarvis.at(-1);
   const jt = S.teams.find(t => t.jarvis) || {};
   const jLast = jl ? {from: jl.from, text: jl.text, at: jl.at} : null;
   let rows = '';
   if (!q) {
-    const preview = jt.lead_busy ? 'Anton tänker…' : jLast ? (jLast.from === 'user' ? 'Du: ' : '') + jLast.text : 'Jag hjälper dig med datorn och håller ihop dina trådar.';
-    const count = jt.unread ? `<span class="unread">${Number(jt.unread)} ${jt.unread === 1 ? 'oläst' : 'olästa'}</span>` : '';
+    const preview = jt.lead_busy ? 'Anton · ' + word('Thinking…') : jLast ? (jLast.from === 'user' ? word('You') + ' · ' : '') + jLast.text : word('Your personal assistant');
+    const count = jt.unread ? `<span class="unread">${Number(jt.unread)} ${label('Unread')}</span>` : '';
     h = `<button class="start" ${attr({a:'open', team:'jarvis'})}>
       <strong>${greeting()}<b>.</b></strong><span class="preview">${esc(preview)}</span>
-      <span class="cta">Prata med Anton ${count} <span aria-hidden="true">→</span></span></button>` + h;
+      <span class="cta">${label('Talk to Anton')} ${count} <span aria-hidden="true">→</span></span></button>` + h;
   } else if ('anton'.includes(q) || 'jarvis'.includes(q) || (jLast && jLast.text.toLowerCase().includes(q))) {
-    rows += chatRow('jarvis', 'Anton', 'Fråga, be om något eller ge en idé', jLast, jt.unread || 0, null, true, jt.lead_busy, jt.quick_answering, jt.perms || 0);
+    rows += chatRow('jarvis', 'Anton', word('Your personal assistant'), jLast, jt.unread || 0, null, true, jt.lead_busy, jt.quick_answering, jt.perms || 0);
   }
   for (const t of S.teams.filter(t => !t.jarvis)) {
-    const sub = t.launched ? (t.activity || t.headline || 'Lead') : 'Avstängt';
+    const sub = t.launched ? (t.activity || stWord(t.status) || word('Lead')) : word('Stopped');
     if (!q || t.name.toLowerCase().includes(q) || sub.toLowerCase().includes(q) || (t.last && t.last.text.toLowerCase().includes(q))) {
       rows += chatRow(t.id, t.name, sub, t.last, t.unread, t.launched ? t.status : 'off', false, t.lead_busy, t.quick_answering, t.perms || 0);
     }
   }
-  if (rows) h += `<h2>${q ? "Samtal" : "Andra trådar"}</h2><div class="list">${rows}</div>`;
+  if (rows) h += `<h2>${label(q ? 'Conversations' : 'Other conversations')}</h2><div class="list">${rows}</div>`;
   if (q && searchHits.length) {
-    h += `<h2>Meddelanden <span class="count">${searchHits.length}</span></h2><div class="list">` + searchHits.map(m =>
+    h += `<h2>${label('Messages')} <span class="count">${searchHits.length}</span></h2><div class="list">` + searchHits.map(m =>
       `<button class="chat-row" ${attr({a:'open', team:m.team})}><span class="cr-main"><span class="cr-top"><span class="cr-name">${esc(m.team_name)} · ${esc(m.from)}</span><span class="cr-time">${ago(m.at)}</span></span><span class="cr-prev">${esc(m.text)}</span></span></button>`
     ).join('') + `</div>`;
   }
-  if (q && !rows && !searchHits.length) h += `<div class="calm">Inga träffar för ”${esc(searchQ.trim())}”.</div>`;
-  h += `<div class="bar">${compose('jarvis', 'Skriv till Anton…')}</div>`;
+  if (q && !rows && !searchHits.length) h += `<div class="calm">${label('No matches')} ”${esc(searchQ.trim())}”.</div>`;
+  h += `<div class="bar">${compose('jarvis', word('Write a message'))}</div>`;
   return h;
 }
 
@@ -590,28 +649,28 @@ function renderChat() {
   const isJ = teamId === 'jarvis';
   const t = isJ ? null : S.teams.find(x => x.id === teamId);
   const name = isJ ? 'Anton' : (t ? t.name : (T ? T.name : ''));
-  let status = isJ ? 'Din assistent för alla trådar' : !t ? '' : !t.launched ? 'Avstängt' : t.working ? `${t.working} av ${t.members} jobbar${t.activity ? ' · ' + t.activity : ''}` : 'Lead lyssnar';
+  let status = isJ ? word('Your personal assistant') : !t ? '' : !t.launched ? word('Stopped') : t.working ? `${word('Working')} · ${t.working}/${t.members}${t.activity ? ' · ' + t.activity : ''}` : word('Ready');
   const list = isJ ? S.jarvis : T ? T.messages.filter(m => (m.from === 'user' && m.to === 'lead') || m.to === 'user') : [];
   const perms = isJ ? [] : (T ? T.perms : []);
   const teamObj = (isJ ? S.teams.find(x => x.jarvis) : t) || {};
   const busy = teamObj.lead_busy;
   const quick = teamObj.quick_answering || T?.quick_answering;
   const thinking = quick
-    ? `<div class="msg typing"><i><b></b><b></b><b></b></i>Lead svarar…</div>`
-    : busy ? `<div class="msg typing"><i><b></b><b></b><b></b></i>${isJ ? 'Anton' : 'Lead'} tänker…</div>` : '';
+    ? `<div class="msg typing"><i><b></b><b></b><b></b></i>${label('Thinking…')}</div>`
+    : busy ? `<div class="msg typing"><i><b></b><b></b><b></b></i>${isJ ? 'Anton' : 'Lead'} · ${label('Thinking…')}</div>` : '';
   const stopId = isJ ? S.jarvis_team : (t && t.launched && t.working ? t.id : null);
-  const stopRow = busy || (t && t.working) ? `<div class="bar-stop"><span>${esc(status)}</span><button class="stop" ${attr({a:'stop', team: stopId || ''})}>${I.stop}Stoppa</button></div>` : '';
+  const stopRow = busy || (t && t.working) ? `<div class="bar-stop"><span>${esc(status)}</span><button class="stop" ${attr({a:'stop', team: stopId || ''})}>${I.stop}${label('Stop')}</button></div>` : '';
   const pinned = perms.length ? `<div class="pinned-needs">${perms.map(p => needCard({kind:'approve', team_name:name, perm:p})).join('')}</div>` : '';
-  let h = `<div class="chatview"><div class="chathead"><button class="back" data-a="back" aria-label="Tillbaka till samtalen">${I.back}</button>
+  let h = `<div class="chatview"><div class="chathead"><button class="back" data-a="back" aria-label="${label('Back')}">${I.back}</button>
     <span class="av ${isJ ? 'j' : ''}">${isJ ? "" : initials(name)}</span>
-    <span class="t"><div class="n">${esc(name)}${isJ ? '' : ' · Lead'}</div><div class="s">${esc(status)}</div></span>${isJ ? '' : '<button class="headbtn" data-a="goal">Mål</button><button class="headbtn" data-a="graph" aria-label="Visa graf">Graf</button>'}</div>
-    <div class="thread" id="thread">${T || isJ ? bubbles(list.slice(-60)) + thinking : '<div class="calm">Laddar…</div>'}</div>${pinned}<div class="bar">`;
-  if (t && !t.launched) h += `<div class="notice">Teamet är avstängt. Det du skriver väntar tills det startar.<button class="mini" ${attr({a:'start', team:t.id})}>Starta</button></div>`;
+    <span class="t"><div class="n">${esc(name)}${isJ ? '' : ' · ' + label('Lead')}</div><div class="s">${esc(status)}</div></span>${isJ ? '' : `<button class="headbtn" data-a="goal">${label('Goals')}</button><button class="headbtn" data-a="graph">${label('Graph')}</button>`}</div>
+    <div class="thread" id="thread">${T || isJ ? bubbles(list.slice(-60)) + thinking : `<div class="calm">${label('Loading…')}</div>`}</div>${pinned}<div class="bar">`;
+  if (t && !t.launched) h += `<div class="notice">${label('Start the project to send a message.')}<button class="mini" ${attr({a:'start', team:t.id})}>${label('Start')}</button></div>`;
   const busyMembers = T ? (T.members || []).filter(m => m.status === 'working') : [];
   if (busyMembers.length) {
-    h += `<div class="notice">${busyMembers.map(m => `<button class="mini" ${attr({a:'stop-agent', member:m.id})}>Stoppa agent (${esc(m.name)})</button>`).join(' ')}</div>`;
+    h += `<div class="notice">${busyMembers.map(m => `<button class="mini" ${attr({a:'stop-agent', member:m.id})}>${label('Stop agent')} (${esc(m.name)})</button>`).join(' ')}</div>`;
   }
-  h += stopRow + compose(isJ ? 'jarvis' : teamId, isJ ? 'Skriv till Anton…' : 'Skriv till Lead…') + '</div></div>';
+  h += stopRow + compose(isJ ? 'jarvis' : teamId, word('Write a message')) + '</div></div>';
   return h;
 }
 
@@ -650,46 +709,46 @@ function graphSvg() {
       <text class="gi" x="${p.x}" y="${p.y + 5}" text-anchor="middle">${initials(m.name)}</text>
       <text class="gn" x="${p.x}" y="${p.y + (m.lead ? 41 : 37)}" text-anchor="middle">${esc(short)}</text></g>`;
   }
-  return `<svg id="gsvg" viewBox="0 0 360 330" role="img" aria-label="Teamets graf"><g id="gg" transform="translate(${cx} ${cy}) scale(${gzoom}) translate(${-cx} ${-cy})">${s}</g></svg>`;
+  return `<svg id="gsvg" viewBox="0 0 360 330" role="img" aria-label="${label('Graph')}"><g id="gg" transform="translate(${cx} ${cy}) scale(${gzoom}) translate(${-cx} ${-cy})">${s}</g></svg>`;
 }
 function renderGoal() {
   const g = T?.goal;
   const plan = T?.roadmap;
-  const labels = {todo:'Att göra',in_progress:'Pågår',review:'Granskas',done:'Klart på tavlan',missing:'Saknas'};
+  const labels = {todo:'Planned',in_progress:'Working',review:'In review',done:'Marked as done',missing:'Unavailable'};
   const evidence = t => t.tested_revision
-    ? 'Testad '+String(t.tested_revision).slice(0,8)+' · '+(t.running===true?'I drift':'Drift ej bekräftad')
-    : 'Test och drift ej bekräftade';
-  const milestones = T?.roadmap_error ? '<p>Kunde inte läsa milstolparna.</p>' : !plan ? '' :
-    `<div class="milestones"><strong>${esc(plan.title)}</strong><small>${plan.done} av ${plan.total} klara på tavlorna</small>
+    ? word('Verified by tests')+' · '+String(t.tested_revision).slice(0,8)+' · '+word(t.running===true?'Running on Windows':'Deployment unconfirmed')
+    : word('Not verified')+' · '+word('Deployment unconfirmed');
+  const milestones = T?.roadmap_error ? `<p>${label('Milestones')} · ${label('Unavailable')}</p>` : !plan ? '' :
+    `<div class="milestones"><strong>${esc(plan.title)}</strong><small>${label('Marked as done')} · ${plan.done}/${plan.total}</small>
     ${plan.milestones.map(m=>{
       const active=m.tasks.some(t=>t.status==='in_progress');
       return `<section class="stage ${active?'live-stage':''}" style="--tone:var(--${m.done===m.tasks.length?'green':active?'accent':'gray'})">
       <h3>${esc(m.title)}<span>${m.done}/${m.tasks.length}</span></h3><small>${esc(m.acceptance)}</small>
-      ${m.tasks.map(t=>`<article>${esc(t.title)}<small>${esc(t.team)} #${t.number} · ${esc(t.owner||'Ej tilldelad')} · ${esc(labels[t.status]||'Okänd')}</small><small>${esc(evidence(t))}</small></article>`).join('')}</section>`;
+      ${m.tasks.map(t=>`<article>${esc(t.title)}<small>${esc(t.team)} #${t.number} · ${esc(t.owner||word('Unassigned'))} · ${esc(word(labels[t.status]||'Unavailable'))}</small><small>${esc(evidence(t))}</small></article>`).join('')}</section>`;
     }).join('')}</div>`;
-  const title = '<div class="chatview"><div class="chathead"><button class="back" data-a="goal-back" aria-label="Till samtalet">'+I.back+'</button><span class="t"><div class="n">'+esc(T?.name||'Projekt')+'</div><div class="s">Mål och milstolpar</div></span></div>';
+  const title = `<div class="chatview"><div class="chathead"><button class="back" data-a="goal-back" aria-label="${label('Back')}">${I.back}</button><span class="t"><div class="n">${esc(T?.name||word('Project'))}</div><div class="s">${label('Goals')} · ${label('Milestones')}</div></span></div>`;
   if (milestones && !g?.total) return title+'<div class="goalmap">'+milestones+'</div></div>';
-  if (!g || !g.total) return title+'<div class="calm">'+(!T?'Laddar…':g?'Projektet har inga uppgifter än.':'Målstatus saknas på datorn.')+'</div></div>';
-  const stages = [['inprogress','Pågår',g.working,'accent'],['review','Granskas',g.review,'blue'],['todo','Planerat',g.planned,'gray'],['done','Klart på tavlan',g.done,'green']];
+  if (!g || !g.total) return title+`<div class="calm">${label(!T?'Loading…':g?'No tasks yet':'Unavailable')}</div></div>`;
+  const stages = [['inprogress','Working',g.working,'accent'],['review','In review',g.review,'blue'],['todo','Planned',g.planned,'gray'],['done','Marked as done',g.done,'green']];
   return title+`<div class="goalmap"><div class="progress"><div class="dial"><svg viewBox="0 0 100 100" aria-hidden="true"><circle cx="50" cy="50" r="44" fill="none" stroke="var(--rule)" stroke-width="6"/><circle class="arc" cx="50" cy="50" r="44" fill="none" stroke="var(--accent)" stroke-linecap="round" stroke-width="6" pathLength="100" stroke-dasharray="100" stroke-dashoffset="${100-g.percent}"/></svg>${g.percent}%</div>
-  <div><strong>${g.done} av ${g.total} klara</strong><small>Hela projekttavlan<br>Test och drift bekräftas separat.</small></div></div>
+  <div><strong>${label('Marked as done')} · ${g.done}/${g.total}</strong><small>${label('Whole project board')}<br>${label('Tests and deployment are tracked separately.')}</small></div></div>
   ${milestones}
-  ${stages.map(([status,name,n,tone])=>`<section class="stage ${status==='inprogress'&&n?'live-stage':''}" style="--tone:var(--${tone})"><h3>${name}<span>${n}</span></h3>
-  ${status==='done'?'<small>Listan visar senaste dygnet.</small>':''}
-  ${(T.tasks||[]).filter(t=>t.status===status).map(t=>`<article>${esc(t.title)}<small>#${t.n} · ${esc(t.who||'Ej tilldelad')}</small></article>`).join('')}</section>`).join('')}</div></div>`;
+  ${stages.map(([status,name,n,tone])=>`<section class="stage ${status==='inprogress'&&n?'live-stage':''}" style="--tone:var(--${tone})"><h3>${label(name)}<span>${n}</span></h3>
+  ${status==='done'?`<small>${label('Completed in the last 24 hours')}</small>`:''}
+  ${(T.tasks||[]).filter(t=>t.status===status).map(t=>`<article>${esc(t.title)}<small>#${t.n} · ${esc(t.who||word('Unassigned'))}</small></article>`).join('')}</section>`).join('')}</div></div>`;
 }
 function renderGraph() {
   const t = S && S.teams.find(x => x.id === teamId);
   const name = t ? t.name : (T ? T.name : '');
-  const status = !t ? '' : !t.launched ? 'Avstängt' : t.working ? `${t.working} av ${t.members} jobbar` : 'Lead lyssnar';
+  const status = !t ? '' : !t.launched ? word('Stopped') : t.working ? `${word('Working')} · ${t.working}/${t.members}` : word('Ready');
   const rows = T && T.members ? T.members.map(m => `<button class="card agrow" data-a="agent" data-name="${esc(m.name)}">
     <span class="av" style="width:38px;height:38px">${initials(m.name)}<span class="dot s-${esc(m.status)}"></span></span>
-    <span class="cr-main"><span class="cr-name">${esc(m.name)}${m.lead ? ' · Lead' : ''}</span><span class="cr-prev">${esc(agentNow(m))}</span></span></button>`).join('') : '';
-  return `<div class="chatview"><div class="chathead"><button class="back" data-a="back" aria-label="Tillbaka">${I.back}</button>
-    <span class="t"><div class="n">${esc(name)} · Graf</div><div class="s">${esc(status)}</div></span></div>
-    <div class="graphbar"><span class="k">Skrolla eller nyp för att zooma. Tryck på en agent för att se vad den gör.</span>
-      <span class="zoomctl"><button class="zbtn" data-a="zout" aria-label="Zooma ut">−</button><button class="zbtn" id="zlevel" data-a="zreset">${Math.round(gzoom * 100)} %</button><button class="zbtn" data-a="zin" aria-label="Zooma in">+</button></span></div>
-    <div class="graphbody"><div class="graphwrap">${T ? graphSvg() : '<div class="calm">Laddar…</div>'}</div><div class="aglist">${rows}</div></div></div>`;
+    <span class="cr-main"><span class="cr-name">${esc(m.name)}${m.lead ? ' · ' + label('Lead') : ''}</span><span class="cr-prev">${esc(agentNow(m))}</span></span></button>`).join('') : '';
+  return `<div class="chatview"><div class="chathead"><button class="back" data-a="back" aria-label="${label('Back')}">${I.back}</button>
+    <span class="t"><div class="n">${esc(name)} · ${label('Graph')}</div><div class="s">${esc(status)}</div></span></div>
+    <div class="graphbar"><span class="k">${label('Pinch to zoom. Tap an agent for details.')}</span>
+      <span class="zoomctl"><button class="zbtn" data-a="zout" aria-label="${label('Zoom out')}">−</button><button class="zbtn" id="zlevel" data-a="zreset">${Math.round(gzoom * 100)} %</button><button class="zbtn" data-a="zin" aria-label="${label('Zoom in')}">+</button></span></div>
+    <div class="graphbody"><div class="graphwrap">${T ? graphSvg() : `<div class="calm">${label('Loading…')}</div>`}</div><div class="aglist">${rows}</div></div></div>`;
 }
 function setZoom(z) {
   gzoom = Math.max(0.6, Math.min(2.5, z));
@@ -713,34 +772,34 @@ function bindGraph() {
 // Zoomed into one agent: status, model, current task, last tool calls and recent messages.
 function renderAgent() {
   const m = T && T.members ? T.members.find(x => x.name === agentName) : null;
-  const head = `<div class="chatview"><div class="chathead"><button class="back" data-a="graph" aria-label="Tillbaka till grafen">${I.back}</button>
-    <span class="t"><div class="n">${esc(agentName || 'Agent')}</div><div class="s">${esc(m ? stWord(m.status) + (m.model ? ' · ' + m.model : '') : '')}</div></span></div><div class="graphbody">`;
-  if (!m) return `${head}<div class="calm">Agenten finns inte kvar.</div></div></div>`;
+  const head = `<div class="chatview"><div class="chathead"><button class="back" data-a="graph" aria-label="${label('Back')} · ${label('Graph')}">${I.back}</button>
+    <span class="t"><div class="n">${esc(agentName || word('Agent'))}</div><div class="s">${esc(m ? stWord(m.status) + (m.model ? ' · ' + m.model : '') : '')}</div></span></div><div class="graphbody">`;
+  if (!m) return `${head}<div class="calm">${label('Agent')} · ${label('Unavailable')}</div></div></div>`;
   const rank = s => s === 'inprogress' ? 0 : s === 'review' ? 1 : 2;
-  const taskLabel = s => s === 'inprogress' ? 'Pågår' : s === 'review' ? 'Granskas' : s === 'todo' ? 'Att göra' : s;
+  const taskLabel = s => s === 'inprogress' ? word('Working') : s === 'review' ? word('In review') : s === 'todo' ? word('Planned') : s;
   const tasks = ((T && T.tasks) || []).filter(t => t.who === m.name && t.status !== 'done').sort((a, b) => rank(a.status) - rank(b.status));
   const task = tasks[0];
   const taskHtml = task
-    ? `<div class="card"><div class="k">Uppgift</div><div class="title">#${esc(task.n)} ${esc(task.title)}</div><div class="k">${esc(taskLabel(task.status))}${tasks.length > 1 ? ' · +' + (tasks.length - 1) + ' fler' : ''}</div></div>`
-    : `<div class="card"><div class="k">Uppgift</div><div class="calm" style="padding:6px 0;text-align:left">Ingen aktiv uppgift just nu.</div></div>`;
+    ? `<div class="card"><div class="k">${label('Task')}</div><div class="title">#${esc(task.n)} ${esc(task.title)}</div><div class="k">${esc(taskLabel(task.status))}${tasks.length > 1 ? ' · +' + (tasks.length - 1) : ''}</div></div>`
+    : `<div class="card"><div class="k">${label('Task')}</div><div class="calm" style="padding:6px 0;text-align:start">${label('No active task')}</div></div>`;
   const calls = ((T && T.logs) || []).filter(l => l.member === m.name && l.kind === 'tool').slice(0, 6);
   const callHtml = calls.length
     ? calls.map(l => `<div class="drow"><span class="k">${esc(ago(l.at))}</span><span class="mono2">${esc(l.text)}</span></div>`).join('')
-    : '<div class="calm" style="padding:6px 0;text-align:left">Inga verktygsanrop än.</div>';
+    : `<div class="calm" style="padding:6px 0;text-align:start">${label('No tool calls yet')}</div>`;
   const msgs = ((T && T.messages) || []).filter(x => x.from === m.name || x.to === m.name || x.to === 'team').slice(-5).reverse();
   const msgHtml = msgs.length
     ? msgs.map(x => {
-        const who = x.from === m.name ? '→ ' + (x.to === 'team' ? 'alla' : x.to) : x.to === m.name ? x.from + ' →' : x.from + ' → alla';
+        const who = x.from === m.name ? '→ ' + (x.to === 'team' ? word('Team') : x.to === 'user' ? word('You') : x.to) : x.to === m.name ? x.from + ' →' : x.from + ' → ' + word('Team');
         const body = x.from !== 'user' && typeof x.text === 'string' && x.text.startsWith('⚡ ') ? x.text.slice(2) : x.text;
         return `<div class="dmsg"><div class="k">${esc(who)} · ${esc(ago(x.at))}</div><div class="body">${esc(body)}</div></div>`;
       }).join('')
-    : '<div class="calm" style="padding:6px 0;text-align:left">Inga meddelanden än.</div>';
+    : `<div class="calm" style="padding:6px 0;text-align:start">${label('No messages yet')}</div>`;
   return `${head}
-    <div class="card"><div class="k">Status</div><div class="title">${esc(stWord(m.status))}</div><div class="k">${esc(m.model || '')}</div></div>
-    <div class="card"><div class="k">Just nu</div><div class="title">${esc(agentNow(m))}</div></div>
+    <div class="card"><div class="k">${label('Status')}</div><div class="title">${esc(stWord(m.status))}</div><div class="k">${esc(m.model || '')}</div></div>
+    <div class="card"><div class="k">${label('Activity')}</div><div class="title">${esc(agentNow(m))}</div></div>
     ${taskHtml}
-    <div class="card"><div class="k">Senaste verktygsanrop</div>${callHtml}</div>
-    <div class="card"><div class="k">Senaste meddelanden</div>${msgHtml}</div></div></div>`;
+    <div class="card"><div class="k">${label('Recent tool calls')}</div>${callHtml}</div>
+    <div class="card"><div class="k">${label('Messages')}</div>${msgHtml}</div></div></div>`;
 }
 
 
@@ -748,8 +807,8 @@ document.addEventListener('click', e => {
   const b = e.target.closest('[data-a]'); if (!b) return;
   const d = b.dataset;
   switch (d.a) {
-    case 'decide': act('decide', {id: d.id, allow: d.allow === '1'}, d.allow === '1' ? 'Tillåtet' : 'Nekat'); break;
-    case 'retry': act('retry', {member: d.member}, 'Försöker igen'); break;
+    case 'decide': act('decide', {id: d.id, allow: d.allow === '1'}, d.allow === '1' ? word('Allow') : word('Deny')); break;
+    case 'retry': act('retry', {member: d.member}, word('Try again')); break;
     case 'open': openChat(d.team); break;
     case 'message': chooseMessage((teamId==='jarvis'?S.jarvis:T?.messages)?.find(m=>m.id===d.id)); break;
     case 'cancel-msg': if (!posting.has(d.box)) { cancelMessage(d.box); render(); } break;
@@ -767,9 +826,9 @@ document.addEventListener('click', e => {
     case 'zout': setZoom(gzoom / 1.25); break;
     case 'zreset': gzoom = 1; setZoom(1); break;
     case 'clear-search': searchQ = ''; searchHits = []; render(); $('#search')?.focus(); break;
-    case 'pause-heavy': act('pause-heavy', {}, 'Allt tungt arbete är pausat'); break;
-    case 'resume-heavy': act('resume-heavy', {}, 'Tungt arbete återupptaget'); break;
-    case 'stop-agent': act('interrupt', {member: d.member}, 'Agenten är stoppad'); break;
+    case 'pause-heavy': act('pause-heavy', {}, word('Paused')); break;
+    case 'resume-heavy': act('resume-heavy', {}, word('Working')); break;
+    case 'stop-agent': act('interrupt', {member: d.member}, word('Stopped')); break;
   }
 });
 $('#filepick').onchange = async e => {
@@ -778,12 +837,12 @@ $('#filepick').onchange = async e => {
   if (!picked.length || !box) return;
   for (const f of picked) {
     try {
-      toast('Bifogar ' + f.name + '…');
+      toast(word('Attach file') + ' · ' + f.name + '…');
       const r = await fetch('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f});
       const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || ('Fel ' + r.status));
+      if (!r.ok) throw new Error(j.error || (word('Error') + ' ' + r.status));
       (attached[box] = attached[box] || []).push({path: j.path, name: j.name || f.name});
-      toast('Bifogade ' + (j.name || f.name)); render();
+      toast(word('Done') + ' · ' + (j.name || f.name)); render();
     } catch (err) { toast(err.message, true); }
   }
 };
@@ -808,7 +867,7 @@ async function stopWork(id) {
   try {
     const team = await api('/api/team?id=' + encodeURIComponent(id));
     for (const m of team.members.filter(m => m.status === 'working')) await api('/api/interrupt', {member: m.id});
-    toast('Stoppat. Teamet väntar på nästa uppdrag.');
+    toast(word('Stopped'));
   } catch (e) { toast(e.message, true); }
   await poll(); await pollTeam();
 }
@@ -930,7 +989,7 @@ async function poll() {
     if (request <= stateApplied) return;
     stateApplied = request;
     S = next;
-    $('#dot').className = 'dot ok'; $('#conn').textContent = 'Live';
+    $('#dot').className = 'dot ok'; $('#conn').textContent = word('Online');
     const newest = S.jarvis.filter(m => m.from !== 'user').at(-1);
     if (newest) { if (firstLoad) lastSpoken = newest.at; else if (newest.at > lastSpoken) { lastSpoken = newest.at; if (speakOn || convOn) say(newest.text); } }
     firstLoad = false;
@@ -939,7 +998,7 @@ async function poll() {
   } catch (e) {
     if (request < stateApplied) return;
     stateApplied = request;
-    $('#dot').className = 'dot bad'; $('#conn').textContent = 'Når inte datorn';
+    $('#dot').className = 'dot bad'; $('#conn').textContent = word('Offline');
   }
 }
 async function pollTeam() {
@@ -948,7 +1007,7 @@ async function pollTeam() {
   try {
     const next = await api('/api/team?id=' + encodeURIComponent(id));
     if (id !== teamId || request <= teamApplied) return;
-    if (next.id !== id) throw new Error('Datorn svarade för fel projekt.');
+    if (next.id !== id) throw new Error(word('The server returned an unexpected response.'));
     const first = !T;
     teamApplied = request;
     T = next;
@@ -968,22 +1027,22 @@ let rec = null;
 function bindMic(btn) {
   const id = btn.dataset.box;
   const start = async e => { e.preventDefault(); if (rec) return;
-    if (!navigator.mediaDevices?.getUserMedia) { toast('Mikrofonen kräver https-adressen från Tailscale. Använd tangentbordets mikrofon så länge.', true); return; }
+    if (!navigator.mediaDevices?.getUserMedia) { toast(word('Microphone access needs the Tailscale HTTPS link.'), true); return; }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}});
       const ac = new (window.AudioContext || window.webkitAudioContext)();
       const src = ac.createMediaStreamSource(stream); const proc = ac.createScriptProcessor(4096, 1, 1); const chunks = [];
       proc.onaudioprocess = ev => chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
       src.connect(proc); proc.connect(ac.destination);
-      rec = {stream, ac, proc, chunks, id, btn, t0: Date.now()}; btn.classList.add('rec'); updateGlod(); toast('Lyssnar… släpp för att skicka');
-    } catch (err) { toast('Fick inte använda mikrofonen: ' + err.message, true); }
+      rec = {stream, ac, proc, chunks, id, btn, t0: Date.now()}; btn.classList.add('rec'); updateGlod(); toast(word('Listening') + ' · ' + word('Release to send'));
+    } catch (err) { toast(word('Cannot access the microphone') + ' · ' + err.message, true); }
   };
   const stop = async e => { e.preventDefault(); if (!rec || rec.id !== id) return;
     const r = rec; rec = null; r.btn.classList.remove('rec'); updateGlod();
     r.proc.disconnect(); r.stream.getTracks().forEach(t => t.stop()); const rate = r.ac.sampleRate; r.ac.close();
-    if (Date.now() - r.t0 < 500) { toast('Håll inne knappen medan du pratar', true); return; }
-    r.btn.classList.add('busy'); toast('Skriver ner…');
-    try { const j = await api('/api/voice', wav16k(r.chunks, rate)); toast('Du sa: ' + j.text); await sendText(id, j.text); }
+    if (Date.now() - r.t0 < 500) { toast(word('Hold to talk'), true); return; }
+    r.btn.classList.add('busy'); toast(word('Transcribing…'));
+    try { const j = await api('/api/voice', wav16k(r.chunks, rate)); toast(word('You') + ' · ' + j.text); await sendText(id, j.text); }
     catch (err) { toast(err.message, true); }
     finally { r.btn.classList.remove('busy'); }
   };

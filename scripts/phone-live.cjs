@@ -5,6 +5,7 @@ const { chromium, webkit } = require('playwright');
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const root = path.resolve(__dirname, '..');
+const {readFileSync} = require('node:fs');
 
 async function phone(browser, language = 'sv') {
   const page = await browser.newPage({
@@ -16,6 +17,7 @@ async function phone(browser, language = 'sv') {
   const now = Date.now();
   const state = {
     first_name: 'Alex', jarvis_team: 'home', needs: [], feed: [],
+    resources: {mode:'balanced', paused_heavy:false, cpu_temp_label:'saknar mätvärde'},
     teams: [{id:'home', name:'Anton', jarvis:true, launched:true},
       {id:'one', name:'Project', launched:true, status:'idle', unread:0}],
     jarvis: Array.from({length:60}, (_,i) => ({
@@ -33,8 +35,24 @@ async function phone(browser, language = 'sv') {
     const url = new URL(route.request().url());
     assert.equal(url.origin, 'https://anton.test');
     const file = assets[url.pathname];
+    if (url.pathname === '/') {
+      const words = readFileSync(path.join(root, 'locales/translations.json'), 'utf8');
+      const body = readFileSync(path.join(root, file), 'utf8').replace('{{WORDS}}', () => words);
+      return route.fulfill({contentType:'text/html; charset=utf-8', body});
+    }
     if (file) return route.fulfill({path:path.join(root, file)});
     if (url.pathname === '/api/state') return route.fulfill({json:state});
+    if (url.pathname === '/api/team') return route.fulfill({json:{
+      id:'one', name:'Project', members:[{name:'Builder',id:'code',status:'working'}],
+      perms:[], messages:[], tasks:[{n:7,who:'Builder',title:'Example',status:'inprogress'}],
+      goal:{done:2,total:9,review:1,working:1,planned:5,percent:22},
+      roadmap:{title:'Atlas', done:1,total:2,milestones:[{
+        title:'Launch', acceptance:'Two checks',done:1,tasks:[
+          {title:'One',number:1,team:'Project',status:'done',tested_revision:'a'.repeat(40),running:true},
+          {title:'Two',number:2,team:'Project',status:'in_progress'}
+        ]
+      }]}
+    }});
     if (url.pathname === '/api/read') return route.fulfill({json:{ok:true}});
     return route.fulfill({status:404, json:{error:'No fixture for ' + url.pathname}});
   });
@@ -75,10 +93,73 @@ async function liveDraft(browser) {
   await page.close();
 }
 
+async function languages(browser) {
+  const {page, state, errors} = await phone(browser, 'en-US');
+  const selector = page.locator('#language');
+  assert.equal(await selector.count(), 1, 'phone language selector is missing');
+  assert.equal(await selector.locator('option').count(), 21);
+  assert.equal(await page.locator('[data-a="pause-heavy"]').textContent(), 'Pause heavy work');
+  const draft = page.locator('#in-jarvis');
+  await draft.fill('My original text');
+  for (const [id, send, dir] of [
+    ['en','Send','ltr'], ['sv','Skicka','ltr'], ['ar','إرسال','rtl'], ['ja','送信','ltr']
+  ]) {
+    await selector.selectOption(id);
+    assert.deepEqual(await page.evaluate(() => [document.documentElement.lang,document.documentElement.dir]), [id,dir]);
+    assert.equal(await page.locator('.send').getAttribute('aria-label'), send);
+    assert.equal(await draft.inputValue(), 'My original text');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, id);
+  }
+  await page.setViewportSize({width:320,height:568});
+  for (const id of await selector.locator('option').evaluateAll(options => options.map(o => o.value))) {
+    await selector.selectOption(id);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'overflow in ' + id);
+    const chat = await page.locator('#main').textContent();
+    if (id !== 'sv') assert.doesNotMatch(chat, /Pausa allt tungt|Andra trådar|Resurskö|saknar mätvärde/);
+  }
+  await selector.selectOption('ja');
+  await page.reload();
+  await page.waitForSelector('.start[data-team="jarvis"]');
+  assert.equal(await selector.inputValue(), 'ja');
+  await selector.selectOption('sv');
+  state.needs = [{kind:'approve', team_name:'Studio', perm:{id:'ask',tool:'Example',member:'Lead'}}];
+  await page.waitForSelector('[data-a="decide"]');
+  assert.deepEqual(await page.locator('[data-a="decide"]').allTextContents(), ['Neka','Tillåt']);
+  await selector.selectOption('en');
+  assert.deepEqual(await page.locator('[data-a="decide"]').allTextContents(), ['Deny','Allow']);
+  await page.click('.start[data-team="jarvis"]');
+  await page.waitForSelector('#thread .msg');
+  assert.equal(await page.locator('[data-a="message"]').first().textContent(), 'Reply');
+  assert.ok((await page.locator('#thread').textContent()).includes('Example number 0 with some extra words'));
+  await page.click('[data-a="back"]');
+  await page.click('[data-a="open"][data-team="one"]');
+  await page.waitForSelector('#thread .calm');
+  await page.click('[data-a="goal"]');
+  const goal = await page.locator('.goalmap').textContent();
+  for (const item of ['22%', 'Verified by tests', 'Running on Windows', 'Marked as done', 'In review']) {
+    assert.ok(goal.includes(item), 'project detail did not include ' + item);
+  }
+  assert.doesNotMatch(goal, /Hela projekttavlan|Ej tilldelad|Drift ej bekräftad|Går inte/);
+  await page.click('[data-a="goal-back"]');
+  assert.match(await page.locator('[data-a="stop-agent"]').textContent(), /Stop agent/);
+  await page.click('[data-a="graph"]');
+  assert.equal(await page.locator('[data-a="zin"]').getAttribute('aria-label'), 'Zoom in');
+  await page.click('.agrow');
+  const panel = await page.locator('.graphbody').textContent();
+  for (const item of ['#7 Example', 'Working', 'No tool calls yet', 'No messages yet']) {
+    assert.ok(panel.includes(item), 'agent panel missing ' + item);
+  }
+  assert.doesNotMatch(panel, /Uppgift|Ingen aktiv|Senaste|verktygsanrop/);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await languages(browser);
+      console.log(engine.name(), 'language selection, persistence, approval labels, chat and right-to-left layout passed');
       await liveDraft(browser);
       console.log(engine.name(), 'live updates kept the same focused input, draft and selection');
     } finally { await browser.close(); }

@@ -23,6 +23,7 @@ function el() {
   };
 }
 
+const catalog = fs.readFileSync(path.join(root, 'locales/translations.json'), 'utf8');
 function makeEnv(reducedMotion = false, holdTeams = false) {
   const teamRequests = [];
   const stateRequests = [];
@@ -32,7 +33,8 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
     hidden: false, activeElement: null,
     querySelector: s => { if (!elements.has(s)) elements.set(s, el()); return elements.get(s); },
     querySelectorAll: () => [],
-    getElementById: () => null,
+    documentElement: {},
+    getElementById: id => id === 'catalog' ? {textContent: catalog} : null,
     addEventListener: (name, fn) => { (listeners[name] ||= []).push(fn); },
   };
   const speech = {
@@ -53,7 +55,7 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
   }
   const tracks = [];
   const media = { getUserMedia: null };
-  const navigator = { mediaDevices: { getUserMedia: (...a) => media.getUserMedia(...a) } };
+  const navigator = { language: 'sv-SE', mediaDevices: { getUserMedia: (...a) => media.getUserMedia(...a) } };
   const window = { speechSynthesis: speech, AudioContext: FakeAudioContext, webkitAudioContext: FakeAudioContext };
 
   const sent = [];
