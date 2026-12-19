@@ -123,7 +123,7 @@ pub fn tool_list() -> Value {
       },
       {
         "name": "start_team",
-        "description": "Anton only. Reuse a project by exact name. For new coding projects always request the single role developer. This creates a planner, DeepSeek Flash developer and independent reviewer using the selected service. For other projects request the smallest set of specialist roles. Existing teams keep their roles.",
+        "description": "Anton only. Reuse a project by exact name. For new coding projects request developer. This creates a planner, DeepSeek Flash developer and independent reviewer using the selected service. Include optional adviser specialties only when needed, for example [developer, accessibility, localization]. For other projects request the smallest set of specialist roles. Existing teams keep their roles.",
         "inputSchema": {"type":"object","properties":{"team":{"type":"string"},"text":{"type":"string"},"roles":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":5}},"required":["team","text","roles"]}
       },
       {

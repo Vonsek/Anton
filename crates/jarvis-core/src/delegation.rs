@@ -181,6 +181,66 @@ pub fn requested_starts(store: &Store) -> Result<Vec<String>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) const ADVICE_ONLY: &str = "[advice-only]";
+
+fn developer_word(word: &str) -> bool {
+    matches!(word, "developer" | "coder" | "programmer" | "utvecklare" | "programmerare" | "kodare")
+}
+
+fn coding_role(role: &str) -> bool {
+    role.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(developer_word)
+}
+
+/// Keep one code owner and one independent reviewer. Domain advisers receive
+/// work only when the planner asks them a question, never on project creation.
+fn coding_roster(store: &Store, id: &str, roles: &[String]) -> Result<Vec<Member>> {
+    let mut members = crate::templates::coding_members(store, id)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut topics = Vec::new();
+    for role in roles {
+        let topic = role.split_whitespace().collect::<Vec<_>>().join(" ");
+        let key = topic.to_lowercase();
+        if developer_word(&key)
+            || matches!(key.as_str(), "lead" | "team lead" | "planner" | "reviewer" | "planerare" | "granskare")
+            || !seen.insert(key)
+        {
+            continue;
+        }
+        if coding_role(&topic) {
+            let developer = members.iter_mut().find(|m| m.name == "developer")
+                .ok_or_else(|| anyhow!("The coding template needs a developer."))?;
+            developer.prompt.push_str(&format!("\nImplementation specialty: {topic:?}."));
+        } else {
+            topics.push(topic);
+        }
+    }
+    if topics.is_empty() {
+        return Ok(members);
+    }
+
+    let seats = crate::control::LIMIT.saturating_sub(members.len());
+    ensure!(seats > 0, "No adviser slots available on this team.");
+    let mut directory = Vec::new();
+    for (i, topic) in topics.iter().take(seats).enumerate() {
+        // Group any remaining topics in the last slot to honor the active limit.
+        let scope = if i + 1 == seats { topics[i..].join(", ") } else { topic.clone() };
+        let mut adviser = Member::new(id, &format!("adviser-{}", i + 1), false);
+        adviser.position = i64::try_from(members.len())?;
+        adviser.provider = Provider::OpenCode;
+        adviser.model = crate::adaptive::FLASH.into();
+        adviser.prompt = format!(
+            "{ADVICE_ONLY} Specialty: {scope:?}. Answer the lead's question by send_message to lead. Cite evidence and uncertainty. Do not edit files, claim or change tasks, approve work or contact the owner."
+        );
+        directory.push(format!("{}: {scope:?}", adviser.name));
+        members.push(adviser);
+    }
+    let lead = members.iter_mut().find(|m| m.is_lead)
+        .ok_or_else(|| anyhow!("The coding template needs a planner."))?;
+    lead.prompt.push_str("\nUse send_message for focused questions only when needed. These advisers do not own tasks or approve work.\n");
+    lead.prompt.push_str(&directory.join("\n"));
+    Ok(members)
+}
+
 fn create(store: &mut Store, name: &str, roles: &[String]) -> Result<Team> {
     ensure!((1..=5).contains(&roles.len()), "Välj en till fem specialister utöver ledaren");
     ensure!(!name.is_empty() && name.chars().count() <= 60 && name.chars().all(|c| c.is_alphanumeric() || " -_".contains(c))
@@ -189,10 +249,8 @@ fn create(store: &mut Store, name: &str, roles: &[String]) -> Result<Team> {
         ensure!(!role.trim().is_empty() && role.chars().count() <= 80 && !role.contains(['\n','\r']), "Ange en kort roll per specialist");
     }
     let id = new_id();
-    let coding = roles.iter().any(|role| role.to_lowercase().split(|c: char| !c.is_alphanumeric())
-        .any(|word| matches!(word, "developer" | "coder" | "programmer" | "utvecklare" | "programmerare" | "kodare")));
-    let members = if coding {
-        crate::templates::coding_members(store, &id)?
+    let members = if roles.iter().any(|role| coding_role(role)) {
+        coding_roster(store, &id, roles)?
     } else {
         let mut lead = assistant::new_agent(store, &id, "lead", true)?;
         lead.prompt = "You coordinate this project. Carry out Anton's decisions. Assign work to specialists, verify the outcome and return one concrete result using report_to_anton for requests from @anton.".into();

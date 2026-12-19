@@ -212,9 +212,10 @@ fn spare(
         if candidate.is_lead
             || candidate.id == owner.id
             || candidate.name.eq_ignore_ascii_case("reviewer")
+            || candidate.prompt.trim_start().starts_with(delegation::ADVICE_ONLY)
             || candidate.provider != owner.provider
             || candidate.model != owner.model
-            || !super::provider_allowed_for_team(&team.name, candidate.provider)
+            || !adaptive::service_allowed(&team.name, &team.project_path, candidate.provider)
             || (coding
                 && (candidate.provider != Provider::OpenCode || candidate.model != adaptive::FLASH))
             || !available(s, &candidate, busy)?

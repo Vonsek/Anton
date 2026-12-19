@@ -51,7 +51,7 @@ const OPS: &[(&str, &str)] = &[
         "Permanently retire a stopped specialist while preserving history",
     ),
 ];
-const LIMIT: usize = 6;
+pub(crate) const LIMIT: usize = 6;
 const MAX_ROSTER: usize = 30;
 
 pub fn schemas(direct: bool, lead: bool) -> Vec<Value> {
