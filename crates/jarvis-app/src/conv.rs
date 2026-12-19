@@ -205,6 +205,30 @@ impl Arrivals {
     }
 }
 
+/// Give search results, channels and the live conversation separate scroll and
+/// layout state. Only programmatic offsets need an instant correction. Manual
+/// wheel and touch input still use egui's normal scrolling physics.
+pub(crate) fn transcript_scroll(
+    ui: &mut egui::Ui,
+    scope: impl egui::AsIdSalt,
+    scroll: egui::ScrollArea,
+    show: impl FnOnce(&mut egui::Ui),
+) {
+    ui.push_id(scope, |ui| {
+        scroll
+            .animated(false)
+            .wheel_scroll_multiplier(vec2(1., 2.15))
+            .show(ui, show);
+    });
+}
+
+#[derive(Clone)]
+struct ReadingAnchor {
+    message: String,
+    // Relative to the content, so actual scrolling never counts as a layout change.
+    top: f32,
+}
+
 #[cfg(test)]
 mod reading_position {
     use super::*;
@@ -223,15 +247,14 @@ mod reading_position {
 
     fn history() -> Harness<'static, Vec<Message>> {
         fn show(ui: &mut egui::Ui, rows: &mut Vec<Message>) {
-            egui::ScrollArea::vertical()
+            let scroll = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .wheel_scroll_multiplier(vec2(1., 2.15))
-                .show(ui, |ui| {
-                    let messages = rows.iter().collect::<Vec<_>>();
-                    transcript(ui, &messages, "Anton", "home", Words::new("en"));
-                    ui.add_space(S3);
-                });
+                .stick_to_bottom(true);
+            transcript_scroll(ui, "home", scroll, |ui| {
+                let messages = rows.iter().collect::<Vec<_>>();
+                transcript(ui, &messages, "Anton", "home", Words::new("en"));
+                ui.add_space(S3);
+            });
         }
         let mut h = Harness::builder()
             .with_size(vec2(720., 480.))
@@ -318,12 +341,27 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
     // Lay out a bounded window even when a long conversation updates many times a second.
     let Some(last) = msgs.last() else { return false };
     let key = ui.scope_id().with(("history", &last.team_id, lead_name));
-    let mut count = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(PAGE);
-    if msgs.len() > count && ui.add(ghost(words.text("Show earlier messages"))).clicked() {
-        count += PAGE;
-        ui.data_mut(|d| d.insert_temp(key, count));
+    let anchor_id = key.with("reading");
+    let (count, previous) = ui.data(|d| {
+        (d.get_temp::<usize>(key).unwrap_or(PAGE), d.get_temp::<ReadingAnchor>(anchor_id))
+    });
+    let origin = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let mut start = msgs.len().saturating_sub(count);
+    // Extend only if an arrival would evict the row the reader is looking at.
+    if let Some(anchor) = &previous {
+        if let Some(index) = msgs[..start].iter().rposition(|m| m.id == anchor.message) {
+            start = index;
+            ui.data_mut(|d| d.insert_temp(key, msgs.len() - start));
+        }
     }
-    let msgs = &msgs[msgs.len().saturating_sub(count)..];
+    if start > 0 && ui.add(ghost(words.text("Show earlier messages"))).clicked() {
+        // Change the window on the next pass so the final page also accounts
+        // for the disappearing button when measuring the old row.
+        ui.data_mut(|d| d.insert_temp(key, msgs.len() - start + PAGE));
+        ui.request_repaint();
+    }
+    let msgs = &msgs[start..];
     let mut last_day = String::new();
     // Only animate arrivals in this conversation. Loading older history never replays it.
     let now = ui.input(|i| i.time);
@@ -333,20 +371,41 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
     });
     let static_rows = msgs.len() - progress.len();
     let mut reply_visible = false;
+    let mut visible = None;
+    let mut correction = 0.;
     for (index, m) in msgs.iter().enumerate() {
         let (day, _) = theme::day_rail(m.created_at);
         if day != last_day {
             day_rail(ui, m.created_at);
             last_day = day;
         }
+        let top = ui.cursor().top();
+        if let Some(anchor) = previous.as_ref().filter(|a| a.message == m.id) {
+            correction = anchor.top - (top - origin);
+        }
         let t = if index < static_rows { 1. } else { progress[index - static_rows] };
         let offset = vec2(0., 22. * (1. - t));
         motion::shifted(ui, t, offset, |ui| message(ui, m, lead_name, composer_key, words));
+        if visible.is_none() && ui.min_rect().bottom() > clip.top() && top < clip.bottom() {
+            visible = Some((&m.id, top - origin));
+        }
         if m.to == USER && m.from != USER {
             let end = ui.min_rect().bottom() + offset.y;
-            let clip = ui.clip_rect();
             reply_visible = t > 0. && end > clip.top() && end <= clip.bottom() + 1.;
         }
+    }
+    if correction.abs() > 0.5 {
+        ui.data_mut(|d| d.remove::<ReadingAnchor>(anchor_id));
+        ui.scroll_with_delta(vec2(0., correction));
+        ui.ctx().request_discard("Keep the visible message in place");
+        return false; // The temporarily shifted frame must not mark a reply as read.
+    }
+    let reading = ui.stack().kind() == Some(egui::UiKind::ScrollArea)
+        && ui.min_rect().bottom() > clip.bottom() + 1.;
+    if let Some((id, top)) = visible.filter(|_| reading) {
+        ui.data_mut(|d| d.insert_temp(anchor_id, ReadingAnchor { message: id.clone(), top }));
+    } else if previous.is_some() {
+        ui.data_mut(|d| d.remove::<ReadingAnchor>(anchor_id));
     }
     reply_visible
 }

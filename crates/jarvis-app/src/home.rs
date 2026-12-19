@@ -169,13 +169,12 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
             ui.add_space(((list_h - 154.0) * 0.42).max(0.0));
         }
         let mut reply_visible = false;
-        egui::ScrollArea::vertical()
-            .wheel_scroll_multiplier(egui::vec2(1.,2.15))
-            .id_salt(("home-talk", app.reading.generation))
+        let scroll = egui::ScrollArea::vertical()
             .max_height(list_h)
             .auto_shrink([false, start])
-            .stick_to_bottom(!msgs.is_empty())
-            .show(ui, |ui| {
+            .stick_to_bottom(!msgs.is_empty());
+        crate::conv::transcript_scroll(
+            ui, ("home-talk", app.reading.generation), scroll, |ui| {
                 if msgs.is_empty() {
                     empty(app, ui);
                 } else {
@@ -186,7 +185,8 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
                     ui.horizontal(|ui| crate::fx::thinking(ui, pal().ink2, words.text("Thinking…")));
                 }
                 ui.add_space(S3);
-            });
+            },
+        );
         if history.is_none() && reply_visible && app.dialog.is_none() && app.welcome.is_none() && crate::services::foreground(ui.ctx()) {
             if let Some(id) = jarvis { app.mark_read(id); }
         }

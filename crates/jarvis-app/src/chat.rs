@@ -101,13 +101,12 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
         let list_h = (ui.available_height() - crate::conv::reserved(ui, &key)).max(80.0);
         let msgs: Vec<&Message> = history.as_ref().unwrap_or(&tv.messages).iter().filter(|m| show_in_chat(m, &conv, lead)).collect();
         let mut reply_visible = false;
-        egui::ScrollArea::vertical()
-            .wheel_scroll_multiplier(egui::vec2(1.,2.15))
-            .id_salt(("chat", &id, &conv, app.reading.generation))
+        let scroll = egui::ScrollArea::vertical()
             .max_height(list_h)
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
+            .stick_to_bottom(true);
+        crate::conv::transcript_scroll(
+            ui, ("chat", &id, &conv, app.reading.generation), scroll, |ui| {
                 if msgs.is_empty() {
                     ui.add_space(S5);
                     let (empty_title, hint) = if conv == lead {
@@ -127,7 +126,8 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
                     ui.horizontal(|ui| crate::fx::thinking(ui, pal().ink2, &label));
                 }
                 ui.add_space(S3);
-            });
+            },
+        );
 
         if history.is_none() && reply_visible && app.dialog.is_none() && app.welcome.is_none() && crate::services::foreground(ui.ctx()) {
             if conv == lead { app.mark_read(&id); }
