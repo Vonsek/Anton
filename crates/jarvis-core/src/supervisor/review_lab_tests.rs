@@ -142,6 +142,52 @@ impl Drop for ReviewLab {
 }
 
 #[test]
+fn python_review_requires_a_passing_test_in_a_copy_and_a_fresh_verdict() {
+    use crate::review_proof::automatic;
+    for (name, body) in [
+        ("passing", "self.assertEqual(add(2, 3), 5)"),
+        ("changed", "self.assertEqual(add(2, 3), 5)"),
+        ("failing", "self.assertEqual(add(2, 3), 6)"),
+        ("skipped", "self.skipTest('not executed')"),
+        ("empty", ""),
+    ] {
+        let mut fx = ReviewLab::new("");
+        let source = fx.dir.path().join("calculator");
+        fs::create_dir_all(source.join("tests")).unwrap();
+        fs::write(source.join("pyproject.toml"), "[project]\nname = 'fixture'\n").unwrap();
+        fs::write(source.join("calculator.py"), "def add(a, b): return a + b\n").unwrap();
+        if !body.is_empty() {
+            let code = format!(
+                "import unittest\nfrom pathlib import Path\nfrom calculator import add\n\
+                 class Sum(unittest.TestCase):\n    def test_sum(self):\n        \
+                 self.assertEqual(Path.cwd().name, 'project')\n        {body}\n"
+            );
+            fs::write(source.join("tests/test_calculator.py"), code).unwrap();
+        }
+        fx.team.project_path = source.display().to_string();
+        fx.store.update_team(&fx.team).unwrap();
+        let grant = automatic::permission(&fx.store, &fx.team.id, &source, true);
+        assert!(grant.is_ok(), "{name}: {grant:?}");
+        let result = fx.request(1);
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        fx.tick_and_wait();
+        assert!(!fx.queued());
+        let comments = fx.lab_comments(0);
+        assert_eq!(comments.len(), 1, "{name}");
+        assert!(comments[0].text.contains("unittest"), "{name}");
+        assert!(fx.lab_comments(1).is_empty());
+        assert!(!source.join("__pycache__").exists());
+        assert!(fx.approve().is_err(), "a test alone approved {name}");
+        if name == "changed" {
+            fs::write(source.join("calculator.py"), "def add(a, b): return a - b\n").unwrap();
+        }
+        fx.store.add_comment(&fx.tasks[0].id, "reviewer", "TEST PASS: unittest and review").unwrap();
+        let verdict = fx.approve();
+        assert_eq!(verdict.is_ok(), name == "passing", "{name}: {verdict:?} {comments:?}");
+    }
+}
+
+#[test]
 fn reviewer_request_waits_for_resources_and_only_signs_the_requested_round() {
     let mut fx = ReviewLab::new("#[test] fn check() { assert_eq!(2 + 2, 4); }");
     let result = fx.request(1);

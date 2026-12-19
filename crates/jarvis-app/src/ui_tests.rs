@@ -2099,6 +2099,42 @@ fn project_owner_can_grant_and_revoke_automatic_review_for_one_source_only() {
 }
 
 #[test]
+fn desktop_python_review_tests_require_a_distinct_opt_in_and_support_revocation() {
+    let env = seed();
+    let store = store(&env);
+    let mut lead = store.lead(&env.team_id).unwrap();
+    lead.prompt = jarvis_core::templates::builtin_templates().into_iter()
+        .find(|t| jarvis_core::adaptive::managed(&t.lead_prompt)).unwrap().lead_prompt;
+    store.update_member(&lead).unwrap();
+    let project = PathBuf::from(store.team(&env.team_id).unwrap().project_path);
+    std::fs::write(project.join("pyproject.toml"), "[project]\nname = 'fixture'\n").unwrap();
+    std::fs::create_dir(project.join("tests")).unwrap();
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Settings(SettingsTab::Usage));
+    settle(&mut h);
+    h.get_by_label("Projektverktyg").click();
+    settle(&mut h);
+    let grant = format!("lab:trust:{}", env.team_id);
+    let button = "Allow automatic Python tests in a copy";
+    assert!(store.get_meta(&grant).is_none());
+    assert!(h.query_by_label("Test Python copy").is_some());
+    h.get_by_label(button).scroll_to_me();
+    h.run_steps(28);
+    h.get_by_label(button).click();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !h.state().snap.team(&env.team_id).unwrap().review_tests {
+        assert!(std::time::Instant::now() < until, "Python permission never reached the UI");
+        settle(&mut h);
+    }
+    settle(&mut h);
+    let permit: serde_json::Value = serde_json::from_str(&store.get_meta(&grant).unwrap()).unwrap();
+    assert_eq!(permit["suite"], "python");
+    h.get_by_label(button).click();
+    settle(&mut h);
+    assert!(store.get_meta(&grant).is_none());
+}
+
+#[test]
 fn usage_page_shows_every_account_and_remaining_quota() {
     let env = seed();
     let s = store(&env);
