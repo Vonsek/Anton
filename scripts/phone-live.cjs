@@ -64,6 +64,107 @@ async function phone(browser, language = 'sv') {
   return {page, state, errors, receipts};
 }
 
+async function oneApprovalAtATime(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  const decisions = [];
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  let pending = true;
+  await page.route('**/api/team?*', route => route.fulfill({json:{
+    id:'one', name:'Project', members:[], tasks:[], messages:[],
+    perms:pending ? [{id:'notice',member:'developer',tool:'Review'}] : [],
+  }}));
+  await page.route('**/api/decide', async route => {
+    decisions.push(route.request().postDataJSON());
+    if (decisions.length === 1) {
+      await waiting;
+      return route.fulfill({status:503, json:{error:'No acknowledgement'}});
+    }
+    pending = false;
+    return route.fulfill({json:{ok:true}});
+  });
+  await page.click('[data-a="open"][data-team="one"]');
+  const allow = page.locator('[data-a="decide"][data-allow="1"]');
+  const deny = page.locator('[data-a="decide"][data-allow="0"]');
+  const request = page.waitForRequest('**/api/decide');
+  await allow.tap();
+  await request;
+  try {
+    await page.evaluate(() => pollTeam());
+    assert.equal(await allow.isDisabled(), true, 'a pending decision could be repeated');
+    assert.equal(await deny.isDisabled(), true, 'the opposite decision was still available');
+    await deny.evaluate(button => button.click());
+    assert.equal(decisions.length, 1);
+  } finally { release(); }
+  await page.locator('#toast').filter({hasText:'No acknowledgement'}).waitFor({timeout:3000});
+  assert.equal(await deny.isEnabled(), true, 'a rejected action must allow a retry');
+  await deny.tap();
+  await deny.waitFor({state:'detached', timeout:1800});
+  assert.deepEqual(decisions, [{id:'notice',allow:true},{id:'notice',allow:false}]);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function startOnlyOnce(browser) {
+  const {page, state, errors} = await phone(browser, 'en');
+  state.teams[1].launched = false;
+  const starts = [];
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/team?*', route => route.fulfill({json:{
+    id:'one', name:'Project', members:[], tasks:[], messages:[], perms:[],
+  }}));
+  await page.route('**/api/start', async route => {
+    starts.push(route.request().postDataJSON());
+    await waiting;
+    state.teams[1].launched = true;
+    return route.fulfill({json:{ok:true}});
+  });
+  await page.evaluate(() => poll());
+  await page.click('[data-a="open"][data-team="one"]');
+  const start = page.locator('[data-a="start"]');
+  const request = page.waitForRequest('**/api/start');
+  await start.tap();
+  await request;
+  try {
+    await page.evaluate(() => poll());
+    assert.equal(await start.isDisabled(), true, 'waiting for launch still permits another launch');
+    await start.evaluate(button => button.click());
+  } finally { release(); }
+  await start.waitFor({state:'detached', timeout:2000});
+  assert.deepEqual(starts, [{team:'one'}]);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function stopEveryWorkingMember(browser) {
+  const {page, state, errors} = await phone(browser, 'en');
+  const attempts = [];
+  state.teams[1].working = 2;
+  await page.route('**/api/team?*', route => route.fulfill({json:{
+    id:'one', name:'Project', tasks:[], perms:[], messages:[],
+    members:[
+      {id:'first', name:'One', status:'working'},
+      {id:'second', name:'Two', status:'working'},
+      {id:'idle', name:'Three', status:'idle'},
+    ],
+  }}));
+  await page.route('**/api/interrupt', async route => {
+    const {member} = route.request().postDataJSON();
+    attempts.push(member);
+    if (member === 'first') return route.fulfill({status:409, json:{error:'Could not stop One'}});
+    return route.fulfill({json:{ok:true}});
+  });
+  await page.evaluate(() => poll());
+  await page.click('[data-a="open"][data-team="one"]');
+  await page.locator('[data-a="stop-agent"]').first().waitFor({timeout:2500});
+  await page.locator('[data-a="stop"]').tap();
+  await page.locator('#toast').filter({hasText:'Could not stop One'}).waitFor({timeout:3000});
+  assert.deepEqual(attempts.sort(), ['first','second'], 'one refusal blocked another stop');
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function deliveredBeforeDisconnect(browser) {
   const {page, errors} = await phone(browser, 'en');
   const requests = [];
@@ -356,6 +457,12 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await startOnlyOnce(browser);
+      console.log(engine.name(), 'project start stayed locked across refreshes');
+      await stopEveryWorkingMember(browser);
+      console.log(engine.name(), 'stop reached every active member after one refused');
+      await oneApprovalAtATime(browser);
+      console.log(engine.name(), 'one decision per request, retry after a refused action');
       await deliveredBeforeDisconnect(browser);
       console.log(engine.name(), 'confirmed delivery survived the next refresh failing');
       await cancelDelayedMic(browser);

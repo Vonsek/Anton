@@ -140,7 +140,7 @@ button:active{transform:scale(.97)}
 .mic.rec{background:var(--red);border-color:var(--red);color:#fff}
 .mic.busy{color:var(--ink3)}
 .send{background:var(--accent);color:var(--on-accent)}
-.send:disabled{opacity:.42;cursor:progress}
+.send:disabled,button[aria-busy="true"]{opacity:.42;cursor:progress}
 .upload-state{font-size:.875rem;color:var(--ink2);margin:.125rem .75rem .45rem}
 .chatview{display:flex;flex-direction:column;height:100vh;height:100dvh;margin:0 calc(-1rem - var(--right)) 0 calc(-1rem - var(--left))}
 .chathead{display:flex;align-items:center;gap:.6rem;padding:calc(var(--top) + .5rem) calc(.75rem + var(--right)) .6rem calc(.5rem + var(--left));border-bottom:1px solid var(--rule)}
@@ -355,9 +355,45 @@ async function api(path, body) {
   }
   return result;
 }
-async function act(what, body, okText) {
-  try { await api('/api/' + what, body); if (okText !== false) toast(okText || word('Done')); await poll(); }
-  catch (e) { toast(e.message, true); }
+// The same action can appear in both the dashboard and the open project.
+// Keep it locked across renders until the server has responded and we refresh.
+const pendingControls = new Set();
+function controlKey(action, target) {
+  switch (action) {
+    case 'decide': return 'decision:' + target.id;
+    case 'start': case 'stop': return 'team:' + target.team;
+    case 'interrupt': case 'stop-agent': case 'retry': return 'member:' + target.member;
+    case 'pause-heavy': case 'resume-heavy': return 'resources';
+    default: return null;
+  }
+}
+async function runControl(key, perform, okText) {
+  if (pendingControls.has(key)) return;
+  if (key) { pendingControls.add(key); render(); }
+  try {
+    await perform();
+    if (okText !== false) toast(okText || word('Done'));
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    if (key) {
+      await Promise.all([poll(), pollTeam()]);
+      pendingControls.delete(key);
+      render();
+    } else await poll();
+  }
+}
+const stopping = new Map();
+function interruptMember(member) {
+  if (!stopping.has(member)) {
+    const stop = api('/api/interrupt', {member}).finally(() => stopping.delete(member));
+    stopping.set(member, stop);
+  }
+  return stopping.get(member);
+}
+function act(what, body, okText) {
+  const request = () => what === 'interrupt' ? interruptMember(body.member) : api('/api/' + what, body);
+  return runControl(controlKey(what, body), request, okText);
 }
 
 function setSpeakBtn() { const b = $('#speak'); b.innerHTML = speakOn ? I.spkOn : I.spkOff; b.classList.toggle('on', speakOn); b.setAttribute('aria-pressed', speakOn); }
@@ -482,7 +518,12 @@ async function finishConv(c) {
 
 // No data ever goes into inline handlers: buttons carry data-* attributes (escaped) and
 // one listener below acts on them, so a name cannot break out into script.
-const attr = o => Object.entries(o).map(([k, v]) => `data-${k}="${esc(v)}"`).join(' ');
+function attr(o) {
+  const data = Object.entries(o).map(([k, v]) => `data-${k}="${esc(v)}"`).join(' ');
+  const busy = pendingControls.has(controlKey(o.a, o)) ||
+    (o.a === 'stop-agent' && pendingControls.has('team:' + teamId));
+  return busy ? data + ' disabled aria-busy="true"' : data;
+}
 
 // Only what needs a yes or no from the owner. Replies show up as unread chats instead.
 function needCard(n) {
@@ -666,8 +707,8 @@ function renderList() {
     const r = S.resources;
     const modeLabel = word(r.mode === 'balanced' ? 'Balanced' : r.mode === 'performance' ? 'Performance' : 'Quiet');
     const btn = r.paused_heavy
-      ? `<button class="btn go" data-a="resume-heavy">${label('Resume')}</button>`
-      : `<button class="btn" data-a="pause-heavy">${label('Pause heavy work')}</button>`;
+      ? `<button class="btn go" ${attr({a:'resume-heavy'})}>${label('Resume')}</button>`
+      : `<button class="btn" ${attr({a:'pause-heavy'})}>${label('Pause heavy work')}</button>`;
     h += `<div class="card"><div class="k">${label('Resources')} · ${esc(modeLabel)} · CPU · ${esc(r.cpu_temp_label && r.cpu_temp_label !== 'saknar mätvärde' ? r.cpu_temp_label : word('Unavailable'))}</div>
       <div class="row">${btn}</div></div>`;
   }
@@ -720,8 +761,8 @@ function renderChat() {
   const thinking = quick
     ? `<div class="msg typing"><i><b></b><b></b><b></b></i>${label('Thinking…')}</div>`
     : busy ? `<div class="msg typing"><i><b></b><b></b><b></b></i>${isJ ? 'Anton' : 'Lead'} · ${label('Thinking…')}</div>` : '';
-  const stopId = isJ ? S.jarvis_team : (t && t.launched && t.working ? t.id : null);
-  const stopRow = busy || (t && t.working) ? `<div class="bar-stop"><span>${esc(status)}</span><button class="stop" ${attr({a:'stop', team: stopId || ''})}>${I.stop}${label('Stop')}</button></div>` : '';
+  const stopId = isJ ? S.jarvis_team : t?.id;
+  const stopRow = stopId && (busy || t?.working) ? `<div class="bar-stop"><span>${esc(status)}</span><button class="stop" ${attr({a:'stop', team: stopId || ''})}>${I.stop}${label('Stop')}</button></div>` : '';
   const pinned = perms.length ? `<div class="pinned-needs">${perms.map(p => needCard({kind:'approve', team_name:name, perm:p})).join('')}</div>` : '';
   let h = `<div class="chatview"><div class="chathead"><button class="back" data-a="back" aria-label="${label('Back')}">${I.back}</button>
     <span class="av ${isJ ? 'j' : ''}">${isJ ? "" : initials(name)}</span>
@@ -956,15 +997,19 @@ document.addEventListener('input', e => {
   }
 });
 
-// Stoppa: every agent that works right now stops its turn. The team stays on and waits.
-async function stopWork(id) {
+// Stop active turns and keep the project available for the next message.
+function stopWork(id) {
   if (!id) return;
-  try {
+  return runControl(controlKey('stop', {team:id}), async () => {
     const team = await api('/api/team?id=' + encodeURIComponent(id));
-    for (const m of team.members.filter(m => m.status === 'working')) await api('/api/interrupt', {member: m.id});
-    toast(word('Stopped'));
-  } catch (e) { toast(e.message, true); }
-  await poll(); await pollTeam();
+    if (team.id !== id || !Array.isArray(team.members)) {
+      throw new Error(word('The server returned an unexpected response.'));
+    }
+    const active = team.members.filter(m => m.status === 'working');
+    const results = await Promise.allSettled(active.map(m => interruptMember(m.id)));
+    const errors = results.filter(r => r.status === 'rejected').map(r => r.reason.message);
+    if (errors.length) throw new Error(errors.join(' · '));
+  }, word('Stopped'));
 }
 
 // The list and the detail request are independent. Send only the id of a
