@@ -2,7 +2,11 @@
 //! verification run outside the rendering thread, even on a slow volume.
 use crate::{app::JarvisApp, language::Words, theme::*};
 use jarvis_core::profile_backup::{available, Backup, Recovered};
+use jarvis_core::supervisor::Supervisor;
 use std::sync::{Arc, Mutex};
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Default)]
 enum View {
@@ -17,6 +21,16 @@ enum View {
 enum Request {
     List,
     Restore(Backup),
+}
+
+fn spawn_recovery(
+    _supervisor: &Supervisor,
+    work: impl FnOnce() + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("anton-backup".into())
+        .spawn(work)
+        .map(drop)
 }
 
 pub(super) fn show(app: &mut JarvisApp, ui: &mut egui::Ui) {
@@ -100,18 +114,15 @@ pub(super) fn show(app: &mut JarvisApp, ui: &mut egui::Ui) {
     let worker = state.clone();
     let ctx = ui.ctx().clone();
     let dir = app.data_dir.clone();
-    if let Err(e) = std::thread::Builder::new()
-        .name("anton-backup".into())
-        .spawn(move || {
-            let result = match request {
-                Request::List => available(&dir).map(View::Options),
-                Request::Restore(backup) => backup.restore_copy().map(View::Restored),
-            };
-            *worker.lock().unwrap_or_else(|e| e.into_inner()) =
-                result.unwrap_or_else(|e| View::Failed(format!("{e:#}")));
-            ctx.request_repaint();
-        })
-    {
+    if let Err(e) = spawn_recovery(&app.sup, move || {
+        let result = match request {
+            Request::List => available(&dir).map(View::Options),
+            Request::Restore(backup) => backup.restore_copy().map(View::Restored),
+        };
+        *worker.lock().unwrap_or_else(|e| e.into_inner()) =
+            result.unwrap_or_else(|e| View::Failed(format!("{e:#}")));
+        ctx.request_repaint();
+    }) {
         *state.lock().unwrap_or_else(|e| e.into_inner()) = View::Failed(e.to_string());
     }
 }
