@@ -2452,6 +2452,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn turn_claim_rejects_already_delivered_and_missing_rows_without_consuming_the_rest() {
+        for already_delivered in [true, false] {
+            let mut store = Store::open_in_memory().unwrap();
+            let team = team_with(&mut store, &[]);
+            let lead = store.lead(&team.id).unwrap();
+            let first = store.send_owner_message(&team.id, "lead", "Pending").unwrap();
+            let stale = if already_delivered {
+                let sent = store.send_owner_message(&team.id, "lead", "Already handled").unwrap();
+                store.mark_delivered(&lead.id, std::slice::from_ref(&sent.id)).unwrap();
+                sent.id
+            } else {
+                new_id()
+            };
+            let ids = [first.id.clone(), stale];
+            let attempted = store.commit_turn_start(&lead.id, &ids, 123, "stale", Some("stale"));
+            let pending = store.pending_inbox(&lead.id).unwrap();
+            let pid = store.runtime(&lead.id).pid;
+            println!("Previously delivered: {already_delivered}, pending: {}, pid: {pid:?}", pending.len());
+            assert!(attempted.is_err(), "a stale batch must not claim any message or PID");
+            assert_eq!(pending, [first]);
+            assert_eq!(pid, None);
+            assert!(store.get_meta(&format!("pid_born:{}", lead.id)).is_none());
+            store.commit_turn_start(&lead.id, &ids[..1], 456, "fresh", Some("fresh")).unwrap();
+            assert!(store.pending_inbox(&lead.id).unwrap().is_empty());
+            assert_eq!(store.runtime(&lead.id).pid, Some(456));
+        }
+    }
+
+    #[test]
     fn owner_history_binds_page_size_without_unsigned_sql_extensions() {
         let s = Store::open_in_memory().unwrap();
         assert!(s.owner_messages("example", None, 60).unwrap().is_empty());
