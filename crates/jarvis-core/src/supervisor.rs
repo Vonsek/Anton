@@ -1843,6 +1843,10 @@ impl Supervisor {
     }
 
     fn stop_inner(&self, team_id: &str, owner_stopped: bool) -> Result<()> {
+        self.stop_with_terminator(team_id, owner_stopped, kill_tree)
+    }
+
+    fn stop_with_terminator(&self, team_id: &str, owner_stopped: bool, mut terminate: impl FnMut(u32)) -> Result<()> {
         let s = self.store()?;
         s.set_meta(&crate::delegation::start_key(team_id), "")?;
         if owner_stopped {
@@ -1856,7 +1860,7 @@ impl Supervisor {
             if let Some(qr) = inner.quick_running.remove(team_id) {
                 qr.cancelled.store(true, Ordering::SeqCst);
                 if let Some(pid) = qr.pid {
-                    kill_tree(pid);
+                    terminate(pid);
                 }
             }
             for m in &members {
@@ -1868,7 +1872,7 @@ impl Supervisor {
                 if let Some(r) = inner.running.remove(&m.id) {
                     r.cancelled.store(true, Ordering::SeqCst);
                     if let Some(pid) = r.pid {
-                        kill_tree(pid);
+                        terminate(pid);
                     }
                 }
             }
@@ -4152,6 +4156,62 @@ pub fn cheaper_model(p: Provider, model: &str) -> String {
 #[cfg(test)]
 mod handover_tests {
     use super::*;
+
+    #[test]
+    fn process_shutdown_does_not_block_status_reads_or_allow_overlapping_launches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("jarvis.db");
+        let mut s = Store::open(&db).unwrap();
+        let team = Team { id: new_id(), name: "Example".into(), description: String::new(),
+            project_path: tmp.path().display().to_string(), permission_mode: PermissionMode::Auto,
+            isolate_plugins: true, created_at: now_ms() };
+        let mut lead = Member::new(&team.id, "lead", true);
+        lead.model = "m".into();
+        s.create_team(&team, &[lead.clone()]).unwrap();
+        let sup = Supervisor::new(db, tmp.path().into(), "test".into(),
+            Arc::new(|_| Some(CliCommand::plain("fake-cli"))));
+        let turn = Arc::new(AtomicBool::new(false));
+        let side = Arc::new(AtomicBool::new(false));
+        {
+            let mut inner = sup.inner.lock().unwrap();
+            inner.launched.insert(team.id.clone());
+            inner.running.insert(lead.id.clone(), Running { pid: Some(11), token: 1, cancelled: turn.clone() });
+            inner.quick_running.insert(team.id.clone(), QuickRunning {
+                pid: Some(12), token: 2, cancelled: side.clone(), msg_id: new_id(),
+            });
+        }
+        let worker = sup.clone();
+        let id = team.id.clone();
+        let (started, ready) = std::sync::mpsc::sync_channel(0);
+        let (release, wait) = std::sync::mpsc::channel();
+        let stop = std::thread::spawn(move || {
+            let mut ids = Vec::new();
+            worker.stop_with_terminator(&id, true, |pid| {
+                ids.push(pid);
+                if ids.len() == 1 {
+                    started.send(()).unwrap();
+                    let _outcome = wait.recv_timeout(Duration::from_millis(750));
+                }
+            }).unwrap();
+            ids.sort_unstable();
+            ids
+        });
+        ready.recv_timeout(Duration::from_secs(8)).unwrap();
+        let at = Instant::now();
+        assert!(!sup.is_launched(&team.id));
+        let latency = at.elapsed();
+        eprintln!("status lookup during a slow process exit: {latency:?}");
+        let both_cancelled = turn.load(Ordering::SeqCst) && side.load(Ordering::SeqCst);
+        let overlapping = sup.launch(&team.id, LaunchOptions::default());
+        let released = release.send(());
+        assert_eq!(stop.join().unwrap(), vec![11, 12]);
+        assert!(latency < Duration::from_millis(200), "status blocked for {latency:?}");
+        assert!(both_cancelled && released.is_ok());
+        assert!(overlapping.is_err(), "a new turn could overlap the old process");
+        assert!(crate::delegation::is_owner_stopped(&s, &team.id));
+        sup.launch(&team.id, LaunchOptions::default()).unwrap();
+        assert!(sup.is_launched(&team.id));
+    }
 
     #[test]
     fn pending_update_cannot_override_a_later_owner_stop_or_pause() {
