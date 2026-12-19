@@ -168,3 +168,67 @@ fn ignored_local_source_is_not_the_head_revision() {
         .is_none());
     f.approval().unwrap();
 }
+
+#[test]
+fn reopened_or_edited_work_requires_new_evidence_in_status_and_roadmap() {
+    use crate::{
+        roadmap,
+        status::{status_of, State},
+    };
+    let f = Fixture::new();
+    let s = &f.store;
+    roadmap::execute(
+        s,
+        "set_roadmap",
+        &serde_json::json!({
+            "team": f.team.id, "title": "Ship",
+            "milestones": [{"title":"Final check", "acceptance":"Pass",
+                            "tasks":[{"team":f.team.id,"number":f.task.number}]}]
+        }),
+    )
+    .unwrap();
+    let record = |status: &str| {
+        s.conn()
+            .execute(
+                "INSERT INTO org_verified_results(
+          id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+          VALUES(?1,?2,?3,'test',?4,'main',?5,'check','fixture',10,'runner')",
+                rusqlite::params![new_id(), f.team.id, f.task.id, f.head, status],
+            )
+            .unwrap();
+    };
+    let tested = || {
+        roadmap::read(s, &f.team.id).unwrap().unwrap().milestones[0].tasks[0]
+            .tested_revision
+            .is_some()
+    };
+    let state = || status_of(s, Some(&f.team.id), "#1").unwrap().unwrap().state;
+    record("pass");
+    s.set_task_status(&f.task.id, TaskStatus::Done).unwrap();
+    assert!(tested());
+    assert_eq!(state(), State::Tested);
+    s.set_task_status(&f.task.id, TaskStatus::Review).unwrap();
+    assert!(!tested(), "an old round still appears tested");
+    assert_eq!(state(), State::Implemented);
+    record("pass");
+    assert!(tested());
+    let mut task = s.task(&f.task.id).unwrap();
+    task.description = "New acceptance criteria".into();
+    s.update_task(&task).unwrap();
+    assert!(!tested());
+    assert_eq!(state(), State::Implemented);
+    record("pass");
+    assert!(tested());
+    let count: i64 = s
+        .conn()
+        .query_row("SELECT COUNT(*) FROM org_verified_results", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 3, "the audit trail must survive invalidation");
+}
+
+#[test]
+fn verification_requires_a_known_positive_verdict() {
+    assert_eq!(VerificationStatus::parse("timeout"), VerificationStatus::Fail);
+    assert_eq!(VerificationStatus::parse(""), VerificationStatus::Fail);
+    assert_eq!(VerificationStatus::parse("pass"), VerificationStatus::Pass);
+}

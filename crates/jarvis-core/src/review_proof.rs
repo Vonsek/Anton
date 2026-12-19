@@ -80,6 +80,12 @@ pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result
             if managed && round.is_none() {
                 continue;
             }
+            tx.execute(
+                "INSERT OR IGNORE INTO org_retired_tests(result_id)
+                 SELECT id FROM org_verified_results WHERE team_id=?1 AND task_id=?2
+                 AND kind='test' AND origin='runner'",
+                rusqlite::params![team, task.id],
+            )?;
             s.set_meta(&key(&task.id), &attempt)?;
             pending.push((task, round));
         }

@@ -255,8 +255,8 @@ impl VerificationStatus {
 
     pub fn parse(s: &str) -> VerificationStatus {
         match s.trim().to_ascii_lowercase().as_str() {
-            "fail" => VerificationStatus::Fail,
-            _ => VerificationStatus::Pass,
+            "pass" => VerificationStatus::Pass,
+            _ => VerificationStatus::Fail,
         }
     }
 }
@@ -1223,7 +1223,7 @@ pub fn latest_verified_results(store: &Store) -> Result<Vec<OrgVerifiedResult>> 
            SELECT {VERIFIED_COLS}, \
                   ROW_NUMBER() OVER (PARTITION BY COALESCE(project_id, ''), COALESCE(team_id, '') ORDER BY verified_at DESC, rowid DESC) AS rn \
            FROM org_verified_results \
-         ) WHERE rn = 1 ORDER BY verified_at DESC"
+         ) AS last WHERE rn = 1 AND NOT EXISTS (SELECT 1 FROM org_retired_tests x WHERE x.result_id=last.id) ORDER BY verified_at DESC"
     ))?;
     let rows = s
         .query_map([], verified_from_row)?
@@ -1242,6 +1242,7 @@ pub fn latest_runner_test(
         &format!(
             "SELECT {VERIFIED_COLS} FROM org_verified_results
              WHERE team_id=?1 AND task_id IS ?2 AND origin='runner' AND kind='test'
+               AND NOT EXISTS (SELECT 1 FROM org_retired_tests x WHERE x.result_id=org_verified_results.id)
              ORDER BY verified_at DESC, rowid DESC LIMIT 1"
         ),
         params![team, task],

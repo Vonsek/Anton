@@ -160,10 +160,7 @@ pub(super) fn read(store: &Store, owner: &str) -> Result<Option<Roadmap>> {
     let running = store.get_meta("running_build_commit");
     let mut query=store.conn().prepare(
         "SELECT root.title,g.id,g.title,g.acceptance,l.number,p.name,t.title,t.assignee,t.status,p.project_path,
-                (SELECT CASE WHEN v.status='pass' THEN v.commit_sha END
-                 FROM org_verified_results v WHERE v.team_id=t.team_id AND v.task_id=t.id
-                 AND v.kind='test' AND v.origin='runner'
-                 ORDER BY v.verified_at DESC,v.rowid DESC LIMIT 1)
+                (SELECT tested_revision FROM org_task_test WHERE task_id=t.id AND team_id=t.team_id)
          FROM org_goals root JOIN org_goals g ON g.parent_id=root.id
          JOIN org_goal_tasks l ON l.goal_id=g.id
          LEFT JOIN tasks t ON t.id=l.task_id AND t.team_id=l.team_id AND t.number=l.number
@@ -190,9 +187,7 @@ pub(super) fn read(store: &Store, owner: &str) -> Result<Option<Roadmap>> {
             });
             previous = stage_id;
         }
-        let tested_revision = row
-            .get::<_, Option<String>>(10)?
-            .filter(|sha| sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()));
+        let tested_revision = row.get::<_, Option<String>>(10)?;
         let path: Option<String> = row.get(9)?;
         let live = tested_revision.is_some()
             && tested_revision == running
