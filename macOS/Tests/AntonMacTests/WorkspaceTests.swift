@@ -15,6 +15,8 @@ actor FixtureHost: HostTransport {
     var requests: [URLRequest] = []
     private var code = 200
     private var unread = 0
+    private var precise = true
+    func emulateOlderHost() { precise = false }
     func setUnread(_ count: Int) { unread = count }
     private var gate: CheckedContinuation<Void, Never>?
     private var delayed = false
@@ -32,7 +34,7 @@ actor FixtureHost: HostTransport {
         let json: String
         switch request.url?.path {
         case "/api/state":
-            json = #"{"first_name":"Alex","jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
+            json = #"{"first_name":"Alex","jarvis_team":"home","supports_read_through":\#(precise),"teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
         case "/api/team":
             json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
         case "/api/upload":
@@ -84,6 +86,30 @@ final class WorkspaceTests: XCTestCase {
         let requests = await host.requests
         XCTAssertFalse(requests.contains { $0.url?.path == "/api/read" },
                        "Background polling is not evidence that the conversation was visible")
+        await model.readVisible("l2", in: .jarvis)
+        await model.readVisible("l1", in: .team("p"))
+        let mismatched = await host.requests
+        XCTAssertFalse(mismatched.contains { $0.url?.path == "/api/read" })
+        await model.readVisible("l2", in: .team("p"))
+        await model.readVisible("l2", in: .team("p"))
+        let after = await host.requests
+        let sent = after.filter { $0.url?.path == "/api/read" }
+        XCTAssertEqual(sent.count, 1)
+        let bytes = try XCTUnwrap(sent.first?.httpBody)
+        XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: bytes), ["team":"p", "through":"l2"])
+    }
+
+    @MainActor
+    func testOldHostCannotMistakeVisibleRowForAllReplies() async {
+        let host = FixtureHost()
+        await host.emulateOlderHost()
+        await host.setUnread(1)
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        await model.readVisible("l2", in: .team("p"))
+        let requests = await host.requests
+        XCTAssertFalse(requests.contains { $0.url?.path == "/api/read" })
     }
 
     @MainActor

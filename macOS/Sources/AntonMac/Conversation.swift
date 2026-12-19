@@ -47,6 +47,31 @@ struct PairWindow: View {
     }
 }
 
+/// A lazy row can be created outside the viewport. Only its last line appearing
+/// in the active window means a new reply has been seen.
+private struct VisibleReply: View {
+    @ObservedObject var model: Workspace
+    let chat: ChatID
+    let message: String
+    @Environment(\.scenePhase) private var phase
+    @Environment(\.controlActiveState) private var window
+    @State private var visible = false
+
+    var body: some View {
+        let active = visible && phase == .active && window == .key
+        Color.clear
+            .onGeometryChange(for: Bool.self) { proxy in
+                let frame = proxy.frame(in: .scrollView)
+                let height = proxy.bounds(of: .scrollView)?.height ?? 0
+                return height > 0 && frame.maxY > 0 && frame.maxY <= height + 1
+            } action: { visible = $0 }
+            .task(id: active ? model.state.snapshot?.now : nil) {
+                guard active else { return }
+                await model.readVisible(message, in: chat)
+            }
+    }
+}
+
 struct Conversation: View {
     @ObservedObject var model: Workspace
     @Environment(\.words) var words
@@ -117,11 +142,18 @@ struct Conversation: View {
 
     private var history: some View {
         let lines = model.lines
+        let latestReply = model.latestReplyID
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
                     ForEach(lines) { line in
-                        message(line).id(line.id).transition(.move(edge: .bottom).combined(with: .opacity))
+                        message(line)
+                            .background {
+                                if let latestReply, latestReply == line.messageID {
+                                    VisibleReply(model: model, chat: model.chat, message: latestReply)
+                                }
+                            }
+                            .id(line.id).transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                     Color.clear.frame(height: 1).id("end")
                         .onAppear { follow = true }.onDisappear { follow = false }

@@ -32,6 +32,7 @@ final class Workspace: ObservableObject {
     private var generation = UUID()
     private var poll: UUID?
     private var beforeEdit: [ChatID: Draft] = [:]
+    private var requested: [ChatID: String] = [:]
 
     init(vault: LinkVault, transport: HostTransport) {
         self.vault = vault
@@ -55,7 +56,7 @@ final class Workspace: ObservableObject {
 
     private func reduce(_ action: AppAction) -> [Effect] {
         var next = state
-        let effects = AppReducer.reduce(&next, action)
+        let effects = AppReducer.reduce(&next, action, automaticReads: false)
         if state != next { state = next }
         return effects
     }
@@ -92,8 +93,7 @@ final class Workspace: ObservableObject {
             }
             service = candidate
             _ = reduce(.stateLoaded(snapshot, at: now))
-            let effects = reduce(.openChat(.jarvis))
-            try await receipts(effects, candidate, identity)
+            _ = reduce(.openChat(.jarvis))
         } catch {
             guard identity == generation else { return }
             fail(error, fallback: "The connection was refused. Check your settings on Windows.")
@@ -106,6 +106,7 @@ final class Workspace: ObservableObject {
         service = nil
         drafts = [:]
         beforeEdit = [:]
+        requested = [:]
         working = false
         alert = nil
         _ = reduce(.unpaired)
@@ -124,36 +125,52 @@ final class Workspace: ObservableObject {
     }
 
     func open(_ choice: ChatID) async {
-        guard let service else { return }
+        guard service != nil else { return }
         poll = nil
-        let identity = generation
-        let effects = reduce(.openChat(choice))
-        do { try await receipts(effects, service, identity) }
-        catch {
-            guard identity == generation else { return }
-            fail(error, fallback: "The Windows PC could not perform this action.")
-        }
-        if identity == generation && chat == choice { await refresh() }
+        _ = reduce(.openChat(choice))
+        await refresh()
     }
 
-    private func receipts(_ effects: [Effect], _ service: Service, _ identity: UUID) async throws {
-        for effect in effects {
-            guard generation == identity, !Task.isCancelled else { return }
-            if case .markRead(let team) = effect {
-                try await service.action(service.api.read(team: team))
-            }
+    // A snapshot can arrive while a different window is active or the reader
+    // is looking at history. Only the rendered row can request a receipt.
+    var latestReplyID: String? {
+        guard let snapshot = state.snapshot, snapshot.supportsReadThrough else { return nil }
+        let messages: [ChatLine]
+        switch chat {
+        case .jarvis: messages = snapshot.jarvis
+        case .team(let team):
+            guard let detail = state.detail, detail.id == team else { return nil }
+            messages = detail.messages
+        }
+        return messages.last(where: { !$0.isFromOwner && $0.to == "user" })?.id
+    }
+
+    func readVisible(_ message: String, in target: ChatID) async {
+        guard let service, online, chat == target, !Task.isCancelled,
+              let team = state.teamID(for: target), latestReplyID == message,
+              state.snapshot?.team(team)?.unread ?? 0 > 0,
+              requested[target] != message else { return }
+        let identity = generation
+        requested[target] = message
+        do {
+            try await service.action(service.api.read(team: team, through: message))
+        } catch {
+            guard generation == identity, requested[target] == message else { return }
+            requested[target] = nil
+            guard !Task.isCancelled, chat == target else { return }
+            fail(error, fallback: "The Windows PC could not perform this action.")
         }
     }
 
     func refresh() async {
         guard let service, poll == nil, !working else { return }
-        let request = UUID(), identity = generation
+        let request = UUID()
         poll = request
         defer { if poll == request { poll = nil } }
         do {
             let snapshot = try await service.snapshot()
             guard poll == request, !Task.isCancelled else { return }
-            let effects = reduce(.stateLoaded(snapshot, at: now))
+            _ = reduce(.stateLoaded(snapshot, at: now))
             if let id = chat.teamID {
                 guard snapshot.team(id) != nil else {
                     alert = "The project is no longer available."
@@ -165,7 +182,6 @@ final class Workspace: ObservableObject {
                 guard detail.id == id else { throw JarvisError.decoding }
                 _ = reduce(.detailLoaded(detail, at: now))
             }
-            try await receipts(effects, service, identity)
         } catch {
             guard poll == request, !Task.isCancelled else { return }
             let problem = error as? JarvisError ?? .offline("")

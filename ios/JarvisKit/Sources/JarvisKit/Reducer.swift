@@ -88,7 +88,7 @@ public enum AppReducer {
     /// A sent line stays shown as pending at most this long if the PC never echoes it.
     public static let pendingLifetimeMs: Int64 = 60_000
 
-    public static func reduce(_ s: inout AppState, _ action: AppAction) -> [Effect] {
+    public static func reduce(_ s: inout AppState, _ action: AppAction, automaticReads: Bool = true) -> [Effect] {
         switch action {
         case .stateLoaded(let snap, let at):
             s.snapshot = snap
@@ -98,7 +98,7 @@ public enum AppReducer {
             if let open = s.openChat, case .team = open, s.detail != nil {
                 reconcile(&s, chat: open, at: at)
             }
-            return markOpenChatRead(&s)
+            return automaticReads ? markOpenChatRead(&s) : []
 
         case .stateFailed(let err):
             s.failures += 1
@@ -124,7 +124,7 @@ public enum AppReducer {
             s.openChat = chat
             var effects: [Effect] = []
             if case .team(let id) = chat { effects.append(.fetchDetail(team: id)) }
-            return effects + markOpenChatRead(&s)
+            return automaticReads ? effects + markOpenChatRead(&s) : effects
 
         case .closeChat(let chat):
             guard s.openChat == chat else { return [] }

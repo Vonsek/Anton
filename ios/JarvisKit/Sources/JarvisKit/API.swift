@@ -70,8 +70,8 @@ public struct API: Sendable {
         return r
     }
 
-    public func read(team: String) -> URLRequest {
-        post("api/read", TeamBody(team: team))
+    public func read(team: String, through: String? = nil) -> URLRequest {
+        post("api/read", ReadBody(team: team, through: through))
     }
 
     public func decide(permission id: String, allow: Bool) -> URLRequest {
@@ -103,6 +103,7 @@ public struct API: Sendable {
 
     struct SayBody: Encodable { let text: String; let team: String?; let to: String?; let files: [String]? }
     struct TeamBody: Encodable { let team: String }
+    struct ReadBody: Encodable { let team: String; let through: String? }
     struct DecideBody: Encodable { let id: String; let allow: Bool }
     struct MemberBody: Encodable { let member: String }
 

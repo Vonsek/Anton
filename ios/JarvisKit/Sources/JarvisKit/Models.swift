@@ -199,10 +199,11 @@ public struct JarvisState: Decodable, Equatable, Sendable {
     /// The owner's chat with Jarvis.
     public var jarvis: [ChatLine]
     public var jarvisTeam: String?
+    public var supportsReadThrough: Bool
     public var firstName: String?
     public var now: Int64
 
-    enum CodingKeys: String, CodingKey { case teams, needs, feed, jarvis, jarvisTeam, firstName, now }
+    enum CodingKeys: String, CodingKey { case teams, needs, feed, jarvis, jarvisTeam, firstName, now, supportsReadThrough }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -211,6 +212,7 @@ public struct JarvisState: Decodable, Equatable, Sendable {
         feed = c.value(.feed, [])
         jarvis = c.value(.jarvis, [])
         jarvisTeam = c.value(.jarvisTeam, nil as String?)
+        supportsReadThrough = c.value(.supportsReadThrough, false)
         firstName = c.value(.firstName, nil as String?)
         now = c.value(.now, 0)
     }
