@@ -1340,6 +1340,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn phone_delivery_retry_after_lost_ack_keeps_one_inbox_entry() {
+        let e = env();
+        let post = |id: &str, body: &Value| code(ureq::post(&format!("{}/api/say", e.base))
+            .set("X-Jarvis-Key", &e.token).set("Idempotency-Key",id).send_string(&body.to_string()));
+        let first = "113619ce-677b-407e-90ed-ea11c9954236";
+        let body = json!({"team":e.team,"text":"Review the design","to":"lead"});
+        let db = rusqlite::Connection::open(e.store.path()).unwrap();
+        db.execute_batch("CREATE TRIGGER reject_delivery BEFORE INSERT ON inbox
+            BEGIN SELECT RAISE(ABORT,'fixture queue failure'); END;").unwrap();
+        assert_eq!(post(first, &body), 400);
+        db.execute_batch("DROP TRIGGER reject_delivery").unwrap();
+        assert_eq!(post(first, &body), 200);
+        assert_eq!(post(first, &body), 200);
+        let lead = e.store.lead(&e.team).unwrap();
+        assert_eq!(e.store.pending_inbox(&lead.id).unwrap().len(), 1, "duplicate work after lost response");
+        let mut changed = body.clone();
+        changed["text"] = json!("Another task");
+        assert_eq!(post(first, &changed), 400);
+        changed = body.clone();
+        changed["to"] = json!("coder");
+        assert_eq!(post(first, &changed), 400);
+        let next = "050203e0-9776-4019-af09-b679b876ed4b";
+        assert_eq!(post(next, &body), 200);
+        assert_eq!(e.store.pending_inbox(&lead.id).unwrap().len(), 2, "fresh message with identical text was lost");
+        assert_eq!(post("invalid", &body), 400);
+    }
+
+    #[test]
+    fn phone_delivery_repeating_a_local_question_does_not_duplicate_the_answer() {
+        let e = env();
+        let question = json!({"text":"Vad är klockan?"});
+        let ticket = format!("{:032x}", 123);
+        for _ in 0..2 {
+            let reply = ureq::post(&format!("{}/api/say", e.base))
+                .set("X-Jarvis-Key", &e.token).set("Idempotency-Key", &ticket)
+                .send_string(&question.to_string());
+            assert_eq!(code(reply), 200);
+        }
+        let messages = e.store.messages(jarvis_core::assistant::ID, 10).unwrap();
+        assert_eq!(messages.iter().filter(|m| m.from == USER).count(), 1);
+        assert_eq!(messages.iter().filter(|m| m.to == USER).count(), 1);
+    }
+
     fn begin_phone_upload(e: &Env) -> std::net::TcpStream {
         use std::io::Write;
         use std::time::Duration;
