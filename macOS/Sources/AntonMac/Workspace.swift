@@ -33,6 +33,12 @@ final class Workspace: ObservableObject {
     private var poll: UUID?
     private var beforeEdit: [ChatID: Draft] = [:]
     private var requested: [ChatID: String] = [:]
+    private struct Delivery {
+        let id = UUID()
+        let draft: Draft
+        let files: [String]?
+    }
+    private var unconfirmed: [ChatID: Delivery] = [:]
 
     init(vault: LinkVault, transport: HostTransport) {
         self.vault = vault
@@ -107,6 +113,7 @@ final class Workspace: ObservableObject {
         drafts = [:]
         beforeEdit = [:]
         requested = [:]
+        unconfirmed = [:]
         working = false
         alert = nil
         _ = reduce(.unpaired)
@@ -224,20 +231,37 @@ final class Workspace: ObservableObject {
             if let old = contents.editing, let id = old.messageID {
                 try await service.action(service.api.edit(target, id: id, expected: old.text, text: contents.message))
             } else {
-                var files: [String]?
-                if let url = contents.file {
-                    files = [try await service.upload(url, to: target)]
-                    guard identity == generation else { return }
+                let previous = unconfirmed[target]
+                let retry = previous?.draft == contents
+                let delivery: Delivery
+                if let previous, retry {
+                    delivery = previous
+                } else {
+                    unconfirmed[target] = nil
+                    var files: [String]?
+                    if let url = contents.file {
+                        files = [try await service.upload(url, to: target)]
+                        guard identity == generation else { return }
+                    }
+                    delivery = Delivery(draft: contents, files: files)
+                    unconfirmed[target] = delivery
                 }
-                // Match the exact Windows history format, including file-only
-                // messages. Keep the wire payload separate to avoid adding files twice.
-                var expected = contents.message
-                for path in files ?? [] {
-                    if !expected.isEmpty { expected += "\n" }
-                    expected += "Bifogad fil: \(path)"
+                // A failed reply can follow an accepted delivery. A manual retry
+                // may already be visible in Windows history, so never predict a
+                // second bubble or upload the same file a second time.
+                if !retry {
+                    var expected = contents.message
+                    for path in delivery.files ?? [] {
+                        if !expected.isEmpty { expected += "\n" }
+                        expected += "Bifogad fil: \(path)"
+                    }
+                    _ = reduce(.sendStarted(target, text: expected, localID: pending, at: now))
                 }
-                _ = reduce(.sendStarted(target, text: expected, localID: pending, at: now))
-                try await service.action(service.api.say(contents.message, to: target, files: files))
+                var request = service.api.say(contents.message, to: target, files: delivery.files)
+                request.setValue(delivery.id.uuidString, forHTTPHeaderField: "Idempotency-Key")
+                try await service.action(request)
+                guard identity == generation else { return }
+                unconfirmed[target] = nil
             }
             guard identity == generation else { return }
             if drafts[target] == contents { drafts[target] = beforeEdit.removeValue(forKey: target) }
