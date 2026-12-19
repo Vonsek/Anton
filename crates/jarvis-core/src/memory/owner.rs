@@ -1,19 +1,45 @@
-//! Shared-memory actions from the owner's editor.
-use super::Memory;
+//! Shared-memory actions from the owner's editor. A false result means the
+//! displayed note changed or disappeared and the editor should refresh.
+use super::{memory_from_row, Memory, COLS};
 use crate::model::USER;
 use crate::store::Store;
 use anyhow::Result;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior};
+
+fn if_current(store: &Store, shown: &Memory, apply: impl Fn() -> Result<bool>) -> Result<bool> {
+    store.retry_write(|| {
+        // Take the writer lock before checking. A change can arrive while a
+        // background save waits, even within the same timestamp tick.
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+        let current = tx
+            .query_row(
+                &format!("SELECT {COLS} FROM memories WHERE id=?1 AND active=1"),
+                [&shown.id],
+                memory_from_row,
+            )
+            .optional()?;
+        if current.as_ref() != Some(shown) {
+            return Ok(false);
+        }
+        // The existing mutations use this same connection and transaction.
+        let changed = apply()?;
+        tx.commit()?;
+        Ok(changed)
+    })
+}
 
 pub fn correct(store: &Store, shown: &Memory, text: &str) -> Result<bool> {
-    super::correct(store, &shown.id, text, USER)
+    if_current(store, shown, || {
+        super::correct(store, &shown.id, text, USER)
+    })
 }
 
 pub fn pin(store: &Store, shown: &Memory, pinned: bool) -> Result<bool> {
-    super::pin(store, &shown.id, pinned)
+    if_current(store, shown, || super::pin(store, &shown.id, pinned))
 }
 
 pub fn forget(store: &Store, shown: &Memory) -> Result<bool> {
-    super::forget_id(store, &shown.id)
+    if_current(store, shown, || super::forget_id(store, &shown.id))
 }
 
 #[cfg(test)]
