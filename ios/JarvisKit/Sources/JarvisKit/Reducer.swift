@@ -6,8 +6,9 @@ public struct PendingMessage: Equatable, Sendable {
     public var text: String
     /// Phone clock, ms.
     public var sentAt: Int64
-    /// How many lines from the owner with this exact text the chat had when it was sent.
+    /// Matching rows already accounted for when an older host has no message IDs.
     public var baseline: Int
+    fileprivate var knownOwnerIDs: Set<String>?
 
     public init(localID: String, text: String, sentAt: Int64, baseline: Int) {
         self.localID = localID
@@ -133,8 +134,11 @@ public enum AppReducer {
             return []
 
         case .sendStarted(let chat, let text, let localID, let at):
-            let baseline = ownerLines(s, chat: chat, text: text)
-            s.pending[chat, default: []].append(PendingMessage(localID: localID, text: text, sentAt: at, baseline: baseline))
+            let rows = ownerRows(s, chat: chat)
+            let baseline = rows.filter { $0.text == text }.count
+            var pending = PendingMessage(localID: localID, text: text, sentAt: at, baseline: baseline)
+            pending.knownOwnerIDs = identified(rows)
+            s.pending[chat, default: []].append(pending)
             return []
 
         case .sendFailed(let chat, let localID):
@@ -163,18 +167,54 @@ public enum AppReducer {
         return [.markRead(team: team)]
     }
 
-    /// Drops pending lines the PC now shows, and ones that are too old to still be in flight.
+    // The host returns a rolling window. A fresh row can replace an older
+    // identical one without increasing the count. One row resolves one send.
     static func reconcile(_ s: inout AppState, chat: ChatID, at now: Int64) {
-        guard var list = s.pending[chat], !list.isEmpty else { return }
-        list.removeAll { p in
-            ownerLines(s, chat: chat, text: p.text) > p.baseline || now - p.sentAt > pendingLifetimeMs
+        guard let list = s.pending[chat], !list.isEmpty else { return }
+        let rows = ownerRows(s, chat: chat)
+        let current = list.allSatisfy { $0.knownOwnerIDs != nil } ? identified(rows) : nil
+        var claimed = Set<String>()
+        var counted: [String: Int] = [:]
+        var remaining: [PendingMessage] = []
+        for var pending in list {
+            let text = pending.text
+            let matching = rows.filter { $0.text == text }
+            if let current, let known = pending.knownOwnerIDs {
+                if let id = matching.compactMap({ $0.id }).first(where: { !known.contains($0) && !claimed.contains($0) }) {
+                    claimed.insert(id)
+                    continue
+                }
+                // Remember all visible IDs, including rows that could be edited later.
+                pending.knownOwnerIDs = known.union(current)
+            } else {
+                // Older hosts offer only counts. Do not spend one new occurrence
+                // twice, even if a subsequent refresh returns the same window.
+                let used = max(pending.baseline, counted[text, default: 0])
+                if used < matching.count {
+                    counted[text] = used + 1
+                    continue
+                }
+                pending.knownOwnerIDs = nil
+            }
+            if now - pending.sentAt <= pendingLifetimeMs {
+                pending.baseline = max(pending.baseline, matching.count)
+                remaining.append(pending)
+            }
         }
-        s.pending[chat] = list.isEmpty ? nil : list
+        s.pending[chat] = remaining.isEmpty ? nil : remaining
     }
 
-    static func ownerLines(_ s: AppState, chat: ChatID, text: String) -> Int {
+    private typealias OwnerRow = (id: String?, text: String)
+
+    private static func ownerRows(_ s: AppState, chat: ChatID) -> [OwnerRow] {
         Present.lines(for: chat, state: s.snapshot, detail: s.detail)
-            .filter { $0.isMine && $0.text.trimmingCharacters(in: .whitespacesAndNewlines) == text }
-            .count
+            .filter(\.isMine)
+            .map { ($0.messageID, $0.text.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+
+    private static func identified(_ rows: [OwnerRow]) -> Set<String>? {
+        let ids = rows.compactMap { $0.id }
+        guard ids.count == rows.count, !ids.contains("") else { return nil }
+        return Set(ids)
     }
 }
