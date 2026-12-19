@@ -51,6 +51,12 @@ struct Palette {
 
 struct Desktop: View {
     @ObservedObject var model: Workspace
+
+    init(model: Workspace) {
+        _ = Typography.prepare
+        self.model = model
+    }
+
     @Environment(\.colorScheme) var scheme
     @Environment(\.words) var words
     @Environment(\.accessibilityReduceMotion) var reduced

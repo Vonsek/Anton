@@ -49,6 +49,6 @@ class CatalogTests(unittest.TestCase):
                 if "NSLog(" in line:
                     continue
                 needed.update(re.findall(r'"([A-Z][^"\\]*)"', line))
-        needed -= {"English", "Anton", "Windows · ", "InstrumentSerif-Regular", "Tänker"}
+        needed -= {"English", "Anton", "Windows · ", "Tänker"}
         self.assertGreater(len(needed), 45)
         self.assertEqual(sorted(needed - self.catalog["messages"].keys()), [])

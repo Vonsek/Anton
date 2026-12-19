@@ -13,7 +13,7 @@ struct PairWindow: View {
             Spacer(minLength: 10)
             Horizon(phase: model.working ? "Tänker" : nil)
                 .frame(width: 212, height: 170).accessibilityHidden(true)
-            Text("Anton").font(.custom("InstrumentSerif-Regular", size: 62)).padding(.bottom, 14)
+            Text("Anton").font(.custom(Typography.headingName, size: 62)).padding(.bottom, 14)
             Text(words("Connect to your Windows PC")).font(.title2.weight(.semibold))
             Text(words("On Windows, open Settings and choose Connections. Copy the private link and paste it here."))
                 .multilineTextAlignment(.center).foregroundStyle(.secondary).lineSpacing(3)
@@ -73,7 +73,7 @@ struct Conversation: View {
                 Spacer(minLength: 14)
                 Horizon(phase: selected?.phase).frame(width: 224, height: 179).accessibilityHidden(true)
                 Text(words("What would you like to do?"))
-                    .font(.custom("InstrumentSerif-Regular", size: 43)).multilineTextAlignment(.center)
+                    .font(.custom(Typography.headingName, size: 43)).multilineTextAlignment(.center)
                     .minimumScaleFactor(0.7).lineLimit(2).padding(.bottom, 30)
             } else {
                 history.id(model.chat)
