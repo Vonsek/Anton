@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS teams (
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, description TEXT NOT NULL,
   project_path TEXT NOT NULL, permission_mode TEXT NOT NULL, isolate_plugins INTEGER NOT NULL,
   created_at INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS lab_project_changed AFTER UPDATE OF project_path ON teams
+WHEN NEW.project_path <> OLD.project_path BEGIN
+  DELETE FROM meta WHERE key IN ('lab:trust:' || OLD.id,'lab:queued:' || OLD.id,'lab_result:' || OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS lab_project_removed AFTER DELETE ON teams BEGIN
+  DELETE FROM meta WHERE key IN ('lab:trust:' || OLD.id,'lab:queued:' || OLD.id,'lab_result:' || OLD.id);
+END;
 CREATE TABLE IF NOT EXISTS members (
   id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   name TEXT NOT NULL, is_lead INTEGER NOT NULL, prompt TEXT NOT NULL, provider TEXT NOT NULL,

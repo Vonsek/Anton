@@ -210,3 +210,31 @@ fn reviewer_failure_cannot_be_approved_and_changed_sources_are_not_launched() {
         assert!(fx.approve().is_err());
     }
 }
+
+#[test]
+fn moving_or_removing_a_project_retires_test_permissions_and_pending_work() {
+    for remove in [false, true] {
+        let fx = ReviewLab::new("#[test] fn check() {}");
+        let s = &fx.store;
+        let team = &fx.team.id;
+        let queued = format!("lab:queued:{team}");
+        let trust = format!("lab:trust:{team}");
+        let other = "lab:trust:unrelated";
+        s.set_meta(&queued, "job").unwrap();
+        s.set_meta(other, "keep").unwrap();
+        let mut t = fx.team.clone();
+        t.name.push_str(" renamed");
+        s.update_team(&t).unwrap();
+        assert!(s.get_meta(&trust).is_some());
+        if remove {
+            s.delete_team(team).unwrap();
+        } else {
+            t.project_path = fx.dir.path().join("another").display().to_string();
+            s.update_team(&t).unwrap();
+            s.update_team(&fx.team).unwrap();
+        }
+        assert!(s.get_meta(&trust).is_none(), "permission survived a project change");
+        assert!(s.get_meta(&queued).is_none());
+        assert_eq!(s.get_meta(other).as_deref(), Some("keep"));
+    }
+}
