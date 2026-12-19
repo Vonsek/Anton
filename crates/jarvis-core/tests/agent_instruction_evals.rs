@@ -404,7 +404,10 @@ mod anton {
         let id = &team.id;
         let done = json!({"number":1,"status":"done"});
         let pass = json!({"number":1,"text":"TEST PASS: unittest, one case."});
-        f.check(id, "lead", "create_task", json!({"title":"Export","assignee":"developer"}), true);
+        let mut plan = json!({"title":"Export","assignee":"developer"});
+        f.check(id, "lead", "create_task", plan.clone(), false);
+        plan["description"] = json!("Implement export(). Run unittest and verify it returns 'ok'.");
+        f.check(id, "lead", "create_task", plan, true);
         f.check(id, "developer", "update_task", json!({"number":1,"status":"review"}), true);
         f.check(id, "reviewer", "comment_task", pass.clone(), true);
         f.check(id, "reviewer", "update_task", done.clone(), false);
