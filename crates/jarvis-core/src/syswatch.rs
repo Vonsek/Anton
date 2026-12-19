@@ -155,10 +155,10 @@ fn gpus() -> Vec<Gpu> {
 }
 
 fn gpus_from(cli: &crate::providers::CliCommand) -> Vec<Gpu> {
-    let mut c = cli.command();
-    c.args(["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"]);
-    let Ok(out) = c.output() else { return vec![] };
-    String::from_utf8_lossy(&out.stdout)
+    let Some(output) = crate::resources::gpu_output(
+        cli, "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+    ) else { return vec![] };
+    output
         .lines()
         .filter_map(|l| {
             let f: Vec<&str> = l.split(',').map(str::trim).collect();

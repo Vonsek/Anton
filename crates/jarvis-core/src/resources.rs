@@ -312,7 +312,7 @@ pub struct ResourceAllocator {
     effective_build_threads: u32,
     effective_test_threads: u32,
     active: HashMap<String, JobLease>,
-    /// Leases auto-promoted from the queue -> `promoted_at_ms`; expire after `UNCLAIMED_LEASE_TTL_MS`.
+    /// Reservation ID -> original queue time. The lease's grant time starts its expiry clock.
     unclaimed: HashMap<String, i64>,
     queued: VecDeque<JobRequest>,
     priority: Option<(String, i64)>,
@@ -372,7 +372,6 @@ impl ResourceAllocator {
     pub fn pause_heavy(&mut self) {
         self.paused_heavy = true;
         self.recompute_threads();
-        self.reason = "Pausad av dig".into();
         self.record("pause", "Pausa allt tungt aktiverat".into(), now_ms());
     }
 
@@ -380,13 +379,9 @@ impl ResourceAllocator {
     pub fn resume_heavy(&mut self, now: i64) -> Vec<JobLease> {
         self.paused_heavy = false;
         self.recompute_threads();
-        if self.pressure == PressureLevel::Normal {
-            self.reason = "Allt lugnt".into();
-        }
         self.record("resume", "Tungt arbete återupptaget".into(), now);
-        let mut promoted = self.expire_unclaimed(now);
-        promoted.extend(self.drain_queue(now));
-        promoted
+        self.remove_expired_reservations(now);
+        self.drain_queue(now)
     }
 
     pub fn is_heavy_paused(&self) -> bool {
@@ -427,7 +422,6 @@ impl ResourceAllocator {
     pub fn update_telemetry(&mut self, mut snap: TelemetrySnapshot) -> Vec<JobLease> {
         let now = if snap.taken_ms > 0 { snap.taken_ms } else { now_ms() };
         snap.taken_ms = now;
-        let mut expired_promoted = self.expire_unclaimed(now);
         snap.queue_wait_ms = self
             .queued
             .iter()
@@ -440,7 +434,6 @@ impl ResourceAllocator {
         if raw_level >= self.pressure {
             self.pressure = raw_level;
             self.calm_streak = 0;
-            self.reason = raw_reason;
         } else {
             // Hysteresis: step down only after 2 consecutive calmer samples so we never thrash.
             self.calm_streak = self.calm_streak.saturating_add(1);
@@ -452,16 +445,14 @@ impl ResourceAllocator {
                     PressureLevel::Normal => PressureLevel::Normal,
                 };
                 self.calm_streak = 0;
-                self.reason = if self.pressure == PressureLevel::Normal && !self.paused_heavy {
-                    "Allt lugnt".into()
-                } else {
-                    raw_reason
-                };
             }
         }
-        if self.paused_heavy {
-            self.reason = "Pausad av dig".into();
-        }
+        // Keep tracking the actual blocker even while a manual pause masks it in the UI.
+        self.reason = if raw_level == PressureLevel::Normal && self.pressure != PressureLevel::Normal {
+            "Väntar in lägre belastning".into()
+        } else {
+            raw_reason
+        };
         self.telemetry = snap;
         self.recompute_threads();
         if self.pressure != prev {
@@ -471,8 +462,9 @@ impl ResourceAllocator {
                 now,
             );
         }
-        expired_promoted.extend(self.drain_queue(now));
-        expired_promoted
+        // Expiry can promote a waiting job. It must see the new game lock and pressure.
+        self.remove_expired_reservations(now);
+        self.drain_queue(now)
     }
 
     fn evaluate_pressure(&self, s: &TelemetrySnapshot) -> (PressureLevel, String) {
@@ -601,15 +593,24 @@ impl ResourceAllocator {
     /// Expires auto-promoted leases that were never claimed within `UNCLAIMED_LEASE_TTL_MS`,
     /// returning any newly promoted leases that take their freed slots.
     pub fn expire_unclaimed(&mut self, now: i64) -> Vec<JobLease> {
+        if self.remove_expired_reservations(now) {
+            self.drain_queue(now)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn remove_expired_reservations(&mut self, now: i64) -> bool {
         let stale: Vec<String> = self
             .unclaimed
-            .iter()
-            .filter_map(|(id, promoted_at)| {
-                (now.saturating_sub(*promoted_at) >= UNCLAIMED_LEASE_TTL_MS).then(|| id.clone())
+            .keys()
+            .filter_map(|id| {
+                let promoted_at = self.active.get(id)?.granted_at_ms;
+                (now.saturating_sub(promoted_at) >= UNCLAIMED_LEASE_TTL_MS).then(|| id.clone())
             })
             .collect();
         if stale.is_empty() {
-            return Vec::new();
+            return false;
         }
         for id in stale {
             self.unclaimed.remove(&id);
@@ -621,7 +622,7 @@ impl ResourceAllocator {
                 );
             }
         }
-        self.drain_queue(now)
+        true
     }
 
     /// Grants an immediate non-blocking lease for an agent model turn (`Chat` or `NetworkWait`)
@@ -674,12 +675,28 @@ impl ResourceAllocator {
             .find(|l| l.team == team && l.member == member && l.class == class && self.unclaimed.contains_key(&l.id))
             .map(|l| l.id.clone())
         {
-            self.unclaimed.remove(&id);
-            let lease = self.active.get_mut(&id).unwrap();
+            // A pause, new pressure or a smaller budget may have arrived after promotion.
+            // Exclude the reservation itself when rechecking the available slots.
+            let requested_at_ms = self.unclaimed.remove(&id).expect("reserved job");
+            let mut lease = self.active.remove(&id).expect("reserved lease");
             lease.label = label.to_string();
+            if let Err(reason) = self.can_admit(class) {
+                self.queued.push_back(JobRequest {
+                    id: id.clone(),
+                    team: lease.team,
+                    member: lease.member,
+                    class,
+                    label: lease.label,
+                    requested_at_ms,
+                });
+                self.rank_queue(now);
+                let position = self.queued.iter().position(|q| q.id == id).expect("requeued reservation") + 1;
+                return AcquireOutcome::Queued { id, position, reason };
+            }
             lease.build_threads = self.effective_build_threads;
             lease.test_threads = self.effective_test_threads;
-            return AcquireOutcome::Granted(lease.clone());
+            self.active.insert(id, lease.clone());
+            return AcquireOutcome::Granted(lease);
         }
         if let Some(pos) = self
             .queued
@@ -754,7 +771,7 @@ impl ResourceAllocator {
         };
         self.active.insert(lease.id.clone(), lease.clone());
         if !claimed {
-            self.unclaimed.insert(lease.id.clone(), now);
+            self.unclaimed.insert(lease.id.clone(), req.requested_at_ms);
         }
         self.record("grant", format!("Startade {} ({})", lease.class.label(), lease.team), now);
         lease
@@ -769,9 +786,8 @@ impl ResourceAllocator {
             self.queued.remove(pos);
             self.record("cancel", format!("Avbröt köat jobb {id}"), now);
         }
-        let mut promoted = self.expire_unclaimed(now);
-        promoted.extend(self.drain_queue(now));
-        promoted
+        self.remove_expired_reservations(now);
+        self.drain_queue(now)
     }
 
     /// Releases every active/queued job belonging to one member (for "Stoppa agent").
@@ -877,7 +893,7 @@ impl ResourceAllocator {
             pause_heavy_requested: self.is_heavy_paused(),
             effective_build_threads: self.effective_build_threads,
             effective_test_threads: self.effective_test_threads,
-            reason: self.reason.clone(),
+            reason: if self.paused_heavy { "Pausad av dig".into() } else { self.reason.clone() },
             active,
             queued: self.queued.iter().cloned().collect(),
             telemetry: self.telemetry.clone(),
@@ -896,6 +912,7 @@ pub trait TelemetrySource: Send {
 }
 
 type GpuReading = (f32, u64, u64, Option<f32>);
+const GPU_PERIOD_MS: i64 = 8_000;
 
 /// Real Windows telemetry reader using `windows-sys` (zero PowerShell, zero new crates).
 pub struct WindowsTelemetry {
@@ -905,6 +922,7 @@ pub struct WindowsTelemetry {
     prev_job: Option<(u64, u64, i64)>,
     last_gpu_ms: i64,
     cached_gpu: Option<GpuReading>,
+    pending_gpu: Option<std::sync::mpsc::Receiver<Option<GpuReading>>>,
 }
 
 impl Default for WindowsTelemetry {
@@ -916,6 +934,7 @@ impl Default for WindowsTelemetry {
             prev_job: None,
             last_gpu_ms: 0,
             cached_gpu: None,
+            pending_gpu: None,
         }
     }
 }
@@ -966,10 +985,38 @@ impl WindowsTelemetry {
         now: i64,
         read: impl FnOnce() -> Option<GpuReading> + Send + 'static,
     ) -> Option<GpuReading> {
-        // Refresh NVIDIA GPU metrics at most every 8 seconds so the loop stays light.
-        if now - self.last_gpu_ms >= 8_000 {
+        use std::sync::mpsc::{channel, TryRecvError};
+
+        // The supervisor holds the process job lock while sampling. Never wait here
+        // for the driver, and never start another probe while one is outstanding.
+        let elapsed = now.saturating_sub(self.last_gpu_ms);
+        let stale = !(0..2 * GPU_PERIOD_MS).contains(&elapsed);
+        if let Some(pending) = &self.pending_gpu {
+            match pending.try_recv() {
+                Ok(reading) => self.cached_gpu = reading,
+                Err(TryRecvError::Empty) => return if stale { None } else { self.cached_gpu },
+                Err(TryRecvError::Disconnected) => self.cached_gpu = None,
+            }
+            self.pending_gpu = None;
+        }
+        // A reading queued before sleep must not throttle work on wake.
+        if stale {
+            self.cached_gpu = None;
+        }
+        if !(0..GPU_PERIOD_MS).contains(&elapsed) {
             self.last_gpu_ms = now;
-            self.cached_gpu = read();
+            let (send, receive) = channel();
+            let worker = std::thread::Builder::new().name("anton-gpu".into()).spawn(move || {
+                // A disconnected receiver means this telemetry source has been dropped.
+                let _ = send.send(read());
+            });
+            match worker {
+                Ok(_) => self.pending_gpu = Some(receive),
+                Err(error) => {
+                    self.cached_gpu = None;
+                    eprintln!("Could not start GPU telemetry: {error}");
+                }
+            }
         }
         self.cached_gpu
     }
@@ -979,17 +1026,19 @@ fn sample_nvidia_gpu() -> Option<GpuReading> {
     read_gpu_metrics(&crate::providers::CliCommand::plain("nvidia-smi"))
 }
 
+/// Both telemetry and the system snapshot must discard late or failed driver output.
+pub(crate) fn gpu_output(cli: &crate::providers::CliCommand, query: &str) -> Option<String> {
+    let (success, output) = crate::readiness::run_capture(
+        cli,
+        &[query, "--format=csv,noheader,nounits"],
+        &[],
+        std::time::Duration::from_secs(2),
+    )?;
+    success.then_some(output)
+}
+
 fn read_gpu_metrics(cli: &crate::providers::CliCommand) -> Option<GpuReading> {
-    let mut c = cli.command();
-    c.args([
-        "--query-gpu=utilization.gpu,memory.free,memory.total,temperature.gpu",
-        "--format=csv,noheader,nounits",
-    ]);
-    let out = c.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let line = String::from_utf8_lossy(&out.stdout);
+    let line = gpu_output(cli, "--query-gpu=utilization.gpu,memory.free,memory.total,temperature.gpu")?;
     let first = line.lines().next()?;
     let cols: Vec<&str> = first.split(',').map(str::trim).collect();
     if cols.len() < 4 {
