@@ -2125,6 +2125,13 @@ impl Supervisor {
     pub fn resume_if_current(
         &self, member_id: &str, expected: Option<(RunStatus, i64)>,
     ) -> Result<()> {
+        self.try_resume_current(member_id, expected).map(|_| ())
+    }
+
+    /// Remote controls need to tell an applied retry from a stale or repeated request.
+    pub fn try_resume_current(
+        &self, member_id: &str, expected: Option<(RunStatus, i64)>,
+    ) -> Result<bool> {
         let s = self.store()?;
         // Reserve the writer before reading. A deferred read-to-write
         // upgrade can fail immediately instead of waiting for a busy writer.
@@ -2137,7 +2144,7 @@ impl Supervisor {
         if !matches!(current.status, RunStatus::Error | RunStatus::Paused)
             || expected.is_some_and(|version| version != (current.status, current.updated_at))
         {
-            return Ok(());
+            return Ok(false);
         }
         s.set_meta(&crate::control::key(member_id), "active")?;
         if current.status == RunStatus::Error {
@@ -2161,7 +2168,7 @@ impl Supervisor {
             rt.last_error = None;
         })?;
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     fn dispatch_night_if_idle(&self, s: &Store, team: &str) -> Result<()> {

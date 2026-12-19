@@ -735,7 +735,11 @@ fn action(ctx: &mut Ctx, what: &str, v: &Value, request: Option<&str>) -> anyhow
             Ok(if allow { "Tillåtet".into() } else { "Nekat".into() })
         }
         "retry" => {
-            ctx.sup.resume(&s(v, "member"))?;
+            let at = v["at"].as_i64().ok_or_else(|| anyhow::anyhow!("Missing error timestamp."))?;
+            anyhow::ensure!(
+                ctx.sup.try_resume_current(&s(v, "member"), Some((RunStatus::Error, at)))?,
+                "This error is no longer current. Refresh to see the latest status."
+            );
             Ok("Försöker igen".into())
         }
         "edit" => {
@@ -952,7 +956,7 @@ fn team_detail(ctx: &Ctx, id: &str) -> Option<Value> {
         .iter()
         .map(|m| {
             let rt = tv.rt(&m.id);
-            json!({"id": m.id, "name": m.name, "lead": m.is_lead, "status": status_word(rt.status), "activity": one_line(&rt.activity, 120),
+            json!({"id": m.id, "name": m.name, "lead": m.is_lead, "status": status_word(rt.status), "at": rt.updated_at, "activity": one_line(&rt.activity, 120),
                    "error": rt.last_error.as_deref().filter(|_| rt.status == RunStatus::Error).map(humanize_error), "model": tv.model_of(m)})
         })
         .collect();
