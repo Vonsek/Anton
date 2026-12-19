@@ -8,7 +8,23 @@ pub(super) struct Receipt {
     fingerprint: String,
 }
 
+fn delivery_key(key: &str) -> Result<String> {
+    let request = uuid::Uuid::try_parse(key).context("Invalid delivery ID")?;
+    Ok(format!("device:{}", request.simple()))
+}
+
 impl Store {
+    /// Called only after a successful keyed send or a validated replay.
+    /// Keep client keys out of history and return the committed owner row.
+    pub fn device_message_id(&self, key: &str, team: &str) -> Result<Option<String>> {
+        let key = delivery_key(key)?;
+        Ok(self.conn.query_row(
+            "SELECT message_id FROM org_routed_requests WHERE idempotency_key=?1 AND team_id=?2",
+            params![key, team],
+            |r| r.get(0),
+        ).optional()?)
+    }
+
     /// Scope the key to one delivery on this connection. The action can answer
     /// locally or enqueue a model turn, both of which already use transactions.
     pub fn deliver_from_device<T>(
@@ -21,8 +37,7 @@ impl Store {
         let Some(key) = key else {
             return send(self).map(Some);
         };
-        let request = uuid::Uuid::try_parse(key).context("Invalid delivery ID")?;
-        let key = format!("device:{}", request.simple());
+        let key = delivery_key(key)?;
         let fingerprint = crate::archive::sha256_hex(payload);
         let old: Option<(String, String)> = self
             .conn

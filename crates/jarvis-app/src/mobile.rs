@@ -472,7 +472,19 @@ fn handle(ctx: &mut Ctx, mut req: tiny_http::Request) {
                 .map(|h| h.value.as_str());
             let r = action(ctx, &p[5..], &v, request);
             match r {
-                Ok(msg) => json_reply(req, 200, json!({"ok": true, "message": msg})),
+                Ok(msg) => {
+                    let mut body = json!({"ok": true, "message": msg});
+                    if let ("/api/say", Some(key)) = (p, request) {
+                        // This send has already committed. A failed receipt lookup must
+                        // not tell the client to resubmit an accepted message.
+                        match ctx.store.device_message_id(key, device_team(&v)) {
+                            Ok(Some(id)) => body["message_id"] = json!(id),
+                            Ok(None) => eprintln!("No owner row was recorded for a successful device send."),
+                            Err(error) => eprintln!("Could not retrieve the delivery receipt: {error}"),
+                        }
+                    }
+                    json_reply(req, 200, body)
+                }
                 Err(e) => json_reply(req, 400, json!({"error": format!("{e:#}")})),
             }
         }
@@ -726,6 +738,13 @@ fn normalize_linebreaks(s: &str) -> String {
     out
 }
 
+fn device_team(v: &Value) -> &str {
+    match v["team"].as_str().unwrap_or_default().trim() {
+        "" | "jarvis" => jarvis_core::assistant::ID,
+        team => team,
+    }
+}
+
 fn action(ctx: &mut Ctx, what: &str, v: &Value, request: Option<&str>) -> anyhow::Result<String> {
     match what {
         "decide" => {
@@ -749,12 +768,7 @@ fn action(ctx: &mut Ctx, what: &str, v: &Value, request: Option<&str>) -> anyhow
             Ok("Ändringen sparades i historiken".into())
         }
         "say" => {
-            let team = s(v, "team");
-            let destination = if team.is_empty() || team == "jarvis" {
-                jarvis_core::assistant::ID
-            } else {
-                &team
-            };
+            let destination = device_team(v);
             let mut files: Vec<PathBuf> = vec![];
             for f in v["files"].as_array().into_iter().flatten() {
                 let p = PathBuf::from(f.as_str().unwrap_or(""));
