@@ -135,7 +135,7 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
         rows.push((Some(t.id().to_string()), t.chat_name.clone(), if t.launched { s } else { RunStatus::Offline }, if t.launched { h } else { "Avstängt".into() }, t.perms.len()));
     }
     let q = app.search.trim().to_lowercase();
-    let mut hits: Vec<(i64, Option<String>, String, String, String)> = Vec::new();
+    let mut hits = Vec::new();
     if !q.is_empty() {
         rows.retain(|(_, name, _, line, _)| name.to_lowercase().contains(&q) || line.to_lowercase().contains(&q));
         for t in app.snap.chats() {
@@ -144,13 +144,13 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
             let target = if is_j { None } else { Some(t.id().to_string()) };
             let lead_label = if is_j { "Anton" } else { "Lead" };
             for m in t.messages.iter() {
-                if is_j && m.from != jarvis_core::model::USER && m.to != jarvis_core::model::USER {
+                if !t.owner_message(m) {
                     continue;
                 }
                 if m.text.to_lowercase().contains(&q) {
                     let who = crate::conv::speaker(m, lead_label);
                     let snippet = jarvis_core::supervisor::one_line(&m.text, 72);
-                    hits.push((m.created_at, target.clone(), label.clone(), who, snippet));
+                    hits.push((m.created_at, target.clone(), label.clone(), who, snippet, m.id.clone()));
                 }
             }
         }
@@ -187,15 +187,19 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
                 ui.add_space(S2);
                 ui.label(RichText::new(format!("Meddelanden ({})", hits.len())).font(medium(12.0)).color(c.cover_dim));
                 ui.add_space(S1);
-                for (at, target, label, who, snippet) in hits {
+                for (at, target, label, who, snippet, message_id) in hits {
                     if search_hit_row(ui, &label, &who, at, &snippet).clicked() {
                         app.search.clear();
-                        match target {
-                            None => app.go(Route::Home),
-                            Some(id) => {
-                                app.layout.tab = TeamTab::Conversation;
-                                app.go(Route::Team(id));
-                            }
+                        if let Some(id) = &target {
+                            app.layout.tab = TeamTab::Conversation;
+                            app.ui_for(id).conversation.clear();
+                            app.go(Route::Team(id.clone()));
+                        } else {
+                            app.go(Route::Home);
+                        }
+                        let id = target.as_deref().unwrap_or(jarvis_core::assistant::ID);
+                        if let Some(view) = app.snap.team(id) {
+                            app.reading.open(view, &message_id);
                         }
                     }
                 }

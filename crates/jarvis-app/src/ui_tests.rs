@@ -2177,20 +2177,24 @@ fn desktop_search_opens_a_past_message_without_clearing_newer_replies() {
         } else {
             env.team_id.clone()
         };
+        // The harness draws the initial Home frame during construction. These
+        // replies must arrive after that frame to exercise an unread search hit.
+        let mut h = harness(&env);
+        h.input_mut().focused = true;
+        h.state_mut().go(Route::Settings(SettingsTab::General));
         let reply = if direct { jarvis_core::assistant::NAME } else { "lead" };
         s.post_display_message(&id, reply, USER, "Unique history marker").unwrap();
         s.post_display_message(&id, reply, EVERYONE, "Hidden history marker").unwrap();
         for n in 0..55 {
             s.post_display_message(&id, reply, USER, &format!("Next reply {n}")).unwrap();
         }
-        let mut h = harness(&env);
-        h.input_mut().focused = true;
-        h.state_mut().go(Route::Settings(SettingsTab::General));
+        h.state_mut().refresh();
         h.state_mut().idea = "A draft to keep".into();
         h.state_mut().search = "history marker".into();
         if !direct { h.state_mut().ui_for(&id).conversation = EVERYONE.into(); }
         h.run_steps(25);
         assert!(h.query_by_label_contains("Hidden history marker").is_none());
+        assert_eq!(h.state().unread_for_user(&id).last().unwrap().text,"Next reply 54");
         h.get_by_label_contains("Unique history marker").click();
         h.run_steps(40);
         let hit = h.query_by_label("Unique history marker");

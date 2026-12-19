@@ -25,7 +25,44 @@ pub struct TeamView {
     pub used_models: HashMap<String, jarvis_core::store::LastTurnModel>,
 }
 
+/// Keep a search result stable as background messages rotate out of the snapshot.
+#[derive(Default)]
+pub struct Reading {
+    page: Option<std::sync::Arc<Vec<Message>>>,
+    pub generation: u64,
+}
+
+impl Reading {
+    pub fn open(&mut self, view: &TeamView, id: &str) {
+        let Some(end) = view.messages.iter().position(|m| m.id == id) else {return};
+        let mut page: Vec<_> = view.messages[..=end].iter().rev()
+            .filter(|m| view.owner_message(m)).take(60).cloned().collect();
+        page.reverse();
+        self.generation = self.generation.wrapping_add(1);
+        self.page = Some(std::sync::Arc::new(page));
+    }
+
+    pub fn latest(&mut self) {
+        if self.page.take().is_some() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    pub fn page(&self, team: &str) -> Option<std::sync::Arc<Vec<Message>>> {
+        self.page.as_ref().filter(|v| v.last().is_some_and(|m| m.team_id == team)).cloned()
+    }
+}
+
 impl TeamView {
+    pub fn owner_message(&self, m: &Message) -> bool {
+        if self.id() == jarvis_core::assistant::ID {
+            m.to == USER || m.from == USER || m.from == jarvis_core::assistant::DISCORD
+        } else {
+            let lead = self.lead().map_or("lead", |m| m.name.as_str());
+            crate::chat::show_in_chat(m, lead, lead)
+        }
+    }
+
     /// The model the member actually runs on now, else the configured one.
     pub fn model_of<'a>(&'a self, m: &'a Member) -> &'a str {
         match self.used_models.get(&m.name) {

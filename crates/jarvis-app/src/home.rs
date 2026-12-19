@@ -155,11 +155,13 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
                 }
             }
         }
+        let history = crate::conv::history_page(app, ui, jarvis_core::assistant::ID);
         let list_h = (ui.available_height() - crate::conv::reserved(ui, "home")).max(80.0);
-        let msgs: Vec<&Message> = tv
-            .as_ref()
-            .map(|t| t.messages.iter().filter(|m| m.to == USER || m.from == USER || m.from == jarvis_core::assistant::DISCORD).collect())
-            .unwrap_or_default();
+        let msgs: Vec<&Message> = if let Some(page) = &history {
+            page.iter().collect()
+        } else {
+            tv.as_ref().map(|t| t.messages.iter().filter(|m| t.owner_message(m)).collect()).unwrap_or_default()
+        };
         let start = msgs.is_empty() && list_h > 220.0 && !app.snap.teams.is_empty()
             && !tv.as_ref().is_some_and(|t| t.lead_busy());
         if start {
@@ -168,7 +170,7 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
         let mut reply_visible = false;
         egui::ScrollArea::vertical()
             .wheel_scroll_multiplier(egui::vec2(1.,2.15))
-            .id_salt("home-talk")
+            .id_salt(("home-talk", app.reading.generation))
             .max_height(list_h)
             .auto_shrink([false, start])
             .stick_to_bottom(!msgs.is_empty())
@@ -178,13 +180,13 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
                 } else {
                     reply_visible = crate::conv::transcript(ui, &msgs, "Anton", "home");
                 }
-                if tv.as_ref().is_some_and(|t| t.lead_busy()) {
+                if history.is_none() && tv.as_ref().is_some_and(|t| t.lead_busy()) {
                     ui.add_space(S2);
                     ui.horizontal(|ui| crate::fx::thinking(ui, pal().ink2, "Anton tänker…"));
                 }
                 ui.add_space(S3);
             });
-        if reply_visible && app.dialog.is_none() && app.welcome.is_none() && crate::services::foreground(ui.ctx()) {
+        if history.is_none() && reply_visible && app.dialog.is_none() && app.welcome.is_none() && crate::services::foreground(ui.ctx()) {
             if let Some(id) = jarvis { app.mark_read(id); }
         }
         crate::conv::reserve(ui, "home", |ui| {

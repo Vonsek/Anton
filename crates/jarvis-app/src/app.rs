@@ -217,6 +217,7 @@ pub struct JarvisApp {
     pub attachments: HashMap<String, Vec<PathBuf>>,
     /// Filter and message search in the sidebar (Ctrl+K).
     pub search: String,
+    pub reading: crate::state::Reading,
 }
 
 pub struct Resolved {
@@ -273,6 +274,7 @@ impl JarvisApp {
             theme: persisted.theme,
             attachments: HashMap::new(),
             search: String::new(),
+            reading: Default::default(),
         };
         app.refresh();
         app.welcome = Some(crate::welcome::WelcomeState::new(app.snap.last_closed));
@@ -387,6 +389,7 @@ impl JarvisApp {
             theme: crate::theme::ThemeChoice::Light,
             attachments: HashMap::new(),
             search: String::new(),
+            reading: Default::default(),
         };
         app.prefs = jarvis_core::prefs::Prefs::load(&app.store);
         // Tests stay quiet: no background computer checks, no speech, no Windows toasts.
@@ -496,6 +499,7 @@ impl JarvisApp {
         let Some(uploaded) = self.store_uploads(jarvis_core::assistant::ID, files) else { return false };
         let result = jarvis_core::assistant::send(&mut self.store, &self.sup, &self.data_dir, text, &uploaded);
         let Some(reply) = self.act(result) else { return false };
+        if self.route == Route::Home { self.reading.latest(); }
         if let Some(reply) = reply.filter(|_| self.route != Route::Home) {
             let first = reply.lines().next().unwrap_or(&reply);
             self.toast_info(crate::conv::humanize_answer(first));
@@ -571,6 +575,7 @@ impl JarvisApp {
     }
 
     pub fn go(&mut self, r: Route) {
+        self.reading.latest();
         if self.route != r {
             self.route = r;
             self.route_changed = Instant::now();

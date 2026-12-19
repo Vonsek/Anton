@@ -22,6 +22,17 @@ pub fn column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     .inner
 }
 
+/// A distinct scroll area per jump keeps old scroll positions out of the live chat.
+pub fn history_page(app: &mut JarvisApp, ui: &mut egui::Ui, team: &str) -> Option<std::sync::Arc<Vec<Message>>> {
+    let page = app.reading.page(team)?;
+    let words = crate::language::Words::new(&app.prefs.ui_language);
+    if ui.add(ghost(words.text("Latest message"))).clicked() {
+        app.reading.latest();
+        return None;
+    }
+    Some(page)
+}
+
 /// How tall the composer under a transcript was last frame, so the transcript can leave it room.
 pub fn reserved(ui: &egui::Ui, key: &str) -> f32 {
     ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique(("composer-h", key)))).unwrap_or(132.0)

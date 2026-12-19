@@ -85,6 +85,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
                     let unread = tv.messages.iter().rev().take(30).filter(|m| show_in_chat(m, &k, lead) && m.from != USER && now_ms() - m.created_at < 20_000).count();
                     let text = if unread > 0 && k != conv { format!("{label} ({unread})") } else { label };
                     if chip(ui, conv == k, &text).clicked() {
+                        app.reading.latest();
                         app.ui_for(&id).conversation = k.clone();
                         conv = k;
                     }
@@ -96,12 +97,13 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
         let y = ui.cursor().top();
         p.hline(ui.max_rect().x_range(), y, Stroke::new(1.0, pal().rule));
 
+        let history = crate::conv::history_page(app, ui, &id);
         let list_h = (ui.available_height() - crate::conv::reserved(ui, &key)).max(80.0);
-        let msgs: Vec<&Message> = tv.messages.iter().filter(|m| show_in_chat(m, &conv, lead)).collect();
+        let msgs: Vec<&Message> = history.as_ref().unwrap_or(&tv.messages).iter().filter(|m| show_in_chat(m, &conv, lead)).collect();
         let mut reply_visible = false;
         egui::ScrollArea::vertical()
             .wheel_scroll_multiplier(egui::vec2(1.,2.15))
-            .id_salt(("chat", &id, &conv))
+            .id_salt(("chat", &id, &conv, app.reading.generation))
             .max_height(list_h)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
@@ -120,14 +122,14 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
                     ui.label(RichText::new(hint).size(14.0).color(pal().ink2));
                 }
                 reply_visible = crate::conv::transcript(ui, &msgs, "Lead", &key);
-                if let Some(label) = thinking_label(tv, &conv) {
+                if let Some(label) = thinking_label(tv, &conv).filter(|_| history.is_none()) {
                     ui.add_space(S2);
                     ui.horizontal(|ui| crate::fx::thinking(ui, pal().ink2, &label));
                 }
                 ui.add_space(S3);
             });
 
-        if reply_visible && app.dialog.is_none() && app.welcome.is_none() && crate::services::foreground(ui.ctx()) {
+        if history.is_none() && reply_visible && app.dialog.is_none() && app.welcome.is_none() && crate::services::foreground(ui.ctx()) {
             if conv == lead { app.mark_read(&id); }
         }
         // The owner always writes to the lead.
@@ -141,6 +143,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
             let mut draft = std::mem::take(&mut app.ui_for(&id).draft);
             if let Some(sent) = crate::conv::composer(app, ui, &key, &mut draft, "Skriv till leaden…", Some("Till: Lead"), voice, Some(id.as_str())) {
                 if app.send_with_files(&id, lead, &sent.text, &sent.files) {
+                    app.reading.latest();
                     crate::conv::clear(app, ui, &key, &mut draft);
                     app.ui_for(&id).conversation = lead.to_string();
                 }
