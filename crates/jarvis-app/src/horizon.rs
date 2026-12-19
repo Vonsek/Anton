@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 const WIDTH: usize = 480;
 const HEIGHT: usize = 384;
 const COUNT: usize = 160;
+const BREATH: f32 = 0.012;
+const VOICE: f32 = 0.095;
 static STRIP: LazyLock<Vec<u8>> = LazyLock::new(|| {
     let img = image::load_from_memory(include_bytes!("../../../assets/glod.png"))
         .expect("bundled Glöd strip must decode").into_luma8();
@@ -143,29 +145,64 @@ fn frame(index: usize, tint: Color32, small: bool) -> ColorImage {
     ColorImage::new([WIDTH/stride,HEIGHT/stride], pixels)
 }
 
-fn samples(index: usize, tint: Color32, small: bool, _paper: Color32, _reduced: bool) -> (ColorImage, Option<ColorImage>) {
-    (frame(index, tint, small), Some(frame((index + 1) % COUNT, tint, small)))
+/// Each interpolated layer must cover the same amount of the background.
+/// Otherwise a bright cloud that moves away leaves its old opacity behind.
+/// Add back the extra bit of page hidden by the shared coverage. This also
+/// keeps pixels transparent where both source frames are clear.
+fn samples(index: usize, tint: Color32, small: bool, paper: Color32, reduced: bool) -> (ColorImage, Option<ColorImage>) {
+    let mut first = frame(index, tint, small);
+    if reduced {
+        return (first, Some(frame((index + 1) % COUNT, tint, small)));
+    }
+    let mut second = frame((index + 1) % COUNT, tint, small);
+    let backdrop: [Color32; 256] = std::array::from_fn(|i| {
+        let scale = |c: u8| ((usize::from(c) * i + 127) / 255) as u8;
+        Color32::from_rgb(scale(paper.r()), scale(paper.g()), scale(paper.b()))
+    });
+    for (a, b) in first.pixels_mut().iter_mut().zip(second.pixels_mut()) {
+        let (fainter, coverage) = match a.a().cmp(&b.a()) {
+            std::cmp::Ordering::Less => (a, b.a()),
+            std::cmp::Ordering::Greater => (b, a.a()),
+            std::cmp::Ordering::Equal => continue,
+        };
+        let add = backdrop[usize::from(coverage - fainter.a())];
+        *fainter = Color32::from_rgba_premultiplied(
+            fainter.r() + add.r(), fainter.g() + add.g(), fainter.b() + add.b(), coverage,
+        );
+    }
+    (first, Some(second))
 }
 
+// Keep fractional channel values between display ticks. Feeding truncated
+// 8-bit values back into the fade stalls rising channels at high refresh rates.
 #[derive(Clone, Copy)]
-struct Tint(Color32);
+struct Tint([f32; 3]);
 
 impl Tint {
     fn new(color: Color32) -> Self {
-        Self(color)
+        Self([color.r(), color.g(), color.b()].map(f32::from))
     }
 
     fn advance(&mut self, target: Color32, dt: f64, reduced: bool) -> Color32 {
-        let diff = self.0.r().abs_diff(target.r()).max(self.0.g().abs_diff(target.g())).max(self.0.b().abs_diff(target.b()));
-        self.0 = if reduced || diff < 7 { target } else { theme::mix(self.0,target,1.0-(-10.0*dt as f32).exp()) };
-        self.0
+        let goal = Self::new(target);
+        if reduced || self.0.into_iter().zip(goal.0).all(|(a, b)| (a - b).abs() < 7.0) {
+            *self = goal;
+            return target;
+        }
+        let gain = 1.0 - (-10.0 * dt as f32).exp();
+        for (value, channel) in self.0.iter_mut().zip(goal.0) {
+            *value += (channel - *value) * gain;
+        }
+        let [r, g, b] = self.0.map(|v| v.round() as u8);
+        Color32::from_rgb(r, g, b)
     }
 }
 
 #[derive(Clone)]
 struct Animation {
     handle: TextureHandle,
-    next: TextureHandle,
+    next: Option<TextureHandle>,
+    paper: Color32,
     index: usize,
     transition: Tint,
     tint: Color32,
@@ -181,12 +218,14 @@ pub fn update(app: &mut JarvisApp, ctx: &Context) -> &'static str {
     let (label,target,speed) = activity.appearance();
     let small = app.welcome.is_none();
     let reduced = motion::reduced();
+    let paper = theme::pal().page;
     let now = ctx.input(|i| i.time);
     let mut anim = ctx.data(|d| d.get_temp::<Animation>(key())).unwrap_or_else(|| {
-        let (first, next) = samples(0, target, small, theme::pal().page, reduced);
+        let (first, next) = samples(0, target, small, paper, reduced);
         Animation {
             handle: ctx.load_texture("Glöd", first, TextureOptions::LINEAR),
-            next: ctx.load_texture("Glöd +1", next.expect("two source frames"), TextureOptions::LINEAR),
+            next: next.map(|image| ctx.load_texture("Glöd +1", image, TextureOptions::LINEAR)),
+            paper,
             transition: Tint::new(target),
             time: now, phase: 0.0, index: 0, tint: target, scale: 1.0,
         }
@@ -196,23 +235,30 @@ pub fn update(app: &mut JarvisApp, ctx: &Context) -> &'static str {
     anim.phase = if reduced { 0.0 } else { advance(anim.phase, speed, dt) };
     let index = anim.phase as usize;
     let tint = anim.transition.advance(target, dt, reduced);
-    let refresh = tint != anim.tint || small != (anim.handle.resolution()[0] < WIDTH);
+    let refresh = tint != anim.tint || small != (anim.handle.resolution()[0] < WIDTH)
+        || anim.paper != paper;
     if index != anim.index || refresh {
-        if !refresh && index == (anim.index + 1) % COUNT {
-            std::mem::swap(&mut anim.handle, &mut anim.next);
-        } else {
-            anim.handle.set(frame(index,tint,small),TextureOptions::LINEAR);
+        let (first, next) = samples(index, tint, small, paper, reduced);
+        anim.handle.set(first, TextureOptions::LINEAR);
+        match (anim.next.as_mut(), next) {
+            (Some(texture), Some(image)) => texture.set(image, TextureOptions::LINEAR),
+            (None, Some(image)) => anim.next = Some(ctx.load_texture("Glöd +1", image, TextureOptions::LINEAR)),
+            (_, None) => anim.next = None,
         }
-        anim.next.set(frame((index+1)%COUNT,tint,small),TextureOptions::LINEAR);
         anim.index = index;
         anim.tint = tint;
+        anim.paper = paper;
     }
-    let level = match activity {
-        Activity::Listen => *app.services.voice.level.lock().unwrap(),
-        Activity::Speak => 0.35 + 0.22*(now*14.0).sin() as f32,
-        _ => 0.0,
+    anim.scale = if reduced {
+        1.0
+    } else {
+        let level = match activity {
+            Activity::Listen => *app.services.voice.level.lock().unwrap(),
+            Activity::Speak => 0.35 + 0.22*(now*14.0).sin() as f32,
+            _ => 0.0,
+        };
+        1.0 + BREATH * (now * 1.1).sin() as f32 + VOICE * level
     };
-    anim.scale = if reduced { 1.0 } else { 1.0 + 0.012*(now*1.1).sin() as f32 + 0.095*level };
     ctx.data_mut(|d| d.insert_temp(key(),anim));
     label
 }
@@ -223,6 +269,12 @@ fn advance(phase: f64, speed: f32, seconds: f64) -> f64 {
 }
 
 pub fn paint(p: &Painter, center: Pos2, width: f32) {
+    // Long threads lay out off-screen messages too. Test the maximum pulse
+    // before acquiring texture handles or transforming any mesh vertices.
+    let max_size = vec2(width, width * 0.8) * (1.0 + BREATH + VOICE);
+    if !p.clip_rect().intersects(Rect::from_center_size(center, max_size)) {
+        return;
+    }
     let Some(anim) = p.ctx().data(|d| d.get_temp::<Animation>(key())) else { return };
     let w = width*anim.scale;
     let rect = Rect::from_center_size(center,vec2(w,w*0.8));
@@ -235,8 +287,9 @@ pub fn paint(p: &Painter, center: Pos2, width: f32) {
     let weight = anim.phase.fract();
     // Apply the fade mask once. The second layer contributes only additive
     // light, so blending never darkens the centre or doubles the halo.
-    for (texture, additive) in [(anim.handle.id(),false), (anim.next.id(),true)] {
-        if additive && weight == 0.0 { break; }
+    let first = (anim.handle.id(), false);
+    let next = anim.next.as_ref().filter(|_| weight > 0.0).map(|t| (t.id(), true));
+    for (texture, additive) in std::iter::once(first).chain(next) {
         let mut mesh = grid.clone();
         mesh.texture_id = texture;
         for vertex in &mut mesh.vertices {
@@ -395,24 +448,28 @@ mod tests {
     #[test]
     fn glod_only_builds_meshes_for_visible_chat_rows() {
         let ctx = Context::default();
-        let texture = ctx.load_texture(
-            "test avatar", ColorImage::new([1, 1], vec![Color32::WHITE]), TextureOptions::LINEAR,
-        );
-        let id = texture.id();
-        let animation = Animation {
-            handle: texture.clone(), next: texture, index: 0,
-            transition: Tint::new(Color32::WHITE), tint: Color32::WHITE,
-            time: 0.0, phase: 0.0, scale: 1.0,
-        };
-        ctx.data_mut(|d| d.insert_temp(key(), animation));
+        let mut fixture = None;
         let out = ctx.run_ui(Default::default(), |ui| {
+            // egui must create its font atlas before any application texture.
+            let texture = ui.ctx().load_texture(
+                "test avatar", ColorImage::new([1, 1], vec![Color32::WHITE]), TextureOptions::LINEAR,
+            );
+            fixture = Some(texture.clone());
+            let animation = Animation {
+                handle: texture, next: None, paper: theme::LIGHT.page, index: 0,
+                transition: Tint::new(Color32::WHITE), tint: Color32::WHITE,
+                time: 0.0, phase: 0.0, scale: 1.0,
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(key(), animation));
             let clip = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(60.0, 60.0));
             let painter = ui.painter().with_clip_rect(clip);
             // The first avatar overlaps the bottom edge. The others are off screen.
             for row in 0..100 {
                 paint(&painter, egui::pos2(30.0, 72.0 + row as f32 * 60.0), 60.0);
             }
+            ui.ctx().data_mut(|d| d.remove::<Animation>(key()));
         });
+        let id = fixture.as_ref().expect("fixture must be drawn").id();
         let count = out.shapes.iter().filter(|s| {
             matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == id)
         }).count();
