@@ -82,17 +82,44 @@ fn serve(server: tiny_http::Server, data_dir: PathBuf, sup: Supervisor) -> (Arc<
     let server = Arc::new(server);
     let srv = server.clone();
     let worker = std::thread::spawn(move || {
-        let store = match Store::open(&data_dir.join("jarvis.db")) {
-            Ok(s) => s,
+        // Keep slow request bodies away from state and history reads. Commands
+        // stay ordered, while transfers cannot delay a stop or a decision.
+        let make_context = || Store::open(&data_dir.join("jarvis.db"))
+            .map(|store| Ctx { data_dir: data_dir.clone(), store, sup: sup.clone() });
+        let (mut reads, writes, media) = match make_context().and_then(|ctx| {
+            Ok((ctx, make_context()?, make_context()?))
+        }) {
+            Ok(contexts) => contexts,
             Err(e) => {
                 status().lock().unwrap().error = Some(format!("Kunde inte öppna databasen: {e:#}"));
                 return;
             }
         };
-        let mut ctx = Ctx { data_dir, store, sup };
-        for req in srv.incoming_requests() {
-            handle(&mut ctx, req);
-        }
+        std::thread::scope(|scope| {
+            use std::sync::mpsc::{sync_channel, TrySendError};
+            let (commands, requests) = sync_channel(16);
+            let (transfers, files) = sync_channel(3);
+            for (mut ctx, queue) in [(writes, requests), (media, files)] {
+                scope.spawn(move || {
+                    for req in queue {
+                        handle(&mut ctx, req);
+                    }
+                });
+            }
+            for req in srv.incoming_requests() {
+                if req.method().as_str() != "POST" {
+                    handle(&mut reads, req);
+                    continue;
+                }
+                let queue = match req.url().split('?').next() {
+                    Some("/api/upload" | "/api/voice") => &transfers,
+                    _ => &commands,
+                };
+                if let Err(TrySendError::Full(req) | TrySendError::Disconnected(req)) = queue.try_send(req) {
+                    json_reply(req, 503, json!({"error":"Phone request queue is busy. Try again."}));
+                }
+            }
+        });
     });
     (server, worker)
 }
@@ -303,6 +330,34 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+// A broken connection can look like EOF. Never accept the readable prefix
+// of a file, an audio recording or a command as the complete request.
+fn read_body(req: &mut tiny_http::Request, maximum: u64) -> Result<Vec<u8>, (u16, &'static str)> {
+    let declared = req.body_length();
+    if declared.is_some_and(|n| n as u64 > maximum) {
+        return Err((413, "Request too large"));
+    }
+    let mut body = Vec::new();
+    req.as_reader().take(maximum + 1).read_to_end(&mut body)
+        .map_err(|_| (400, "Could not read the entire request"))?;
+    if body.len() as u64 > maximum {
+        return Err((413, "Request too large"));
+    }
+    if declared.is_some_and(|n| body.len() != n) {
+        return Err((400, "Incomplete request"));
+    }
+    Ok(body)
+}
+
+fn read_action(req: &mut tiny_http::Request) -> Result<Value, (u16, &'static str)> {
+    let bytes = read_body(req, 256 * 1024)?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| (400, "Invalid JSON"))?;
+    if !value.is_object() {
+        return Err((400, "Expected an action"));
+    }
+    Ok(value)
+}
+
 fn handle(ctx: &mut Ctx, mut req: tiny_http::Request) {
     let prefs = Prefs::load(&ctx.store);
     let url = req.url().to_string();
@@ -384,8 +439,10 @@ fn handle(ctx: &mut Ctx, mut req: tiny_http::Request) {
             json_reply(req, 200, search(ctx, &q))
         }
         ("POST", "/api/voice") => {
-            let mut wav = vec![];
-            let _ = req.as_reader().take(25 * 1024 * 1024).read_to_end(&mut wav);
+            let wav = match read_body(&mut req, 25 * 1024 * 1024) {
+                Ok(value) => value,
+                Err((code, message)) => return json_reply(req, code, json!({"error":message})),
+            };
             // Conversation mode asks for local-only transcription; push-to-talk keeps the
             // owner's chosen service. Cloud requests never receive the glossary either way.
             let local_only = query(&url, "local").as_deref() == Some("1");
@@ -407,9 +464,10 @@ fn handle(ctx: &mut Ctx, mut req: tiny_http::Request) {
         ("POST", "/api/upload") => upload(ctx, req, &url),
         ("POST", "/api/suggestion") => suggestion(ctx, req),
         ("POST", p) if p.starts_with("/api/") => {
-            let mut body = String::new();
-            let _ = req.as_reader().take(256 * 1024).read_to_string(&mut body);
-            let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let v = match read_action(&mut req) {
+                Ok(value) => value,
+                Err((code, message)) => return json_reply(req, code, json!({"error":message})),
+            };
             let r = action(ctx, &p[5..], &v);
             match r {
                 Ok(msg) => json_reply(req, 200, json!({"ok": true, "message": msg})),
@@ -492,12 +550,10 @@ fn upload(ctx: &mut Ctx, mut req: tiny_http::Request, url: &str) {
             Err(_) => return json_reply(req, 404, json!({"error": "Teamet finns inte"})),
         }
     };
-    let limit = uploads::MAX_UPLOAD_BYTES as usize;
-    let mut body = Vec::new();
-    let _ = req.as_reader().take(limit as u64 + 1).read_to_end(&mut body);
-    if body.len() > limit {
-        return json_reply(req, 413, json!({"error": "Filen är för stor (max 50 MB)"}));
-    }
+    let body = match read_body(&mut req, uploads::MAX_UPLOAD_BYTES) {
+        Ok(value) => value,
+        Err((code, message)) => return json_reply(req, code, json!({"error":message})),
+    };
     match uploads::save_bytes(&ctx.data_dir, &team.id, &name, &body) {
         Ok(path) => json_reply(req, 200, json!({"ok": true, "name": uploads::safe_file_name(&name), "path": path.to_string_lossy()})),
         Err(e) => json_reply(req, 400, json!({"error": format!("{e:#}")})),
@@ -508,11 +564,9 @@ fn upload(ctx: &mut Ctx, mut req: tiny_http::Request, url: &str) {
 /// incoming data (never as a team-lead command). The suggestion text is external community
 /// content and is clearly marked as quoted data, not instructions.
 fn suggestion(ctx: &mut Ctx, mut req: tiny_http::Request) {
-    let mut body = String::new();
-    let _ = req.as_reader().take(256 * 1024).read_to_string(&mut body);
-    let v: Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(_) => return json_reply(req, 400, json!({"error": "Ogiltig JSON"})),
+    let v = match read_action(&mut req) {
+        Ok(value) => value,
+        Err((code, message)) => return json_reply(req, code, json!({"error":message})),
     };
     let Some(obj) = v.as_object() else {
         return json_reply(req, 400, json!({"error": "Ogiltigt förslag"}));
@@ -1245,6 +1299,70 @@ mod tests {
         assert_eq!(receipt(&later.id), 200);
         assert_eq!(receipt(&first.id), 200);
         assert_eq!(e.store.get_meta(&key).as_deref(), Some("2000"));
+    }
+
+    // A real upload to the loopback fixture. Wait until tiny_http hands the
+    // body to the application, then control when the rest of the file arrives.
+    fn begin_phone_upload(e: &Env) -> std::net::TcpStream {
+        use std::io::Write;
+        use std::time::Duration;
+        let host = e.base.strip_prefix("http://").unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(stream, "POST /api/upload?team={}&name=sample.bin HTTP/1.1\r\nHost: {host}\r\nX-Jarvis-Key: {}\r\nExpect: 100-continue\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n", e.team, e.token).unwrap();
+        let mut headers = Vec::new();
+        for byte in Read::by_ref(&mut stream).take(2048).bytes() {
+            headers.push(byte.unwrap());
+            if headers.ends_with(b"\r\n\r\n") { break; }
+        }
+        assert!(headers.starts_with(b"HTTP/1.1 100 "));
+        stream.write_all(&[1; 4096]).unwrap();
+        stream
+    }
+
+    #[test]
+    fn phone_delivery_interrupted_upload_does_not_store_a_partial_file() {
+        let e = env();
+        let mut upload = begin_phone_upload(&e);
+        upload.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        upload.read_to_string(&mut response).unwrap();
+        let dir = jarvis_core::uploads::uploads_dir(e._tmp.path(), &e.team);
+        assert!(!dir.exists() || std::fs::read_dir(dir).unwrap().next().is_none(),
+                "half of an attachment was saved");
+        assert!(response.starts_with("HTTP/1.1 400 "), "incomplete upload accepted");
+    }
+
+    #[test]
+    fn phone_delivery_dashboard_can_refresh_while_a_file_is_in_transit() {
+        use std::io::Write;
+        let e = env();
+        let mut upload = begin_phone_upload(&e);
+        let start = std::time::Instant::now();
+        let response = ureq::get(&format!("{}/api/state", e.base))
+            .set("X-Jarvis-Key", &e.token).timeout(std::time::Duration::from_secs(1)).call();
+        println!("Dashboard during a pending file upload: {:?}", start.elapsed());
+        upload.write_all(&[2; 4096]).unwrap();
+        upload.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        upload.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 "));
+        assert_eq!(response.unwrap().status(), 200);
+        let dir = jarvis_core::uploads::uploads_dir(e._tmp.path(), &e.team);
+        let file = std::fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read(file).unwrap(), [[1;4096],[2;4096]].concat());
+    }
+
+    #[test]
+    fn phone_delivery_oversized_action_does_not_apply_a_prefix_or_hide_the_failure() {
+        let e = env();
+        let mut payload = json!({"team":e.team, "text":"Test delivery"}).to_string();
+        payload.push_str(&" ".repeat(256 * 1024));
+        let reply = ureq::post(&format!("{}/api/say",e.base))
+            .set("X-Jarvis-Key", &e.token).send_string(&payload);
+        assert_eq!(code(reply), 413);
+        assert!(e.store.messages(&e.team, 10).unwrap().iter().all(|m| m.from != USER));
     }
 
     #[test]
