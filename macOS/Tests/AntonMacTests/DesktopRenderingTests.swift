@@ -31,6 +31,37 @@ private struct PreviewHost: HostTransport {
 
 final class DesktopRenderingTests: XCTestCase {
     @MainActor
+    func testStillAvatarMatchesTheConversationBackground() async throws {
+        _ = NSApplication.shared
+        let box = CGRect(x: 0, y: 0, width: 100, height: 80)
+        let view = Horizon(phase: nil, still: true)
+            .frame(width: box.width, height: box.height)
+            .background(Color.white)
+        let root = NSHostingView(rootView: view)
+        let window = NSWindow(contentRect: box, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = root
+        root.frame = box
+        root.layoutSubtreeIfNeeded()
+        _ = try await PlasmaStrip.shared.value
+        try await Task.sleep(for: .milliseconds(200))
+        root.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: box))
+        root.cacheDisplay(in: box, to: bitmap)
+        let corner = try XCTUnwrap(bitmap.colorAt(x: 1, y: 1)?.usingColorSpace(.sRGB))
+        let pupil = try XCTUnwrap(bitmap.colorAt(x: bitmap.pixelsWide / 2, y: bitmap.pixelsHigh / 3)?.usingColorSpace(.sRGB))
+        XCTAssertGreaterThan(corner.blueComponent, 0.95, "The avatar has an opaque rectangle")
+        XCTAssertLessThan(pupil.redComponent, 0.7, "The still avatar is missing")
+        window.contentView = nil
+    }
+
+    @MainActor
+    func testDesktopTitleUsesItsBundledSerif() {
+        _ = NSApplication.shared
+        _ = Desktop(model: Workspace(vault: MemoryVault(), transport: PreviewHost(welcome: true)))
+        XCTAssertNotNil(NSFont(name: "InstrumentSerif-Regular", size: 43))
+    }
+
+    @MainActor
     func testPairingWelcomeAndConversationAreRenderable() async throws {
         _ = NSApplication.shared
         for (page, language, scheme) in [
