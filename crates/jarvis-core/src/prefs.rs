@@ -82,6 +82,8 @@ pub struct Prefs {
     pub context_limit_k: u32,
     /// Planning rounds for the self-building team, in hours (0 = off).
     pub selfbuild_every_h: u32,
+    /// Reassign quiet work in managed projects after this many hours. Zero disables it.
+    pub stuck_task_hours: u32,
     /// Restart into a new Jarvis build by itself when no agent is working.
     pub auto_update: bool,
     /// Text every agent gets in its instructions (house rules).
@@ -177,6 +179,8 @@ impl Default for Prefs {
             filter_command_output: true,
             context_limit_k: 250,
             selfbuild_every_h: 0,
+            stuck_task_hours: u32::try_from(crate::monitor::DEFAULT_STUCK_TASK_MS / crate::monitor::HOUR_MS)
+                .expect("default recovery threshold is a positive number of hours"),
             auto_update: false,
             house_rules: String::new(),
             voice_input: true,
@@ -235,6 +239,20 @@ impl Prefs {
             anyhow::ensure!(!prefs.blocked_tools.contains(name), "Tjänsten är avstängd i Kopplingar");
         }
         Ok(())
+    }
+
+    /// A failed read must never turn recovery back on.
+    pub(crate) fn recovery_threshold(s: &Store) -> anyhow::Result<Option<i64>> {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = s.conn().query_row(
+            "SELECT value FROM meta WHERE key=?1", [KEY], |row| row.get(0),
+        ).optional()?;
+        let Some(raw) = raw else {
+            return Ok(Some(crate::monitor::DEFAULT_STUCK_TASK_MS));
+        };
+        let prefs: Self = serde_json::from_str(&raw)?;
+        let hours = prefs.stuck_task_hours;
+        Ok((hours != 0).then(|| i64::from(hours) * crate::monitor::HOUR_MS))
     }
 
     pub fn load(s: &Store) -> Prefs {

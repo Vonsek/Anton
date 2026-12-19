@@ -172,6 +172,25 @@ pub fn general(app: &mut JarvisApp, ui: &mut egui::Ui) {
                 ],
             )
         });
+        let threshold = words.text("Reassign inactive tasks after");
+        let duration = |hours: u32| {
+            if hours == 0 { words.text("Off").to_owned() } else { format!("{hours} h") }
+        };
+        let handoff = egui::ComboBox::from_id_salt("inactive-task-hours")
+            .selected_text(format!("{threshold}   ·   {}", duration(p.stuck_task_hours)))
+            .width(ui.available_width().min(360.0))
+            .show_ui(ui, |ui| {
+                for hours in [0, 1, 2, 4, 6, 8, 12, 24, 48, 72, 168] {
+                    if ui.selectable_label(p.stuck_task_hours == hours, duration(hours)).clicked() {
+                        p.stuck_task_hours = hours;
+                        c = true;
+                        ui.close();
+                    }
+                }
+            }).response;
+        theme::accessible(ui, &handoff, egui::Role::ComboBox, threshold, handoff.rect, R_SM);
+        ui.label(RichText::new(words.text("Only in projects managed by Anton.")).size(14.0).color(pal().ink2));
+        ui.add_space(S3);
         c |= row(ui, "Komprimera långa kommandosvar", "Kortar ner långa svar från cargo och git för att spara på användningsgränserna, men behåller alltid fel och misslyckade tester i sin helhet.", |ui| toggle(ui, &mut p.filter_command_output));
         c |= row(ui, "Kontextgräns", "Agenterna sammanfattar sin konversation innan den blir större än så här. Stora fönster gör dem långsamma och slarviga. 250 000 är en bra nivå.", |ui| {
             ui.add(egui::Slider::new(&mut p.context_limit_k, 100..=1000).step_by(50.0).suffix(" 000 tokens")).changed()

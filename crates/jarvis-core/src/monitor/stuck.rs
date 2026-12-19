@@ -29,7 +29,13 @@ pub(crate) fn check_team(
     if !managed(s, &team.id)? {
         return Ok(());
     }
-    let cfg = MonitorConfig::at(now);
+    let Some(threshold) = crate::prefs::Prefs::recovery_threshold(s)? else {
+        return Ok(());
+    };
+    let cfg = MonitorConfig {
+        stuck_task_ms: threshold,
+        ..MonitorConfig::at(now)
+    };
     let cutoff = now.saturating_sub(cfg.stuck_task_ms);
     let due = {
         let (at, id) = previous.as_ref().map_or((i64::MIN, ""), |c| (c.at, c.id.as_str()));
@@ -202,6 +208,9 @@ pub(super) fn handle(
     let tx = Transaction::new_unchecked(s.conn(), TransactionBehavior::Immediate)?;
     let team = &s.team(&team.id)?;
     if !delegation::can_auto_start(s, &team.id)? || (live.is_some() && !managed(s, &team.id)?) {
+        return Ok(());
+    }
+    if live.is_some() && crate::prefs::Prefs::recovery_threshold(s)? != Some(cfg.stuck_task_ms) {
         return Ok(());
     }
     let busy = live.unwrap_or(&|_| false);

@@ -1695,6 +1695,27 @@ fn budget_page_marks_opencode_as_real_cost() {
 }
 
 #[test]
+fn desktop_recovery_setting_can_disable_and_restore_handoffs() {
+    let env = seed();
+    let mut h = harness(&env);
+    h.state_mut().prefs.ui_language = "en".into();
+    h.state_mut().go(Route::Settings(SettingsTab::General));
+    settle(&mut h);
+    for (choice, hours) in [("Off", 0), ("6 h", 6)] {
+        h.get_by_label("Reassign inactive tasks after").click();
+        settle(&mut h);
+        h.get_by_label(choice).click();
+        settle(&mut h);
+        let prefs: serde_json::Value = serde_json::from_str(&store(&env).get_meta("prefs").unwrap()).unwrap();
+        assert_eq!(prefs["stuck_task_hours"], hours);
+        drop(h);
+        h = harness(&env);
+        h.state_mut().go(Route::Settings(SettingsTab::General));
+        settle(&mut h);
+    }
+}
+
+#[test]
 fn usage_mode_switch_saves_in_general_settings() {
     let env = seed();
     let mut h = harness(&env);

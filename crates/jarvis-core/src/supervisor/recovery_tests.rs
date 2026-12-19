@@ -156,6 +156,22 @@ fn quiet_work_checks_later_tasks_when_the_first_page_has_recent_comments() {
 }
 
 #[test]
+fn quiet_work_uses_the_owners_saved_threshold_and_respects_disabled_recovery() {
+    for (hours, age, expected) in [(0, 7, "developer"), (6, 5, "developer"), (1, 2, "spare")] {
+        let q = QuietProject::new();
+        let mut settings = serde_json::to_value(crate::prefs::Prefs::default()).unwrap();
+        settings["stuck_task_hours"] = hours.into();
+        q.s.set_meta("prefs", &settings.to_string()).unwrap();
+        let loaded = crate::prefs::Prefs::load(&q.s);
+        loaded.save(&q.s).unwrap();
+        q.s.conn().execute("UPDATE tasks SET updated_at=?1",
+            [now_ms()-age*monitor::HOUR_MS]).unwrap();
+        q.sup.tick().unwrap();
+        assert_eq!(q.assigned(), expected, "configured {hours} h, quiet for {age} h");
+    }
+}
+
+#[test]
 fn quiet_work_goes_to_an_idle_implementer_with_a_single_lead_notice() {
     let q = QuietProject::new();
     q.sup.tick().unwrap();
