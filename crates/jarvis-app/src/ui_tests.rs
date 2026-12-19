@@ -1546,7 +1546,7 @@ fn team_view_defaults_to_lead_chat_and_shows_activity_strip() {
 
     // Defaults to direct chat with lead, composer always targets Lead, other chats tucked away.
     assert_eq!(h.state_mut().ui_for(&env.team_id).conversation, "lead");
-    assert!(h.query_by_label("Till: Lead").is_some());
+    assert!(h.query_by_label("Teamledare").is_some());
     assert!(h.query_by_label("Visa andra chattar").is_some());
     assert!(h.query_by_label("# Grupp").is_none(), "group chat is tucked away by default");
 
@@ -1572,13 +1572,25 @@ fn team_view_defaults_to_lead_chat_and_shows_activity_strip() {
     settle(&mut h);
     assert!(h.query_by_label("+2 till").is_some());
 
-    // Tucked-away chats remain reachable when expanded, while composer still says Till: Lead.
+    // Tucked-away chats remain reachable when expanded, while composer still says Teamledare.
     h.get_by_label("Visa andra chattar").click();
     settle(&mut h);
     h.get_by_label_contains("# Grupp").click();
     settle(&mut h);
     assert!(h.query_by_label_contains("Internt prat").is_some());
-    assert!(h.query_by_label("Till: Lead").is_some());
+    assert!(h.query_by_label("Teamledare").is_some());
+
+    let request = "Please implement the next item from the plan.";
+    h.state_mut().ui_for(&env.team_id).draft = request.into();
+    settle(&mut h);
+    h.get_by_label("Skicka \u{E396}").click();
+    settle(&mut h);
+    let s = store(&env);
+    let lead = s.lead(&env.team_id).unwrap();
+    let message = s.messages(&env.team_id, 10).unwrap().into_iter()
+        .find(|m| m.from == USER && m.text == request).unwrap();
+    assert_eq!(message.to, lead.name);
+    assert!(s.pending_inbox(&lead.id).unwrap().iter().any(|m| m.id == message.id));
 }
 
 #[test]
@@ -1720,6 +1732,18 @@ fn feature_map_covers_real_ui_labels_and_screenshots() {
     }
     app_source.push_str(&std::fs::read_to_string(root.join("mobile/index.html")).unwrap());
 
+    // A translated label counts only when the UI actually references its key.
+    let catalog: serde_json::Value = serde_json::from_str(crate::language::JSON).unwrap();
+    let mut translations = std::collections::HashSet::new();
+    for (key, values) in catalog["messages"].as_object().unwrap() {
+        let literals = [format!("\"{key}\""), format!("'{key}'")];
+        if literals.iter().any(|literal| app_source.contains(literal)) {
+            for value in values.as_array().unwrap() {
+                translations.insert(value.as_str().unwrap());
+            }
+        }
+    }
+
     let backticked = |s: &str| -> Vec<String> {
         s.split('`').skip(1).step_by(2).map(str::to_string).collect()
     };
@@ -1727,7 +1751,7 @@ fn feature_map_covers_real_ui_labels_and_screenshots() {
     for line in map.lines() {
         if let Some(rest) = line.trim().strip_prefix("- Etiketter:") {
             for label in backticked(rest) {
-                assert!(app_source.contains(&label), "feature map lists a label that is not in the UI source: {label:?}");
+                assert!(app_source.contains(&label) || translations.contains(label.as_str()), "feature map lists a label that is not in the UI source: {label:?}");
                 labels_checked += 1;
             }
         }

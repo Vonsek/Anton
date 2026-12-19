@@ -30,7 +30,7 @@ The Windows UI tests use fictional projects. Set `JARVIS_SHOTS` to an empty fold
 <details>
 <summary>Welcome and chat</summary>
 
-- Etiketter: `Start`, `Chatt`, `Trådar`, `Anton, startsidan`, `Prata med Anton`, `Gå till chatten`, `Öppna Anton`, `Visa översikt`, `Dölj översikt`, `Huvudchatt`, `Visa tidigare meddelanden`, `Sök i samtal…`, `Behöver dig`, `Pågår`, `Klart i dag`, `Bifoga fil`, `Läst`, `Svara`, `Neka`, `Tillåt`, `Stoppa`, `Detaljer`
+- Etiketter: `Start`, `Chatt`, `Trådar`, `Anton, startsidan`, `Prata med Anton`, `Öppna huvudchatten`, `Öppna Anton`, `Visa översikt`, `Dölj översikt`, `Huvudchatt`, `Visa tidigare meddelanden`, `Sök i samtal`, `Behöver dig`, `Pågår`, `Klart i dag`, `Bifoga fil`, `Läst`, `Svara`, `Neka`, `Tillåt`, `Stoppa`, `Detaljer`
 - Screenshots · `00-valkommen.png`, `00-valkommen-liten-mork.png`, `01-hem.png`, `01-hem-mork.png`, `01-anton-detaljer.png`
 
 </details>
@@ -40,7 +40,7 @@ The Windows UI tests use fictional projects. Set `JARVIS_SHOTS` to an empty fold
 <summary>Project navigation</summary>
 
 - Etiketter: `Samtal`, `Visa andra chattar`, `Dölj andra chattar`, `Vad teamet gör nu`, `Väntar`, `Uppgifter`, `+ Ny uppgift`, `Flytta till`, `Att göra`, `Granskning`, `Klart`, `Agenter`, `+ Lägg till agent`, `Redigera`, `Avbryt`, `Karta`, `Logg`, `Alla agenter`, `Diagnostik`
-- Sample values · `Till: Lead`, `Skickar meddelande → engine`, `+2 till`, `Mer \u{E136}`, `\u{E036} Försök igen`
+- Sample values · `Teamledare`, `Skickar meddelande → engine`, `+2 till`, `Mer \u{E136}`, `\u{E036} Försök igen`
 - Screenshots · `02-team.png`, `02-team-mork.png`, `02b-team-leadchat.png`, `02c-team-bilaga.png`, `03-uppgifter.png`, `03-milstolpar.png`, `04-agenter.png`, `05-karta.png`, `06-logg.png`
 
 </details>
@@ -59,7 +59,7 @@ The Windows UI tests use fictional projects. Set `JARVIS_SHOTS` to an empty fold
 <details>
 <summary>Resources and memory</summary>
 
-- Etiketter: `Allmänt`, `Minne`, `Vad Anton har lärt sig`, `Spara projektminne`, `Köa nattuppdrag`, `Skapa återställningspunkt`, `Testa Rust-kopia`, `Visuell QA av Anton`, `Klistra in`, `Markera allt`, `Testa Windows-notis`
+- Etiketter: `Allmänt`, `Language`, `Språk`, `Minne`, `Vad Anton har lärt sig`, `Spara projektminne`, `Köa nattuppdrag`, `Skapa återställningspunkt`, `Testa Rust-kopia`, `Visuell QA av Anton`, `Klistra in`, `Markera allt`, `Testa Windows-notis`
 - Sample values · `Bildflyt och minne`, `Tyst`, `Balanserat`, `Prestanda`, `Pausa allt tungt`, `Återuppta`
 - Screenshots · `16-allmant.png`, `16-allmant-mork.png`, `17-minne.png`, `19-dator-mork.png`, `25-uppgift.png`, `26-ny-uppgift.png`, `27-diagnostik.png`
 
