@@ -1,0 +1,125 @@
+import Foundation
+import JarvisKit
+import Security
+
+protocol HostTransport: Sendable {
+    func load(_ request: URLRequest) async throws -> (Int, Data)
+}
+
+final class WindowsHost: NSObject, HostTransport, URLSessionTaskDelegate {
+    private let session: URLSession
+
+    override init() {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.waitsForConnectivity = false
+        config.timeoutIntervalForResource = 130
+        session = URLSession(configuration: config)
+        super.init()
+    }
+
+    func load(_ request: URLRequest) async throws -> (Int, Data) {
+        guard request.url?.scheme == "https" else { throw JarvisError.unauthorized }
+        let (bytes, response) = try await session.data(for: request, delegate: self)
+        guard let http = response as? HTTPURLResponse else { throw JarvisError.decoding }
+        return (http.statusCode, bytes)
+    }
+
+    // A redirect must never forward the pairing header to another URL.
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+@MainActor
+protocol LinkVault {
+    func read() throws -> Pairing?
+    func save(_ link: Pairing) throws
+    func clear() throws
+}
+
+/// Store the host and key together, so editing preferences cannot redirect a saved key.
+struct MacKeychain: LinkVault {
+    private struct Failure: Error { let code: OSStatus }
+    private var query: [String: CFTypeRef] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "org.antonlocal.mac" as CFString,
+         kSecAttrAccount as String: "paired-windows-host" as CFString]
+    }
+
+    func read() throws -> Pairing? {
+        var search = query
+        search[kSecReturnData as String] = kCFBooleanTrue
+        search[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(search as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let value = item as? Data else { throw Failure(code: status) }
+        let link = try JSONDecoder().decode(Pairing.self, from: value)
+        guard link.baseURL.scheme == "https", link.baseURL.host != nil,
+              link.baseURL.user == nil, link.baseURL.password == nil, link.baseURL.query == nil,
+              link.baseURL.fragment == nil, link.baseURL.path.isEmpty,
+              Pairing.isValidKey(link.key) else { throw Failure(code: errSecDecode) }
+        return link
+    }
+
+    func save(_ link: Pairing) throws {
+        let payload = try JSONEncoder().encode(link)
+        let changes: [String: CFTypeRef] = [
+            kSecValueData as String: payload as CFData,
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        ]
+        let result = SecItemUpdate(query as CFDictionary, changes as CFDictionary)
+        if result == errSecSuccess { return }
+        guard result == errSecItemNotFound else { throw Failure(code: result) }
+        let insert = query.merging(changes) { _, value in value }
+        let added = SecItemAdd(insert as CFDictionary, nil)
+        guard added == errSecSuccess else { throw Failure(code: added) }
+    }
+
+    func clear() throws {
+        let result = SecItemDelete(query as CFDictionary)
+        guard result == errSecSuccess || result == errSecItemNotFound else { throw Failure(code: result) }
+    }
+}
+
+struct Service: Sendable {
+    let api: API
+    let transport: HostTransport
+
+    func decode<T: Decodable>(_ type: T.Type, _ request: URLRequest) async throws -> T {
+        let (status, data) = try await transport.load(request)
+        return try Response.decode(type, status: status, body: data)
+    }
+
+    func action(_ request: URLRequest) async throws {
+        let result = try await decode(ActionReply.self, request)
+        guard result.ok else { throw JarvisError.decoding }
+    }
+
+    func upload(_ file: URL, to chat: ChatID) async throws -> String {
+        struct Upload: Decodable { let ok: Bool; let path: String }
+        let access = file.startAccessingSecurityScopedResource()
+        defer { if access { file.stopAccessingSecurityScopedResource() } }
+        let limit = 50 * 1024 * 1024
+        let info = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard info.isRegularFile == true, let size = info.fileSize, size > 0, size <= limit
+        else { throw FileProblem.invalid }
+        let handle = try FileHandle(forReadingFrom: file)
+        let bytes = try handle.read(upToCount: limit + 1)
+        try handle.close()
+        guard let bytes, bytes.count == size else { throw FileProblem.invalid }
+        try Task.checkCancellation()
+        let result = try await decode(Upload.self, api.upload(bytes, named: file.lastPathComponent, to: chat))
+        guard result.ok, !result.path.isEmpty else { throw JarvisError.decoding }
+        return result.path
+    }
+}
+
+enum FileProblem: Error { case invalid }

@@ -1,0 +1,285 @@
+import Combine
+import Foundation
+import JarvisKit
+
+struct Draft: Equatable {
+    var text = ""
+    var file: URL?
+    var editing: ThreadLine?
+    var reply: ThreadLine?
+
+    var message: String {
+        let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let reply else { return body }
+        let quote = reply.text.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(230)
+        return "> \(quote)\n\n" + body
+    }
+
+    var hasContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || file != nil
+    }
+}
+
+@MainActor
+final class Workspace: ObservableObject {
+    @Published private(set) var state = AppState()
+    @Published private(set) var service: Service?
+    @Published private(set) var working = false
+    @Published private var drafts: [ChatID: Draft] = [:]
+    @Published var alert: String?
+    private let vault: LinkVault
+    private let transport: HostTransport
+    private var generation = UUID()
+    private var poll: UUID?
+    private var beforeEdit: [ChatID: Draft] = [:]
+
+    init(vault: LinkVault, transport: HostTransport) {
+        self.vault = vault
+        self.transport = transport
+    }
+
+    var paired: Bool { service != nil }
+    var online: Bool { state.connection == .online }
+    var host: String { service?.api.pairing.baseURL.host ?? "" }
+    var chat: ChatID { state.openChat ?? .jarvis }
+    var lines: [ThreadLine] { state.lines(for: chat) }
+    var title: String { Present.title(for: chat, state: state.snapshot, detail: state.detail) }
+    var draft: Draft {
+        get { drafts[chat] ?? Draft() }
+        set { drafts[chat] = newValue }
+    }
+    var canSend: Bool {
+        online && !working && draft.hasContent && !state.isLoading(chat)
+            && (chat == .jarvis || state.detail?.launched == true)
+    }
+
+    private func reduce(_ action: AppAction) -> [Effect] {
+        var next = state
+        let effects = AppReducer.reduce(&next, action)
+        if state != next { state = next }
+        return effects
+    }
+
+    private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    func restore() async {
+        guard !paired, !working else { return }
+        do {
+            guard let saved = try vault.read() else { return }
+            service = Service(api: API(pairing: saved), transport: transport)
+            await open(.jarvis)
+        } catch { alert = "Unable to open the Keychain on this Mac." }
+    }
+
+    func pair(_ text: String) async {
+        guard !paired, !working else { return }
+        guard case .success(let link) = Pairing.desktopLink(address: text) else {
+            alert = "This link is invalid. Copy a new link from Windows."
+            return
+        }
+        let candidate = Service(api: API(pairing: link), transport: transport)
+        let identity = generation
+        working = true
+        alert = nil
+        defer { if identity == generation { working = false } }
+        do {
+            let snapshot = try await candidate.snapshot()
+            guard identity == generation, !Task.isCancelled else { return }
+            do { try vault.save(link) }
+            catch {
+                alert = "Unable to open the Keychain on this Mac."
+                return
+            }
+            service = candidate
+            _ = reduce(.stateLoaded(snapshot, at: now))
+            let effects = reduce(.openChat(.jarvis))
+            try await receipts(effects, candidate, identity)
+        } catch {
+            guard identity == generation else { return }
+            fail(error, fallback: "The connection was refused. Check your settings on Windows.")
+        }
+    }
+
+    func disconnect() {
+        generation = UUID()
+        poll = nil
+        service = nil
+        drafts = [:]
+        beforeEdit = [:]
+        working = false
+        alert = nil
+        _ = reduce(.unpaired)
+        do { try vault.clear() }
+        catch { alert = "Unable to open the Keychain on this Mac." }
+    }
+
+    private func fail(_ error: Error, fallback: String) {
+        switch error as? JarvisError {
+        case .unauthorized?, .switchedOff?:
+            if paired { disconnect() }
+            alert = "The connection was refused. Check your settings on Windows."
+        case .decoding?: alert = "The server returned an unexpected response."
+        default: alert = fallback
+        }
+    }
+
+    func open(_ choice: ChatID) async {
+        guard let service else { return }
+        poll = nil
+        let identity = generation
+        let effects = reduce(.openChat(choice))
+        do { try await receipts(effects, service, identity) }
+        catch {
+            guard identity == generation else { return }
+            fail(error, fallback: "The Windows PC could not perform this action.")
+        }
+        if identity == generation && chat == choice { await refresh() }
+    }
+
+    private func receipts(_ effects: [Effect], _ service: Service, _ identity: UUID) async throws {
+        for effect in effects {
+            guard generation == identity, !Task.isCancelled else { return }
+            if case .markRead(let team) = effect {
+                try await service.action(service.api.read(team: team))
+            }
+        }
+    }
+
+    func refresh() async {
+        guard let service, poll == nil, !working else { return }
+        let request = UUID(), identity = generation
+        poll = request
+        defer { if poll == request { poll = nil } }
+        do {
+            let snapshot = try await service.snapshot()
+            guard poll == request, !Task.isCancelled else { return }
+            let effects = reduce(.stateLoaded(snapshot, at: now))
+            if let id = chat.teamID {
+                guard snapshot.team(id) != nil else {
+                    alert = "The project is no longer available."
+                    await open(.jarvis)
+                    return
+                }
+                let detail = try await service.decode(TeamDetail.self, service.api.team(id))
+                guard poll == request, !Task.isCancelled else { return }
+                guard detail.id == id else { throw JarvisError.decoding }
+                _ = reduce(.detailLoaded(detail, at: now))
+            }
+            try await receipts(effects, service, identity)
+        } catch {
+            guard poll == request, !Task.isCancelled else { return }
+            let problem = error as? JarvisError ?? .offline("")
+            _ = reduce(.stateFailed(problem))
+            switch problem {
+            case .unauthorized, .switchedOff, .decoding:
+                fail(problem, fallback: "The server returned an unexpected response.")
+            default: break // AppReducer keeps a visible offline state while polls back off.
+            }
+        }
+    }
+
+    func edit(_ line: ThreadLine) {
+        guard line.isMine, !line.isPending, line.messageID != nil, !working else { return }
+        if draft.editing == nil { beforeEdit[chat] = draft }
+        draft = Draft(text: line.text, editing: line)
+    }
+
+    func cancelEdit() {
+        draft = beforeEdit.removeValue(forKey: chat) ?? Draft()
+    }
+
+    func send() async {
+        guard canSend, let service else { return }
+        let target = chat, contents = draft, identity = generation
+        let pending = UUID().uuidString
+        working = true
+        poll = nil
+        alert = nil
+        do {
+            if let old = contents.editing, let id = old.messageID {
+                try await service.action(service.api.edit(target, id: id, expected: old.text, text: contents.message))
+            } else {
+                var files: [String]?
+                if let url = contents.file {
+                    files = [try await service.upload(url, to: target)]
+                    guard identity == generation else { return }
+                }
+                _ = reduce(.sendStarted(target, text: contents.message, localID: pending, at: now))
+                try await service.action(service.api.say(contents.message, to: target, files: files))
+            }
+            guard identity == generation else { return }
+            if drafts[target] == contents { drafts[target] = beforeEdit.removeValue(forKey: target) }
+        } catch {
+            guard identity == generation else { return }
+            _ = reduce(.sendFailed(target, localID: pending))
+            if error is FileProblem || error is CocoaError {
+                alert = "Could not read the file. Choose a file smaller than 50 MB."
+            } else {
+                fail(error, fallback: contents.editing == nil
+                     ? "Could not send this message. Check the conversation before trying again."
+                     : "The message has changed. Check the latest version before saving.")
+            }
+        }
+        if identity == generation {
+            working = false
+            await refresh()
+        }
+    }
+
+    func stopWork() async {
+        guard let service, let id = state.teamID(for: chat), !working, online else { return }
+        let identity = generation
+        poll = nil
+        working = true
+        alert = nil
+        do {
+            let team = try await service.decode(TeamDetail.self, service.api.team(id))
+            guard team.id == id else { throw JarvisError.decoding }
+            for member in team.members where member.status == "working" && !member.id.isEmpty {
+                guard identity == generation else { return }
+                try await service.action(service.api.interrupt(member: member.id))
+            }
+        } catch {
+            guard identity == generation else { return }
+            fail(error, fallback: "The Windows PC could not perform this action.")
+        }
+        if identity == generation {
+            working = false
+            await refresh()
+        }
+    }
+
+    func perform(_ operation: (API) -> URLRequest) async {
+        guard let service, !working, online else { return }
+        let identity = generation
+        poll = nil
+        working = true
+        alert = nil
+        do { try await service.action(operation(service.api)) }
+        catch {
+            guard identity == generation else { return }
+            fail(error, fallback: "The Windows PC could not perform this action.")
+        }
+        if generation == identity {
+            working = false
+            await refresh()
+        }
+    }
+}
+
+private extension Service {
+    struct HostState: Decodable {
+        let snapshot: JarvisState
+        enum Field: String, CodingKey { case teams, jarvis }
+        init(from decoder: Decoder) throws {
+            let frame = try decoder.container(keyedBy: Field.self)
+            _ = try frame.nestedUnkeyedContainer(forKey: .teams)
+            _ = try frame.nestedUnkeyedContainer(forKey: .jarvis)
+            snapshot = try JarvisState(from: decoder)
+        }
+    }
+
+    func snapshot() async throws -> JarvisState {
+        try await decode(HostState.self, api.state()).snapshot
+    }
+}
