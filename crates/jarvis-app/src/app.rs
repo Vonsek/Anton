@@ -176,6 +176,7 @@ pub struct JarvisApp {
     last_refresh: Instant,
     last_poll: Instant,
     next_frame: Option<Instant>,
+    pending_checkpoint: Option<(i64, Instant)>,
     pub dirty: bool,
     pub route: Route,
     pub layout: Layout,
@@ -240,6 +241,7 @@ impl JarvisApp {
             last_refresh: Instant::now(),
             last_poll: Instant::now(),
             next_frame: None,
+            pending_checkpoint: None,
             dirty: true,
             route: Route::Home,
             layout: persisted.layout,
@@ -353,6 +355,7 @@ impl JarvisApp {
             last_refresh: Instant::now(),
             last_poll: Instant::now(),
             next_frame: None,
+            pending_checkpoint: None,
             dirty: true,
             route: Route::Home,
             layout: Layout::default(),
@@ -493,7 +496,25 @@ impl JarvisApp {
         true
     }
 
+    // Only the newest checkpoint matters. Never wait for an agent to finish
+    // writing and never advance "since last time" to the time of a retry.
+    fn record_checkpoint(&mut self, at: i64) {
+        self.pending_checkpoint = match self.store.try_set_meta("last_closed", &at.to_string()) {
+            Ok(true) => None,
+            Ok(false) => Some((at, Instant::now() + Duration::from_millis(350))),
+            Err(error) => {
+                self.toast_err(format!("Kunde inte spara tidpunkten för senaste besöket. {error:#}"));
+                None
+            }
+        };
+    }
+
     fn maybe_refresh(&mut self) {
+        if let Some((at, retry)) = self.pending_checkpoint {
+            if Instant::now() >= retry {
+                self.record_checkpoint(at);
+            }
+        }
         if self.reader.is_some() {
             self.poll_reader();
             return;
@@ -1076,12 +1097,12 @@ impl eframe::App for JarvisApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let _ = self.store.set_meta("last_closed", &now_ms().to_string());
+        self.record_checkpoint(now_ms());
         eframe::set_value(storage, eframe::APP_KEY, &Persisted { route: self.route.clone(), layout: self.layout.clone(), theme: self.theme });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        let _ = self.store.set_meta("last_closed", &now_ms().to_string());
+        self.record_checkpoint(now_ms());
         self.reader.take();
         // Let the last queued task transitions and profile readers close.
         self.sup.stop_all_and_wait(Duration::from_millis(750));
@@ -1116,6 +1137,56 @@ mod tests {
         app.start_jarvis_team();
         assert!(app.sup.is_launched(&team.id));
         app.sup.stop_all();
+    }
+
+    #[derive(Default)]
+    struct LayoutStorage(HashMap<String, String>);
+
+    impl eframe::Storage for LayoutStorage {
+        fn get_string(&self, key: &str) -> Option<String> { self.0.get(key).cloned() }
+        fn set_string(&mut self, key: &str, value: String) { self.0.insert(key.to_owned(), value); }
+        fn remove_string(&mut self, key: &str) { self.0.remove(key); }
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn autosave_persists_layout_and_retries_the_checkpoint_after_writer_contention() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+        let ctx = egui::Context::default();
+        let mut app = JarvisApp::headless(&ctx, dir.path().into(), sup).unwrap();
+        app.start_snapshot_reader(&ctx).unwrap();
+        app.layout.tab = TeamTab::Tasks;
+        app.store.set_meta("last_closed", "1").unwrap();
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(750));
+            writer.execute_batch("ROLLBACK").unwrap();
+        });
+        let mut layout = LayoutStorage::default();
+        let before = now_ms();
+        let started = Instant::now();
+        eframe::App::save(&mut app, &mut layout);
+        let elapsed = started.elapsed();
+        let after = now_ms();
+        println!("desktop autosave with a 750ms SQLite writer: {elapsed:?}");
+        worker.join().unwrap();
+        assert!(elapsed < Duration::from_millis(100), "autosave waited for the writer");
+        let saved: Persisted = eframe::get_value(&layout, eframe::APP_KEY).unwrap();
+        assert_eq!(saved.layout.tab, TeamTab::Tasks);
+        let limit = Instant::now() + Duration::from_secs(3);
+        loop {
+            app.maybe_refresh();
+            let stamp: i64 = app.store.get_meta("last_closed").unwrap().parse().unwrap();
+            if stamp >= before {
+                assert!(stamp <= after, "a retry must preserve the original checkpoint");
+                break;
+            }
+            assert!(Instant::now() < limit, "busy checkpoint lost");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
