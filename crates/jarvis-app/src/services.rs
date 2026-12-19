@@ -537,6 +537,30 @@ fn notification_scan_does_not_rebuild_nine_thousand_old_completions() {
 }
 
 #[test]
+fn phone_notifications_bind_a_button_to_the_displayed_interruption() {
+    use jarvis_core::supervisor::Supervisor;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let sup = Supervisor::new(dir.path().join("jarvis.db"), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+    let mut app = JarvisApp::headless(&ctx, dir.path().into(), sup).unwrap();
+    let team = Team {
+        id: new_id(), name: "Batch".into(), description: String::new(), project_path: String::new(),
+        permission_mode: PermissionMode::Ask, isolate_plugins: false, created_at: now_ms(),
+    };
+    let member = Member::new(&team.id, "lead", true);
+    app.store.create_team(&team, std::slice::from_ref(&member)).unwrap();
+    let mut buttons = std::collections::HashSet::new();
+    for status in [RunStatus::Error, RunStatus::Paused] {
+        let rt = app.store.update_runtime(&member.id, |rt| rt.status = status).unwrap();
+        app.refresh();
+        app.snap.teams.iter_mut().find(|t| t.id() == team.id).unwrap().launched = true;
+        let item = crate::home::push_items(&app).into_iter().find(|i| i.key.starts_with("fix:")).unwrap();
+        assert_eq!(item.actions[0].1, format!("retry:{}:{}:{}", status.as_str(), rt.updated_at, member.id));
+        assert!(buttons.insert(item.key), "a new interruption needs a new button");
+    }
+}
+
+#[test]
 fn notification_scan_tracks_finished_tasks_without_replaying_edits() {
     use jarvis_core::supervisor::Supervisor;
     let dir = tempfile::tempdir().unwrap();
