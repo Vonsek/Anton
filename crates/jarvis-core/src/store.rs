@@ -1089,52 +1089,66 @@ impl Store {
         created_by: &str,
     ) -> Result<Task> {
         self.retry_write(|| {
-            if title.trim().is_empty() {
-                bail!("Uppgiften behöver en titel");
-            }
-            // Take the write lock before reading MAX(number), so two agents creating tasks at
-            // the same time cannot both allocate the same number.
-            let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
-            let number: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(number),0)+1 FROM tasks WHERE team_id=?1",
-                [team_id],
-                |r| r.get(0),
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn, rusqlite::TransactionBehavior::Immediate,
             )?;
-            let now = now_ms();
-            let t = Task {
-                id: new_id(),
-                team_id: team_id.to_string(),
-                number,
-                title: title.trim().to_string(),
-                description: description.to_string(),
-                status: TaskStatus::Todo,
-                assignee: assignee.map(str::to_string).filter(|s| !s.trim().is_empty()),
-                created_by: created_by.to_string(),
-                created_at: now,
-                updated_at: now,
-                checkout_by: None,
-                checkout_at: None,
-            };
-            tx.execute(
-                &format!("INSERT INTO tasks({TASK_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
-                params![
-                    t.id,
-                    t.team_id,
-                    t.number,
-                    t.title,
-                    t.description,
-                    t.status.as_str(),
-                    t.assignee,
-                    t.created_by,
-                    t.created_at,
-                    t.updated_at,
-                    t.checkout_by,
-                    t.checkout_at
-                ],
-            )?;
+            let task = Self::insert_task(&tx, team_id, title, description, assignee, created_by)?;
             tx.commit()?;
-            Ok(t)
+            Ok(task)
         })
+    }
+
+    /// The caller reserves the writer before numbering the task, so creating
+    /// its inbox message and any follow-up can be committed as one operation.
+    pub(crate) fn insert_task(
+        tx: &rusqlite::Transaction<'_>,
+        team_id: &str,
+        title: &str,
+        description: &str,
+        assignee: Option<&str>,
+        created_by: &str,
+    ) -> Result<Task> {
+        if title.trim().is_empty() {
+            bail!("Uppgiften behöver en titel");
+        }
+        let number: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(number),0)+1 FROM tasks WHERE team_id=?1",
+            [team_id],
+            |r| r.get(0),
+        )?;
+        let now = now_ms();
+        let t = Task {
+            id: new_id(),
+            team_id: team_id.to_string(),
+            number,
+            title: title.trim().to_string(),
+            description: description.to_string(),
+            status: TaskStatus::Todo,
+            assignee: assignee.map(str::to_string).filter(|s| !s.trim().is_empty()),
+            created_by: created_by.to_string(),
+            created_at: now,
+            updated_at: now,
+            checkout_by: None,
+            checkout_at: None,
+        };
+        tx.execute(
+            &format!("INSERT INTO tasks({TASK_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
+            params![
+                t.id,
+                t.team_id,
+                t.number,
+                t.title,
+                t.description,
+                t.status.as_str(),
+                t.assignee,
+                t.created_by,
+                t.created_at,
+                t.updated_at,
+                t.checkout_by,
+                t.checkout_at
+            ],
+        )?;
+        Ok(t)
     }
 
     // Called inside update_task_checked's write transaction. The marker orders review
