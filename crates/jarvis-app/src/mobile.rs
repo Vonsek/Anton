@@ -468,7 +468,9 @@ fn handle(ctx: &mut Ctx, mut req: tiny_http::Request) {
                 Ok(value) => value,
                 Err((code, message)) => return json_reply(req, code, json!({"error":message})),
             };
-            let r = action(ctx, &p[5..], &v);
+            let request = req.headers().iter().find(|h| h.field.equiv("Idempotency-Key"))
+                .map(|h| h.value.as_str());
+            let r = action(ctx, &p[5..], &v, request);
             match r {
                 Ok(msg) => json_reply(req, 200, json!({"ok": true, "message": msg})),
                 Err(e) => json_reply(req, 400, json!({"error": format!("{e:#}")})),
@@ -724,7 +726,7 @@ fn normalize_linebreaks(s: &str) -> String {
     out
 }
 
-fn action(ctx: &mut Ctx, what: &str, v: &Value) -> anyhow::Result<String> {
+fn action(ctx: &mut Ctx, what: &str, v: &Value, request: Option<&str>) -> anyhow::Result<String> {
     match what {
         "decide" => {
             let allow = v["allow"].as_bool()
@@ -757,14 +759,18 @@ fn action(ctx: &mut Ctx, what: &str, v: &Value) -> anyhow::Result<String> {
             }
             let raw = s(v, "text");
             anyhow::ensure!(!raw.trim().is_empty() || !files.is_empty(), "Skriv något först");
-            if destination == jarvis_core::assistant::ID {
-                let reply = jarvis_core::assistant::send(&mut ctx.store, &ctx.sup, &ctx.data_dir, &raw, &files)?;
-                Ok(reply.unwrap_or_else(|| "Anton har fått det".into()))
-            } else {
-                let to = Some(s(v, "to")).filter(|t| !t.is_empty()).unwrap_or_else(|| "lead".into());
-                let result = jarvis_core::assistant::send_project(&mut ctx.store, &ctx.sup, &team, &to, &raw, &files)?;
-                Ok(result.unwrap_or_else(|| "Skickat".into()))
-            }
+            let to = Some(s(v, "to")).filter(|t| !t.is_empty()).unwrap_or_else(|| "lead".into());
+            let payload = serde_json::to_vec(&(&to, &raw, &files))?;
+            let result = ctx.store.deliver_from_device(request, destination, &payload, |store| {
+                if destination == jarvis_core::assistant::ID {
+                    let reply = jarvis_core::assistant::send(store, &ctx.sup, &ctx.data_dir, &raw, &files)?;
+                    Ok(reply.unwrap_or_else(|| "Anton har fått det".into()))
+                } else {
+                    let reply = jarvis_core::assistant::send_project(store, &ctx.sup, destination, &to, &raw, &files)?;
+                    Ok(reply.unwrap_or_else(|| "Skickat".into()))
+                }
+            })?;
+            Ok(result.unwrap_or_else(|| "Already delivered".into()))
         }
         "start" => {
             ctx.sup.start_from_device(&s(v, "team"), Some(s(v, "brief")))?;

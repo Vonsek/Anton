@@ -9,12 +9,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
+mod device_delivery;
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
     // Only the desktop delivery worker may wait for a competing writer.
     // Other interactive callers must return immediately with their draft.
     delivery_cancelled: Option<Arc<AtomicBool>>,
+    device_request: Option<device_delivery::Receipt>,
 }
 
 /// Every connection waits this long for another connection's write.
@@ -518,7 +521,7 @@ impl Store {
             .with_context(|| format!("Kan inte öppna databasen {}", path.display()))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         let schema_guard = crate::migration::prepare(&conn, path, BUSY_DEADLINE)?;
-        let store = Store { conn, path: path.to_path_buf(), delivery_cancelled: None };
+        let store = Store { conn, path: path.to_path_buf(), delivery_cancelled: None, device_request: None };
         store.retry_write(|| {
             // Most opens find WAL already on; asking for it again wants a lock we do not need.
             let mode: String = store.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap_or_default();
@@ -546,7 +549,7 @@ impl Store {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         conn.busy_timeout(Duration::from_secs(3))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        Ok(Store { conn, path: path.to_owned(), delivery_cancelled: Some(cancelled) })
+        Ok(Store { conn, path: path.to_owned(), delivery_cancelled: Some(cancelled), device_request: None })
     }
 
     pub(crate) fn check_delivery(&self) -> Result<()> {
@@ -561,7 +564,7 @@ impl Store {
     pub fn open_reader(path: &Path, timeout: Duration) -> Result<Store> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         conn.busy_timeout(timeout)?;
-        Ok(Store { conn, path: path.to_owned(), delivery_cancelled: None })
+        Ok(Store { conn, path: path.to_owned(), delivery_cancelled: None, device_request: None })
     }
 
     /// Keep a full display refresh on one committed version, even if a model
@@ -580,7 +583,7 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
-        let store = Store { conn, path: PathBuf::from(":memory:"), delivery_cancelled: None };
+        let store = Store { conn, path: PathBuf::from(":memory:"), delivery_cancelled: None, device_request: None };
         store.migrate()?;
         Ok(store)
     }
@@ -1741,6 +1744,7 @@ impl Store {
             }
             on_queue(self)?;
             self.check_delivery()?;
+            self.record_device_message(&msg)?;
             tx.commit()?;
             Ok(msg)
         })
@@ -1762,6 +1766,7 @@ impl Store {
                 "INSERT INTO messages(id,team_id,sender,recipient,text,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![msg.id, msg.team_id, msg.from, msg.to, msg.text, msg.created_at],
             )?;
+            self.record_device_message(&msg)?;
             Ok(msg)
         })
     }
