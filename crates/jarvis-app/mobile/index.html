@@ -719,7 +719,8 @@ function renderAgent() {
   const rank = s => s === 'inprogress' ? 0 : s === 'review' ? 1 : 2;
   const taskLabel = s => s === 'inprogress' ? 'Pågår' : s === 'review' ? 'Granskas' : s === 'todo' ? 'Att göra' : s;
   const tasks = ((T && T.tasks) || []).filter(t => t.who === m.name && t.status !== 'done').sort((a, b) => rank(a.status) - rank(b.status));
-  const task = tasks[0]
+  const task = tasks[0];
+  const taskHtml = task
     ? `<div class="card"><div class="k">Uppgift</div><div class="title">#${esc(task.n)} ${esc(task.title)}</div><div class="k">${esc(taskLabel(task.status))}${tasks.length > 1 ? ' · +' + (tasks.length - 1) + ' fler' : ''}</div></div>`
     : `<div class="card"><div class="k">Uppgift</div><div class="calm" style="padding:6px 0;text-align:left">Ingen aktiv uppgift just nu.</div></div>`;
   const calls = ((T && T.logs) || []).filter(l => l.member === m.name && l.kind === 'tool').slice(0, 6);
@@ -737,7 +738,7 @@ function renderAgent() {
   return `${head}
     <div class="card"><div class="k">Status</div><div class="title">${esc(stWord(m.status))}</div><div class="k">${esc(m.model || '')}</div></div>
     <div class="card"><div class="k">Just nu</div><div class="title">${esc(agentNow(m))}</div></div>
-    ${task}
+    ${taskHtml}
     <div class="card"><div class="k">Senaste verktygsanrop</div>${callHtml}</div>
     <div class="card"><div class="k">Senaste meddelanden</div>${msgHtml}</div></div></div>`;
 }

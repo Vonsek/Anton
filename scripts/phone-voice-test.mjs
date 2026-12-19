@@ -88,8 +88,8 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
       const id = new URL(u, 'https://anton.test').searchParams.get('id');
       const detail = { id, messages: [], perms: [], members: [], name: id === 'A' ? 'Alpha' : 'Beta' };
       if (!holdTeams) return okJson(detail);
-      return new Promise(resolve => teamRequests.push(text => resolve(okJson({
-        ...detail, messages: [{ id: text, from: 'lead', to: 'user', text, at: 1 }],
+      return new Promise(resolve => teamRequests.push((text, extra = {}) => resolve(okJson({
+        ...detail, messages: [{ id: text, from: 'lead', to: 'user', text, at: 1 }], ...extra,
       }))));
     }
     return okJson({ ok: true, message: 'Klart' });
@@ -115,6 +115,7 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
   vm.runInContext(script + exportTail, sandbox);
   return {
     doc, phone: sandbox.__phone, sent, requests, teamRequests, stateRequests, state, media, tracks, speech, utterances,
+    tap(dataset) { for (const listener of listeners.click) listener({ target: { closest: () => ({dataset}) } }); },
     get proc() { return proc; },
     voicePending,
     resolveVoice(payload, ok = true) { const f = voicePending.shift(); assert(f, 'expected a pending /api/voice request'); f(payload, ok); },
@@ -358,6 +359,23 @@ for (const reduced of [false, true]) {
   await first;
   const html = doc.querySelector('#main').innerHTML;
   assert.ok(html.includes('Current state') && !html.includes('Stale state'), 'state moved backwards');
+}
+// The detail button must work even when the agent has an active assignment.
+{
+  const {phone, tap, doc, teamRequests} = makeEnv(false, true);
+  await settle();
+  const open = phone.openChat('A');
+  teamRequests[0]('Working', {
+    members: [{ name:'builder', status:'working' }],
+    tasks: [
+      { who:'builder', n:5, status:'todo', title:'Later' },
+      { who:'builder', n:9, status:'inprogress', title:'Current task' },
+    ],
+  });
+  await open;
+  tap({ a:'agent', name:'builder' });
+  const panel = doc.querySelector('#main').innerHTML;
+  assert.ok(panel.includes('#9 Current task') && !panel.includes('#5 Later'), 'agent panel lost the current task');
 }
 // A slow previous request must not paint or acknowledge another project's messages.
 {
