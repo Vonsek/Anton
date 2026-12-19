@@ -24,13 +24,11 @@ enum Request {
 }
 
 fn spawn_recovery(
-    _supervisor: &Supervisor,
+    supervisor: &Supervisor,
     work: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<()> {
-    std::thread::Builder::new()
-        .name("anton-backup".into())
-        .spawn(work)
-        .map(drop)
+    let builder = std::thread::Builder::new().name("anton-backup".into());
+    supervisor.try_spawn_worker(builder, work)
 }
 
 pub(super) fn show(app: &mut JarvisApp, ui: &mut egui::Ui) {

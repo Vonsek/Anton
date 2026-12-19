@@ -1656,12 +1656,20 @@ impl Supervisor {
     /// Register background users of the profile before handing work to another
     /// thread. Shutdown can then wait for the final database handle to close.
     pub fn spawn_worker<F: FnOnce() + Send + 'static>(&self, work: F) {
+        self.try_spawn_worker(std::thread::Builder::new(), work)
+            .expect("failed to start background worker");
+    }
+
+    /// The guard also drops when the OS rejects the thread before it runs.
+    pub fn try_spawn_worker(
+        &self, builder: std::thread::Builder, work: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
         self.inner.lock().unwrap().workers += 1;
         let guard = WorkerGuard { inner: self.inner.clone() };
-        std::thread::spawn(move || {
+        builder.spawn(move || {
             let _guard = guard;
             work();
-        });
+        }).map(drop)
     }
 
     /// Stops every team and waits (up to `timeout`) until background turns, quick answers
