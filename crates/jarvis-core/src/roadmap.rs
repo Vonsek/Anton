@@ -1,7 +1,7 @@
 //! Named goals refer to stable task IDs. A removed task stays in the denominator.
 use crate::{assistant, model::Team, store::Store};
 use anyhow::{ensure, Context, Result};
-use rusqlite::OptionalExtension;
+pub(crate) mod tree;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -64,10 +64,6 @@ fn project(s: &Store, target: &str) -> Result<Team> {
     ensure!(team.id != assistant::ID, "Huvudchatten har ingen tavla");
     Ok(team)
 }
-fn key(team: &str) -> String {
-    format!("roadmap:v1:{team}")
-}
-
 fn save(s: &Store, mut plan: Plan) -> Result<String> {
     ensure!(!crate::monitor::anton_paused(s)?, "Automatiken är pausad");
     let tx =
@@ -97,82 +93,13 @@ fn save(s: &Store, mut plan: Plan) -> Result<String> {
         }
     }
     ensure!(local, "Minst en uppgift måste höra till målprojektet");
-    s.set_meta(&key(&plan.team), &serde_json::to_string(&plan)?)?;
+    tree::write(&tx, &plan)?;
     tx.commit()?;
     Ok(plan.team)
 }
 
 pub fn read(s: &Store, team: &str) -> Result<Option<Roadmap>> {
-    let Some(raw) = s
-        .conn()
-        .query_row("SELECT value FROM meta WHERE key=?1", [key(team)], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let plan: Plan = serde_json::from_str(&raw)?;
-    ensure!(plan.team == team, "Fel målprojekt");
-    let mut view = Roadmap {
-        title: plan.title,
-        done: 0,
-        total: 0,
-        milestones: vec![],
-    };
-    let running = s.get_meta("running_build_commit");
-    let mut query = s.conn().prepare(
-        "SELECT p.name,t.title,t.assignee,t.status,p.project_path,
-                (SELECT CASE WHEN v.status='pass' THEN v.commit_sha END
-                 FROM org_verified_results v WHERE v.team_id=t.team_id AND v.task_id=t.id
-                 AND v.kind='test' AND v.origin='runner'
-                 ORDER BY v.verified_at DESC,v.rowid DESC LIMIT 1)
-         FROM tasks t JOIN teams p ON p.id=t.team_id WHERE t.id=?1 AND t.team_id=?2 AND t.number=?3"
-    )?;
-    for stage in plan.milestones {
-        let mut milestone = Milestone {
-            title: stage.title,
-            acceptance: stage.acceptance,
-            done: 0,
-            tasks: vec![],
-        };
-        for link in stage.tasks {
-            let step = query
-                .query_row(rusqlite::params![link.id, link.team, link.number], |r| {
-                    let tested_revision = r.get::<_, Option<String>>(5)?.filter(|sha|
-                        sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()));
-                    let path: String = r.get(4)?;
-                    let live = tested_revision.is_some() && tested_revision == running
-                        && !path.trim().is_empty()
-                        && crate::selfbuild::is_source_cached(std::path::Path::new(&path));
-                    Ok(Step {
-                        tested_revision,
-                        running: live,
-                        team: r.get(0)?,
-                        number: link.number,
-                        title: r.get(1)?,
-                        owner: r.get(2)?,
-                        status: r.get(3)?,
-                    })
-                })
-                .optional()?
-                .unwrap_or_else(|| Step {
-                    team: "Saknas".into(),
-                    number: link.number,
-                    title: "Uppgiften är inte tillgänglig".into(),
-                    owner: None,
-                    status: "missing".into(),
-                    tested_revision: None,
-                    running: false,
-                });
-            milestone.done += usize::from(step.status == "done");
-            milestone.tasks.push(step);
-        }
-        view.total += milestone.tasks.len();
-        view.done += milestone.done;
-        view.milestones.push(milestone);
-    }
-    Ok(Some(view))
+    tree::read(s,team)
 }
 
 pub fn schemas() -> [Value; 2] {
@@ -193,3 +120,6 @@ pub fn execute(s: &Store, name: &str, args: &Value) -> Result<String> {
     };
     Ok(serde_json::to_string(&read(s, &id)?)?)
 }
+
+#[cfg(test)]
+mod tests;

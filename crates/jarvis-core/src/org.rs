@@ -390,6 +390,8 @@ impl TeamStatusSummary {
 pub struct OrgSnapshot {
     pub projects: Vec<OrgProject>,
     pub teams: Vec<TeamStatusSummary>,
+    #[serde(default)]
+    pub open_goals: Vec<crate::roadmap::tree::GoalSummary>,
     pub open_blockers: Vec<OrgBlocker>,
     pub pending_decisions: Vec<OrgDecision>,
     pub budgets: Vec<OrgBudget>,
@@ -1330,6 +1332,7 @@ pub fn snapshot(store: &Store, launched_team_ids: &[String]) -> Result<OrgSnapsh
         Ok(OrgSnapshot {
             projects,
             teams,
+            open_goals: crate::roadmap::tree::open(store)?,
             open_blockers,
             pending_decisions,
             budgets,

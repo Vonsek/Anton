@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   number INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL,
   assignee TEXT, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-  checkout_by TEXT, checkout_at INTEGER);
+  checkout_by TEXT, checkout_at INTEGER, goal_id TEXT REFERENCES org_goals(id) ON DELETE SET NULL);
 CREATE TABLE IF NOT EXISTS task_comments (
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -150,6 +150,52 @@ CREATE TABLE IF NOT EXISTS org_routed_requests (
   idempotency_key TEXT PRIMARY KEY, team_id TEXT NOT NULL,
   message_id TEXT, payload_hash TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS org_goals (
+  id TEXT PRIMARY KEY, parent_id TEXT REFERENCES org_goals(id) ON DELETE CASCADE,
+  owner TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  level INTEGER NOT NULL, position INTEGER NOT NULL, title TEXT NOT NULL,
+  acceptance TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+  UNIQUE(owner,level,position),
+  CHECK((level=0 AND parent_id IS NULL AND position=0)
+     OR (level=1 AND parent_id IS NOT NULL AND parent_id<>id AND position>=0)));
+CREATE TRIGGER IF NOT EXISTS org_goal_parent BEFORE INSERT ON org_goals WHEN NEW.level=1
+BEGIN
+  SELECT RAISE(ABORT,'invalid milestone parent') WHERE NOT EXISTS (
+    SELECT 1 FROM org_goals WHERE id=NEW.parent_id AND level=0 AND owner=NEW.owner);
+END;
+CREATE TRIGGER IF NOT EXISTS org_goal_identity BEFORE UPDATE OF owner,parent_id,level,id ON org_goals
+BEGIN
+  SELECT RAISE(ABORT,'replace a goal as a unit');
+END;
+-- Snapshot the task identity. Removing a task must not shrink a goal or attach its replacement.
+CREATE TABLE IF NOT EXISTS org_goal_tasks (
+  goal_id TEXT NOT NULL REFERENCES org_goals(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL, team_id TEXT NOT NULL, number INTEGER NOT NULL, position INTEGER NOT NULL,
+  PRIMARY KEY(goal_id,task_id), UNIQUE(goal_id,position));
+CREATE INDEX IF NOT EXISTS org_goal_tasks_by_task ON org_goal_tasks(task_id,team_id);
+CREATE VIEW IF NOT EXISTS org_goal_members AS
+  SELECT goal_id,task_id,team_id,number FROM org_goal_tasks
+  UNION ALL
+  SELECT g.parent_id,l.task_id,l.team_id,l.number FROM org_goal_tasks l
+  JOIN org_goals g ON g.id=l.goal_id WHERE g.parent_id IS NOT NULL;
+CREATE VIEW IF NOT EXISTS org_goal_progress AS
+  SELECT l.goal_id, COUNT(*) AS total,
+         SUM(CASE WHEN t.status='done' THEN 1 ELSE 0 END) AS done
+  FROM org_goal_members l LEFT JOIN tasks t ON t.id=l.task_id AND t.team_id=l.team_id AND t.number=l.number
+  GROUP BY l.goal_id;
+CREATE TRIGGER IF NOT EXISTS org_goal_transition AFTER UPDATE OF status ON tasks
+WHEN NEW.status<>OLD.status AND EXISTS(SELECT 1 FROM org_goal_tasks WHERE task_id=NEW.id)
+BEGIN
+  UPDATE org_goals SET status=CASE WHEN
+    (SELECT done=total FROM org_goal_progress WHERE goal_id=org_goals.id)
+    THEN 'done' ELSE 'open' END
+  WHERE id IN (SELECT goal_id FROM org_goal_members WHERE task_id=NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS org_goal_missing AFTER DELETE ON tasks
+BEGIN
+  UPDATE org_goals SET status='open'
+  WHERE id IN (SELECT goal_id FROM org_goal_members WHERE task_id=OLD.id);
+END;
 CREATE TABLE IF NOT EXISTS org_workspaces (
   team_id TEXT NOT NULL, member_id TEXT NOT NULL, task_id TEXT,
   path TEXT NOT NULL COLLATE NOCASE UNIQUE, branch TEXT NOT NULL, base_commit TEXT NOT NULL,
@@ -493,6 +539,14 @@ impl Store {
             // Normal opens only inspect the schema. Upgrade to a writer on actual DDL.
             // A concurrent migration can invalidate our snapshot; retry_write rechecks it.
             let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Deferred)?;
+            let install_tree = !self.has_column("tasks", "goal_id")?;
+            if install_tree {
+                tx.execute("ALTER TABLE tasks ADD COLUMN goal_id TEXT REFERENCES org_goals(id) ON DELETE SET NULL", [])?;
+            }
+            if install_tree || tx.query_row("PRAGMA user_version", [], |row| row.get::<_,i64>(0))? == 0 {
+                tx.execute_batch(include_str!("roadmap/links.sql"))?;
+                crate::roadmap::tree::import_legacy(&tx)?;
+            }
             if !self.has_column("org_events", "payload_hash")? {
                 tx.execute(
                     "ALTER TABLE org_events ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''",
