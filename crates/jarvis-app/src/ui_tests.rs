@@ -2070,6 +2070,14 @@ fn feature_map_covers_real_ui_labels_and_screenshots() {
         app_source.push_str(&std::fs::read_to_string(&path).unwrap());
         app_source.push('\n');
     }
+    // Memory editors live below src/prefs_ui. Only their production
+    // controls count as label sources, never the assertions in their tests.
+    for editor in ["prefs_ui/private_notes.rs", "prefs_ui/shared_memory.rs"] {
+        let source = std::fs::read_to_string(root.join("src").join(editor)).unwrap();
+        app_source.push_str(source.split("#[cfg(test)]").next().unwrap());
+        app_source.push('
+');
+    }
     app_source.push_str(&std::fs::read_to_string(root.join("mobile/index.html")).unwrap());
 
     // A translated label counts only when the UI actually references its key.
