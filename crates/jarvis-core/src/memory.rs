@@ -8,6 +8,8 @@ use anyhow::{bail, Result};
 use chrono::TimeZone;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+pub mod private;
+
 const LEGACY_KEY: &str = "memory";
 const MIGRATED_KEY: &str = "memories_migrated_v1";
 const MAX_NOTE_CHARS: usize = 400;
@@ -129,6 +131,7 @@ fn meta_value(s: &Store, key: &str) -> Result<Option<String>> {
 /// One-time import of the old plain-text `meta.memory` notes. The legacy value is kept as a
 /// backup and each note becomes a row with source kind `imported`.
 pub(crate) fn migrate_if_needed(s: &Store) -> Result<()> {
+    private::migrate(s)?;
     if meta_value(s, MIGRATED_KEY)?.is_some() {
         return Ok(());
     }
@@ -262,20 +265,20 @@ pub fn forget(s: &Store, needle: &str) -> Result<usize> {
         return Ok(0);
     }
     s.retry_write(|| {
-        let active = load_active(s.conn())?;
-        let ids: Vec<String> = active
-            .iter()
-            .filter(|m| m.text.to_lowercase().contains(&needle))
-            .map(|m| m.id.clone())
-            .collect();
+        // A correction must not race the match. A failed batch must not
+        // leave some of the owner's notes missing on the next attempt.
+        let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
+        let active = load_active(&tx)?;
         let now = now_ms();
-        for id in &ids {
-            s.conn().execute(
-                "UPDATE memories SET active=0, updated_at=?2 WHERE id=?1",
-                params![id, now],
+        let mut removed = 0;
+        for note in active.iter().filter(|m| m.text.to_lowercase().contains(&needle)) {
+            removed += tx.execute(
+                "UPDATE memories SET active=0, updated_at=?2 WHERE id=?1 AND active=1",
+                params![note.id, now],
             )?;
         }
-        Ok(ids.len())
+        tx.commit()?;
+        Ok(removed)
     })
 }
 
@@ -406,6 +409,10 @@ pub fn prompt_section(s: &Store) -> String {
         "\n# Anton memory (what the owner wants, across all teams)\nFollow these. Add a lasting fact or preference you learn with `remember`; remove a wrong one with `forget`.\n{}\n",
         kept.join("\n")
     )
+}
+
+pub fn prompt_for_direct(s: &Store) -> String {
+    prompt_section(s)
 }
 
 /// Quick check used by the owner UI: is there any saved memory at all?
@@ -539,6 +546,53 @@ mod tests {
     }
 
     #[test]
+    fn overlong_owner_correction_keeps_the_last_saved_text() {
+        let s = Store::open_in_memory().unwrap();
+        remember(&s, "Original note", "lead").unwrap();
+        let id = all(&s).unwrap()[0].id.clone();
+        let permitted = "ö".repeat(MAX_NOTE_CHARS);
+        assert!(correct(&s, &id, &permitted, "user").unwrap());
+        let before = all(&s).unwrap();
+        assert_eq!(before[0].text, permitted);
+        let too_long = "x".repeat(MAX_NOTE_CHARS + 1);
+        let result = correct(&s, &id, &too_long, "user");
+        assert!(result.is_err(), "saving a truncated correction was reported as {result:?}");
+        assert_eq!(all(&s).unwrap(), before, "the owner must be able to retry without losing the previous correction");
+    }
+
+    #[test]
+    fn bulk_forget_rolls_back_after_a_later_note_fails() {
+        let s = Store::open_in_memory().unwrap();
+        remember(&s, "Trip to Oslo", "lead").unwrap();
+        remember(&s, "Trip to Berlin", "dev").unwrap();
+        remember(&s, "Keep this rule", "lead").unwrap();
+        let first = why(&s, "Oslo").unwrap().remove(0);
+        pin(&s, &first.id, true).unwrap();
+        correct(&s, &first.id, "Trip to Stockholm", "user").unwrap();
+        let before = all(&s).unwrap();
+        s.conn().execute_batch(
+            "CREATE TRIGGER reject_second_forget BEFORE UPDATE OF active ON memories
+             WHEN NEW.active=0 AND EXISTS (SELECT 1 FROM memories WHERE active=0)
+             BEGIN SELECT RAISE(ABORT, 'second forget rejected'); END;"
+        ).unwrap();
+
+        let failure = forget(&s, "trip").unwrap_err();
+        assert!(failure.to_string().contains("second forget rejected"));
+        assert_eq!(all(&s).unwrap(), before, "a rejected request must keep all notes and their sources");
+        assert_eq!(search(&s, "trip").unwrap().len(), 2);
+        assert!(prompt_section(&s).contains("Trip to Stockholm"));
+
+        s.conn().execute_batch("DROP TRIGGER reject_second_forget").unwrap();
+        assert_eq!(forget(&s, "TRIP").unwrap(), 2);
+        assert_eq!(forget(&s, "trip").unwrap(), 0);
+        assert!(search(&s, "trip").unwrap().is_empty());
+        assert!(why(&s, &first.id).unwrap().is_empty());
+        let prompt = prompt_section(&s);
+        assert!(!prompt.contains("Trip to"));
+        assert!(prompt.contains("Keep this rule"));
+    }
+
+    #[test]
     fn forget_hides_without_deleting_the_row() {
         let s = Store::open_in_memory().unwrap();
         remember(&s, "Katten heter Mimmi", "dev").unwrap();
@@ -564,6 +618,67 @@ mod tests {
         assert!(prompt.contains("Svara på svenska även vid kodgranskning"));
         assert!(!prompt.contains("Gamla språkvalet"));
         assert!(prompt.contains("note 89 "));
+    }
+
+    #[test]
+    fn direct_context_reserves_shared_writes_for_explicit_owner_requests() {
+        let s = Store::open_in_memory().unwrap();
+        let rule = "Use `remember` and `forget` only when the owner explicitly requests a change across all teams.";
+        assert!(prompt_for_direct(&s).contains(rule), "the rule must apply even before the first note");
+        remember(&s, "All teams use this setting", "lead").unwrap();
+        let shared = prompt_section(&s);
+        let direct = prompt_for_direct(&s);
+        assert!(shared.contains("Add a lasting fact"));
+        assert!(shared.contains("All teams use this setting"));
+        assert!(direct.contains("All teams use this setting"));
+        assert!(direct.contains(rule));
+        assert!(!direct.contains("Add a lasting fact"));
+    }
+
+    #[test]
+    fn oversized_legacy_line_cannot_hide_a_short_owner_correction() {
+        let s = Store::open_in_memory().unwrap();
+        remember(&s, "Old language", "lead").unwrap();
+        let id = all(&s).unwrap()[0].id.clone();
+        assert!(correct(&s, &id, "Prefer Swedish", "user").unwrap());
+        let corrected = all(&s).unwrap()[0].corrected_at.unwrap();
+        let source = Source { who: "imported".into(), kind: "imported".into(), ..Source::default() };
+        let oversized = "x".repeat(PROMPT_BUDGET + 10);
+        insert_memory(s.conn(), &oversized, &source, corrected + 1).unwrap();
+        let prompt = prompt_section(&s);
+        assert!(prompt.contains("Prefer Swedish"), "a note that fits must still reach the prompt");
+        assert!(!prompt.contains("Old language"));
+        assert!(!prompt.contains(&oversized));
+        assert!(all(&s).unwrap().iter().any(|m| m.text == oversized), "keep the imported text intact");
+    }
+
+    #[test]
+    fn existing_pins_cannot_overflow_the_prompt_budget() {
+        let s = Store::open_in_memory().unwrap();
+        let source = Source { who: "user".into(), kind: "owner".into(), ..Source::default() };
+        for i in 0..30 {
+            insert_memory(s.conn(), &format!("Pinned-{i} {}", "ö".repeat(300)), &source, i).unwrap();
+        }
+        s.conn().execute("UPDATE memories SET pinned=1", []).unwrap();
+        let before = all(&s).unwrap();
+        let prompt = prompt_section(&s);
+        let chars = prompt.lines().filter(|l| l.starts_with("- ")).map(|l| l.chars().count() + 1).sum::<usize>();
+        println!("Memory prompt, 30 pinned notes: {chars} characters of notes");
+        assert!(chars <= PROMPT_BUDGET, "pinned notes consumed {chars} characters");
+        assert!(prompt.contains("Pinned-29 "), "keep the latest pinned note");
+        assert_eq!(all(&s).unwrap(), before, "the prompt budget never alters saved notes");
+    }
+
+    #[test]
+    fn prompt_budget_counts_characters_in_every_language() {
+        let s = Store::open_in_memory().unwrap();
+        for i in 0..17 {
+            remember(&s, &format!("Note-{i} {}", "ö".repeat(280)), "lead").unwrap();
+        }
+        let prompt = prompt_section(&s);
+        let count = prompt.lines().filter(|l| l.starts_with("- ")).count();
+        println!("Memory prompt, 17 non-ASCII notes within budget: {count} included");
+        assert_eq!(count, 17, "non-ASCII notes count once per character");
     }
 
     #[test]
