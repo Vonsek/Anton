@@ -169,10 +169,18 @@ fn gpus_from(cli: &crate::providers::CliCommand) -> Vec<Gpu> {
 }
 
 fn process_snapshot(script: &str) -> (Vec<Proc>, Vec<Proc>) {
-    match powershell(script).ok().and_then(|s| serde_json::from_str::<serde_json::Value>(s.trim()).ok()) {
-        Some(v) => (procs(&v["top"].to_string()), procs(&v["hung"].to_string())),
-        None => (vec![], vec![]),
-    }
+    // Only the read-only poll has a short deadline. A stalled list must not
+    // hold the other sensors or publish stale process IDs.
+    let Some((true, output)) = crate::readiness::run_capture(
+        &crate::providers::CliCommand::plain("powershell"),
+        &["-NoProfile", "-NonInteractive", "-Command", script],
+        &[],
+        std::time::Duration::from_secs(2),
+    ) else { return (vec![], vec![]) };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(output.trim()) else {
+        return (vec![], vec![]);
+    };
+    (procs(&v["top"].to_string()), procs(&v["hung"].to_string()))
 }
 
 /// Takes a full snapshot. Slow (about a second): call it off the UI thread.
