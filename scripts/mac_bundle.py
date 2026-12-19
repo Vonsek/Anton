@@ -9,7 +9,7 @@ from zipfile import ZipFile
 ROOT = "Anton.app/Contents/"
 FILES = {
     "Info.plist", "MacOS/Anton", "_CodeSignature/CodeResources",
-    "Resources/Anton.icns", "Resources/glod-poster.png",
+    "Resources/Anton.icns", "Resources/glod-poster.png", "Resources/glod.png",
     "Resources/InstrumentSerif.ttf", "Resources/instrumentserif-OFL.txt",
     "Resources/translations.json",
 }

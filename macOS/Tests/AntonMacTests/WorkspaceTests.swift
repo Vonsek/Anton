@@ -1,0 +1,155 @@
+import Foundation
+import JarvisKit
+import XCTest
+@testable import AntonMac
+
+@MainActor
+final class MemoryVault: LinkVault {
+    var value: Pairing?
+    func read() throws -> Pairing? { value }
+    func save(_ link: Pairing) throws { value = link }
+    func clear() throws { value = nil }
+}
+
+actor FixtureHost: HostTransport {
+    var requests: [URLRequest] = []
+    private var code = 200
+    private var gate: CheckedContinuation<Void, Never>?
+    private var delayed = false
+    func respond(with status: Int) { code = status }
+    func holdNextResponse() { delayed = true }
+    func releaseResponse() { gate?.resume(); gate = nil }
+    var waiting: Bool { gate != nil }
+
+    func load(_ request: URLRequest) async throws -> (Int, Data) {
+        requests.append(request)
+        if delayed {
+            delayed = false
+            await withCheckedContinuation { gate = $0 }
+        }
+        let json: String
+        switch request.url?.path {
+        case "/api/state":
+            json = #"{"first_name":"Alex","jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
+        case "/api/team":
+            json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
+        case "/api/upload":
+            json = #"{"ok":true,"path":"uploads/p/note.txt"}"#
+        default:
+            json = #"{"ok":true}"#
+        }
+        return (code, Data(json.utf8))
+    }
+}
+
+final class WorkspaceTests: XCTestCase {
+    let link = "https://pc.example.test/?k=" + String(repeating: "a", count: 64)
+
+    @MainActor
+    func testInvalidHostNeverReceivesCredentials() async {
+        let host = FixtureHost()
+        let vault = MemoryVault()
+        let model = Workspace(vault: vault, transport: host)
+        await model.pair("http://pc.example.test/?k=" + String(repeating: "a", count: 64))
+        let requests = await host.requests
+        XCTAssertTrue(requests.isEmpty)
+        XCTAssertNil(vault.value)
+        XCTAssertFalse(model.paired)
+    }
+
+    @MainActor
+    func testRefusalWhileConnectingDoesNotReplaceSavedLink() async {
+        let host = FixtureHost()
+        let vault = MemoryVault()
+        let model = Workspace(vault: vault, transport: host)
+        await host.respond(with: 401)
+        await model.pair(link)
+        XCTAssertNil(vault.value)
+        XCTAssertFalse(model.paired)
+        XCTAssertNotNil(model.alert)
+    }
+
+    @MainActor
+    func testOneHostOwnsTheConversationAndEachProjectKeepsItsDraft() async throws {
+        let host = FixtureHost()
+        let vault = MemoryVault()
+        let model = Workspace(vault: vault, transport: host)
+        await model.pair(link)
+        XCTAssertEqual(model.state.rows.map(\.name), ["Anton", "Atlas"])
+        XCTAssertEqual(model.lines.map(\.text), ["Hello"])
+        XCTAssertEqual(vault.value?.baseURL.host, "pc.example.test")
+        model.draft.text = "Private draft"
+        await model.open(.team("p"))
+        XCTAssertEqual(model.lines.map(\.text), ["Ready"])
+        XCTAssertTrue(model.draft.text.isEmpty)
+        model.draft.text = "Project note"
+        await model.send()
+        let requests = await host.requests
+        let sent = try XCTUnwrap(requests.first(where: { $0.url?.path == "/api/say" }))
+        let body = try JSONDecoder().decode([String:String].self, from: XCTUnwrap(sent.httpBody))
+        XCTAssertEqual(body, ["text":"Project note","team":"p","to":"lead"])
+        XCTAssertTrue(model.draft.text.isEmpty)
+        await model.open(.jarvis)
+        XCTAssertEqual(model.draft.text, "Private draft")
+        XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: API.keyHeader) == vault.value?.key })
+        XCTAssertFalse(requests.contains { $0.url?.absoluteString.contains("?k=") == true })
+    }
+
+    @MainActor
+    func testDisconnectDiscardsStaleResponseAndLocalDrafts() async throws {
+        let host = FixtureHost()
+        let vault = MemoryVault()
+        let model = Workspace(vault: vault, transport: host)
+        await model.pair(link)
+        model.draft.text = "Discard this"
+        await host.holdNextResponse()
+        let poll = Task { await model.refresh() }
+        for _ in 0..<200 {
+            if await host.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await host.waiting
+        model.disconnect()
+        await host.releaseResponse()
+        await poll.value
+        XCTAssertTrue(waiting)
+        XCTAssertNil(model.state.snapshot)
+        XCTAssertNil(vault.value)
+        XCTAssertTrue(model.draft.text.isEmpty)
+        XCTAssertFalse(model.paired)
+    }
+
+    @MainActor
+    func testFailureKeepsTheDraftAndDoesNotRetryAWritingAction() async {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.draft.text = "Check once"
+        await host.respond(with: 500)
+        await model.send()
+        await model.refresh()
+        let requests = await host.requests
+        XCTAssertEqual(requests.filter { $0.url?.path == "/api/say" }.count, 1)
+        XCTAssertEqual(model.draft.text, "Check once")
+        XCTAssertTrue(model.state.pending[.jarvis, default: []].isEmpty)
+        await host.respond(with: 401)
+        await model.refresh()
+        XCTAssertFalse(model.paired)
+        XCTAssertNil(model.state.snapshot)
+    }
+
+    @MainActor
+    func testEditUsesRevisionFromWindows() async throws {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.edit(try XCTUnwrap(model.lines.first))
+        model.draft.text = "Edited here"
+        await model.send()
+        let requests = await host.requests
+        let edit = try XCTUnwrap(requests.first(where: { $0.url?.path == "/api/edit" }))
+        let body = try JSONDecoder().decode([String:String].self, from: XCTUnwrap(edit.httpBody))
+        XCTAssertEqual(body, ["team":"jarvis","expected":"Hello","text":"Edited here","id":"l1"])
+        XCTAssertFalse(requests.contains { $0.url?.path == "/api/say" })
+    }
+}
