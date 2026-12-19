@@ -3961,14 +3961,25 @@ impl Supervisor {
                 *turn_in += input;
                 *turn_out += output;
                 *turn_cost += cost_usd;
-                st.update_runtime(&m.id, |r| {
+                // The budget guard must still see billed work when a runtime counter write fails.
+                let counters = st.update_runtime(&m.id, |r| {
                     r.input_tokens += input;
                     r.output_tokens += output;
                     r.cost_usd += cost_usd;
-                })?;
-                // The monthly ledger behind the budget guard.
+                });
                 let team_name = st.team(team_id).map(|t| t.name).unwrap_or_default();
-                let _ = st.add_spend(&team_name, m.provider.as_str(), routed_model, m.account_id.as_deref().unwrap_or(""), *cost_usd, (*input + *output) as i64);
+                let monthly = st.add_spend(
+                    &team_name, m.provider.as_str(), routed_model, m.account_id.as_deref().unwrap_or(""),
+                    *cost_usd, *input + *output,
+                );
+                if let Err(error) = &counters {
+                    eprintln!("Could not update runtime usage for {}: {error:#}", m.id);
+                }
+                if let Err(error) = &monthly {
+                    eprintln!("Could not record monthly spend for {}: {error:#}", m.id);
+                }
+                monthly?;
+                counters?;
             }
             AgentEvent::RateLimit(windows) => {
                 crate::quota::update_windows(st, m.provider, m.account_id.as_deref(), windows.clone());
