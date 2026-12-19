@@ -80,11 +80,10 @@ pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView
                             ui.label(RichText::new(status.label()).strong().size(14.0));
                             ui.label(small(tasks.len().to_string()));
                         });
-                        let out = egui::ScrollArea::vertical().id_salt(("col", &id, ci)).auto_shrink([false, false]).show(ui, |ui| {
-                            if tasks.is_empty() {
-                                ui.label(RichText::new("Dra hit en uppgift").size(12.0).color(pal().ink3));
-                            }
-                            for t in tasks {
+                        // Keep the last row reachable after a large trackpad gesture.
+                        ui.spacing_mut().scroll.kinetic.rubber_band = false;
+                        let out = egui::ScrollArea::vertical().id_salt(("col", &id, ci)).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+                            visible_cards(ui, viewport, &tasks, |ui, t| {
                                 let drag_id = egui::Id::unique(("task", &t.id));
                                 ui.dnd_drag_source(drag_id, DragTask(t.id.clone()), |ui| {
                                     // Keyed on the column too, so a moved card lands with a small drop-in.
@@ -97,7 +96,7 @@ pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView
                                         }
                                     }
                                 });
-                            }
+                            });
                         });
                         // More cards below: the column fades out at the bottom so it reads as scrollable.
                         let r = out.inner_rect;
@@ -135,13 +134,69 @@ pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView
     }
 }
 
+/// Keep variable-height titles intact while only laying out visible cards.
+/// Unknown heights are provisional until that part of the column is visited.
+#[derive(Clone, Default)]
+struct CardHeights {
+    width: f32,
+    rows: Vec<f32>,
+}
+
+fn visible_cards(
+    ui: &mut egui::Ui,
+    viewport: egui::Rect,
+    tasks: &[&Task],
+    mut render: impl FnMut(&mut egui::Ui, &Task),
+) {
+    if tasks.is_empty() {
+        ui.label(RichText::new("Dra hit en uppgift").size(12.0).color(pal().ink3));
+        return;
+    }
+    let key = ui.scope_id().with("card-heights");
+    let mut heights = ui.data_mut(|d| d.remove_temp::<CardHeights>(key)).unwrap_or_default();
+    let width = ui.available_width();
+    if (width - heights.width).abs() > 0.5 {
+        heights.width = width;
+        heights.rows.clear();
+    }
+    heights.rows.resize(tasks.len(), 96.);
+    let origin = ui.cursor().top();
+    let mut offset = 0.;
+    let mut first = 0;
+    while first + 1 < tasks.len() && offset + heights.rows[first] < viewport.top() {
+        offset += heights.rows[first];
+        first += 1;
+    }
+    ui.add_space(offset);
+    ui.skip_ahead_auto_ids(first);
+    for (index, task) in tasks.iter().enumerate().skip(first) {
+        let start = ui.cursor().top();
+        if start - origin > viewport.bottom() + 96. {
+            break;
+        }
+        // Keep click and drop targets attached to the task as the viewport moves.
+        ui.push_id(&task.id, |ui| render(ui, task));
+        heights.rows[index] = (ui.cursor().top() - start).max(1.);
+    }
+    let extent = heights.rows.iter().sum::<f32>() - ui.spacing().item_spacing.y;
+    ui.set_min_height(extent.max(0.));
+    ui.data_mut(|d| d.insert_temp(key, heights));
+}
+
 enum CardAction {
     Open,
     Left,
     Right,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CARD_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn card(ui: &mut egui::Ui, t: &Task, col: usize) -> Option<CardAction> {
+    #[cfg(test)]
+    CARD_DRAWS.set(CARD_DRAWS.get() + 1);
     let mut action = None;
     // A card that just moved keeps a darker edge for a moment, so the eye finds it.
     let age = (now_ms() - t.updated_at) as f32;
@@ -153,6 +208,8 @@ fn card(ui: &mut egui::Ui, t: &Task, col: usize) -> Option<CardAction> {
         .inner_margin(Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // Text inside a draggable button must leave clicks to the card.
+            ui.style_mut().interaction.selectable_labels = false;
             // Narrow columns (high scaling, small window): drop the arrows, dragging still moves cards.
             let roomy = ui.available_width() >= 190.0;
             ui.horizontal(|ui| {

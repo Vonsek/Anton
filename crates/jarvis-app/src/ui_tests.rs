@@ -406,6 +406,65 @@ fn desktop_large_history_does_not_duplicate_the_board_on_every_frame() {
 }
 
 #[test]
+fn desktop_board_clicks_on_the_title_open_the_correct_card() {
+    let env = seed();
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Team(env.team_id.clone()));
+    h.state_mut().layout.tab = TeamTab::Tasks;
+    h.run_steps(28);
+    let title = h.get_by_label("Split world streaming");
+    title.click();
+    settle(&mut h);
+    assert!(matches!(&h.state().dialog, Some(Dialog::Task(edit)) if edit.task.title == "Split world streaming"));
+}
+
+#[test]
+fn desktop_board_draws_visible_cards_and_opens_the_last_task_after_fast_scroll() {
+    let env = seed();
+    let db = rusqlite::Connection::open(env.dir.join("jarvis.db")).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000)
+         INSERT INTO tasks(id,team_id,number,title,description,status,assignee,created_by,created_at,updated_at)
+         SELECT 'reviewed-'||i,?1,100+i,'Reviewed item '||i||
+             CASE WHEN i % 4=0 THEN ' with a longer title that needs several lines' ELSE '' END,
+             '','done','engine','lead',i,i FROM n",
+        [&env.team_id],
+    ).unwrap();
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Team(env.team_id.clone()));
+    h.state_mut().layout.tab = TeamTab::Tasks;
+    settle(&mut h);
+    let mut times = Vec::new();
+    let mut drawn = 0;
+    for _ in 0..5 {
+        crate::board::CARD_DRAWS.set(0);
+        let start = std::time::Instant::now();
+        h.step();
+        times.push(start.elapsed().as_micros());
+        drawn = drawn.max(crate::board::CARD_DRAWS.get());
+    }
+    times.sort_unstable();
+    println!("Desktop board, 1007 tasks, at most {drawn} cards per frame, median {} us", times[2]);
+    assert!(drawn > 0 && drawn < 64, "unbounded board layout: {drawn} cards");
+    assert_eq!(h.state().snap.team(&env.team_id).unwrap().tasks.len(), 1007);
+    let pos = h.get_by_label("Reviewed item 1").rect().center();
+    h.hover_at(pos);
+    h.step();
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., -300_000.),
+        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(36);
+    assert!(h.query_by_label("Reviewed item 1").is_none());
+    let last = h.get_by_label_contains("Uppgift 1100: Reviewed item 1000");
+    assert!(h.ctx.content_rect().contains(last.rect().center()), "last card outside the viewport: {:?}", last.rect());
+    last.click();
+    settle(&mut h);
+    assert!(matches!(&h.state().dialog, Some(Dialog::Task(edit)) if edit.task.id == "reviewed-1000"));
+}
+
+#[test]
 fn desktop_frame_sample() {
     let env = seed();
     let mut h = harness(&env);
