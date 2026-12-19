@@ -21,6 +21,10 @@ actor FixtureHost: HostTransport {
     func holdAfterDecision() { waitAfterDecision = true }
     private var projectStatus = 200
     func projectResponds(with status: Int) { projectStatus = status }
+    private var receipt = false
+    private var ownRow = false
+    func acknowledgeWithMessageID() { receipt = true }
+    func includeEditedMacMessage() { ownRow = true }
     private var dropNext = false
     func loseNextAnswer() { dropNext = true }
     private var quotedUpload = false
@@ -51,12 +55,19 @@ actor FixtureHost: HostTransport {
         switch request.url?.path {
         case "/api/state" where pendingApproval:
             json = #"{"jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true}],"needs":[{"kind":"approve","team":"home","perm":{"id":"decision","team":"home","tool":"test"}}],"jarvis":[]}"#
+        case "/api/state" where receipt && !echoUpload:
+            let local = ownRow ? #",{"id":"mac-row","from":"user","text":"Edited on Windows","at":70}"# : ""
+            json = #"{"jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true}],"jarvis":[{"id":"other","from":"user","text":"Same message","at":70}\#(local)]}"#
         case "/api/state":
             json = #"{"first_name":"Alex","jarvis_team":"home","supports_read_through":\#(precise),"teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
         case "/api/team":
             if projectStatus != 200 { return (projectStatus, Data()) }
             if interruptStatus != nil {
                 json = #"{"id":"p","name":"Atlas","launched":true,"members":[{"id":"first","status":"working"},{"id":"idle","status":"idle"},{"id":"second","status":"working"}]}"#
+                break
+            }
+            if receipt && ownRow {
+                json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"upload1","from":"user","to":"lead","text":"See note\nBifogad fil: uploads/p/note.txt","at":77},{"id":"mac-row","from":"user","to":"lead","text":"Edited on Windows","at":77}]}"#
                 break
             }
             if quotedUpload {
@@ -73,6 +84,8 @@ actor FixtureHost: HostTransport {
         case "/api/say" where dropNext:
             dropNext = false
             throw URLError(.networkConnectionLost)
+        case "/api/say" where receipt:
+            json = #"{"ok":true,"message_id":"mac-row"}"#
         case "/api/interrupt":
             if let status = interruptStatus {
                 interruptStatus = 200
@@ -245,6 +258,67 @@ final class WorkspaceTests: XCTestCase {
         await host.includeQuotedUpload()
         await model.refresh()
         XCTAssertEqual(model.lines.filter(\.isMine).map(\.messageID), ["quoted1"])
+        XCTAssertTrue(model.state.pending[.team("p"), default: []].isEmpty)
+        let requests = await host.requests
+        XCTAssertEqual(requests.filter { $0.url?.path == "/api/upload" }.count, 1)
+        XCTAssertEqual(requests.filter { $0.url?.path == "/api/say" }.count, 1)
+    }
+
+    @MainActor
+    func testSameTextOnAnotherDeviceCannotAcknowledgeThisSendBeforeOrAfterTheReceipt() async throws {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.draft.text = "Same message"
+        await host.acknowledgeWithMessageID()
+        await host.holdNextResponse()
+        let sending = Task { await model.send() }
+        for _ in 0..<200 {
+            if await host.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await host.waiting
+        var inFlight = model.state
+        await model.refresh()
+        await host.releaseResponse()
+        await sending.value
+        XCTAssertTrue(waiting)
+        // Apply the other device's snapshot to the state captured before /say
+        // returned. This also exercises callers that poll during a send.
+        let local = try XCTUnwrap(inFlight.pending[.jarvis]?.first)
+        let beforeEcho = try XCTUnwrap(model.state.snapshot)
+        XCTAssertEqual(beforeEcho.jarvis.map(\.id), ["other"])
+        _ = AppReducer.reduce(&inFlight, .stateLoaded(beforeEcho, at: local.sentAt + 1), automaticReads: false)
+        XCTAssertEqual(inFlight.pending[.jarvis]?.map(\.localID), [local.localID])
+        XCTAssertEqual(model.state.pending[.jarvis]?.map(\.localID), [local.localID])
+        await host.includeEditedMacMessage()
+        await model.refresh()
+        XCTAssertTrue(model.state.pending[.jarvis, default: []].isEmpty)
+        XCTAssertEqual(model.lines.map(\.id), ["other", "mac-row"])
+        let sends = await host.requests.filter { $0.url?.path == "/api/say" }
+        XCTAssertEqual(sends.count, 1)
+    }
+
+    @MainActor
+    func testProjectReceiptFollowsTheUploadedMessageEvenAfterAnEdit() async throws {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("Fixture".utf8).write(to: file)
+        addTeardownBlock { try FileManager.default.removeItem(at: file) }
+        model.draft.file = file
+        model.draft.text = "See note"
+        await host.acknowledgeWithMessageID()
+        await host.includeUploadedMessage()
+        await model.send()
+        XCTAssertNil(model.alert)
+        XCTAssertEqual(model.lines.filter(\.isPending).count, 1)
+        await model.open(.jarvis)
+        await host.includeEditedMacMessage()
+        await model.open(.team("p"))
+        XCTAssertEqual(model.lines.map(\.id), ["upload1", "mac-row"])
         XCTAssertTrue(model.state.pending[.team("p"), default: []].isEmpty)
         let requests = await host.requests
         XCTAssertEqual(requests.filter { $0.url?.path == "/api/upload" }.count, 1)
