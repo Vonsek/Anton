@@ -205,6 +205,112 @@ impl Arrivals {
     }
 }
 
+#[cfg(test)]
+mod reading_position {
+    use super::*;
+    use egui_kittest::{kittest::Queryable, Harness};
+
+    fn row(index: usize) -> Message {
+        Message {
+            id: format!("row-{index}"),
+            team_id: jarvis_core::assistant::ID.into(),
+            from: "lead".into(),
+            to: USER.into(),
+            text: format!("Reading {index}"),
+            created_at: 1_700_000_000_000,
+        }
+    }
+
+    fn history() -> Harness<'static, Vec<Message>> {
+        fn show(ui: &mut egui::Ui, rows: &mut Vec<Message>) {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .wheel_scroll_multiplier(vec2(1., 2.15))
+                .show(ui, |ui| {
+                    let messages = rows.iter().collect::<Vec<_>>();
+                    transcript(ui, &messages, "Anton", "home", Words::new("en"));
+                    ui.add_space(S3);
+                });
+        }
+        let mut h = Harness::builder()
+            .with_size(vec2(720., 480.))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(show, (0..96).map(row).collect());
+        h.run_steps(45);
+        h
+    }
+
+    fn check_position(h: &mut Harness<'static, Vec<Message>>, label: &str, before: f32) {
+        let mut peak = 0.0_f32;
+        for _ in 0..40 {
+            h.step();
+            peak = peak.max((h.get_by_label(label).rect().top() - before).abs());
+        }
+        let after = h.get_by_label(label).rect().top();
+        eprintln!("{label} y: {before} -> {after}, largest movement over 40 steps: {peak}");
+        assert!(peak <= 1.0, "jumped to a different part of the chat");
+    }
+
+    #[test]
+    fn loading_earlier_keeps_the_first_visible_row_in_place() {
+        let mut h = history();
+        h.get_by_label("Show earlier messages").scroll_to_me();
+        h.run_steps(40);
+        let before = h.get_by_label("Reading 64").rect().top();
+        assert!((0.0..450.0).contains(&before), "expected a visible boundary, y={before}");
+        h.get_by_label("Show earlier messages").click();
+        check_position(&mut h, "Reading 64", before);
+        assert!(h.query_by_label("Reading 32").is_some());
+
+        h.get_by_label("Show earlier messages").scroll_to_me();
+        h.run_steps(40);
+        let before = h.get_by_label("Reading 32").rect().top();
+        h.get_by_label("Show earlier messages").click();
+        check_position(&mut h, "Reading 32", before);
+        assert!(h.query_by_label("Reading 0").is_some());
+        assert!(h.query_by_label("Show earlier messages").is_none());
+    }
+
+    #[test]
+    fn oldest_on_screen_is_still_available_after_three_new_replies() {
+        let mut h = history();
+        h.get_by_label("Show earlier messages").scroll_to_me();
+        h.run_steps(40);
+        let before = h.get_by_label("Reading 64").rect().top();
+        h.state_mut().extend((96..99).map(row));
+        check_position(&mut h, "Reading 64", before);
+    }
+
+    #[test]
+    fn editing_above_the_viewport_preserves_the_visible_position() {
+        let mut h = history();
+        h.get_by_label("Reading 74").scroll_to_me();
+        h.run_steps(40);
+        let before = h.get_by_label("Reading 74").rect().top();
+        h.state_mut()[65].text = "An edited message with\nseveral additional\nlines".into();
+        check_position(&mut h, "Reading 74", before);
+    }
+
+    #[test]
+    fn incoming_rows_do_not_move_a_reader_or_disable_live_following() {
+        let mut h = history();
+        h.get_by_label("Reading 74").scroll_to_me();
+        h.run_steps(40);
+        let before = h.get_by_label("Reading 74").rect().top();
+        assert!((0.0..450.0).contains(&before), "expected a visible row, y={before}");
+        h.state_mut().extend((96..99).map(row));
+        check_position(&mut h, "Reading 74", before);
+        assert!(h.get_by_label("Reading 98").rect().top() > 480.);
+
+        let mut live = history();
+        live.state_mut().extend((96..99).map(row));
+        live.run_steps(40);
+        let latest = live.get_by_label("Reading 98").rect();
+        assert!(latest.top() > 0. && latest.bottom() <= 480., "lost live following: {latest:?}");
+    }
+}
+
 /// The transcript: one block per message, a day rail where the day changes.
 /// `lead_name` is what the lead is called here ("Anton" on the home page).
 /// Return true only if the end of the latest reply to the owner is in view.
