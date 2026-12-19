@@ -248,6 +248,14 @@ fn change(s: &Store, t: &Team, op: &str, name: &str, role: &str) -> Result<Value
                 "Stoppa agenten först"
             );
             if op == "agent_retire" {
+                // New implementation tasks and review feedback both target
+                // this named member, even when its current queue is empty.
+                if m.name.eq_ignore_ascii_case("developer") {
+                    ensure!(
+                        !crate::adaptive::managed(&s.lead(&t.id)?.prompt),
+                        "Managed coding teams require a developer. Use agent_stop to pause it."
+                    );
+                }
                 ensure!(
                     s.held_inputs(&m.id)?.is_empty(),
                     "Resolve the interrupted work before retiring this agent."
