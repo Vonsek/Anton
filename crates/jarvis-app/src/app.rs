@@ -429,7 +429,7 @@ impl JarvisApp {
         }
     }
 
-    fn start_snapshot_reader(&mut self, ctx: &egui::Context) -> anyhow::Result<()> {
+    pub(crate) fn start_snapshot_reader(&mut self, ctx: &egui::Context) -> anyhow::Result<()> {
         self.reader = Some(crate::snapshot_reader::SnapshotReader::spawn(
             self.store.path().to_owned(), self.sup.clone(), ctx.clone(),
         )?);
