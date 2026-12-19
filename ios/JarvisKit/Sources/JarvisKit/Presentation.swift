@@ -76,7 +76,10 @@ public enum Present {
             source = state?.jarvis ?? []
         case .team(let id):
             if let detail, detail.id == id {
-                source = detail.messages.filter { ($0.isFromOwner && $0.to == "lead") || $0.to == ownerName }
+                let lead = detail.members.first(where: { $0.isLead && !$0.name.isEmpty })?.name ?? "lead"
+                source = detail.messages.filter {
+                    ($0.isFromOwner && ($0.to == lead || $0.to == "lead")) || $0.to == ownerName
+                }
             } else {
                 source = []
             }
