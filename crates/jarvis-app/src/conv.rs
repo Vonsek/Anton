@@ -143,6 +143,34 @@ pub(crate) fn clear_selection(ctx: &egui::Context, key: &str) {
     });
 }
 
+/// An acknowledgement belongs to one edit, even if the user has left the chat.
+pub(crate) fn confirm_edit(
+    ctx: &egui::Context,
+    key: &str,
+    message_id: &str,
+    submitted: &str,
+    draft: &mut String,
+) {
+    let id = egui::Id::unique(("composer", key)).with("selection");
+    ctx.data_mut(|d| {
+        let Some(mut selection) = d.get_temp::<Selection>(id) else { return };
+        if selection.message.id != message_id || selection.saved.is_none() {
+            return;
+        }
+        if draft.as_str() == submitted {
+            if let Some(saved) = selection.saved {
+                *draft = saved;
+            }
+            d.remove::<Selection>(id);
+        } else {
+            // More typing belongs to the same edit. The next optimistic write
+            // must compare against the text just confirmed by the store.
+            selection.message.text = submitted.trim().to_owned();
+            d.insert_temp(id, selection);
+        }
+    });
+}
+
 fn select_message(ui: &mut egui::Ui, key: &str, m: &Message, name: &str, words: Words) {
     let edit = m.from == USER;
     let label = if edit { words.text("Edit") } else { words.text("Reply") };
@@ -633,7 +661,11 @@ pub fn composer(
                     .on_hover_text(words.text("Enter to send · Shift+Enter for a new line"));
                 crate::text_menu::attach(field, draft);
                 if editing {
-                    send |= ui.add_enabled(!draft.trim().is_empty(), egui::Button::new(words.text("Save changes"))).clicked();
+                    if sending {
+                        ui.add(egui::Spinner::new().size(20.0));
+                    } else {
+                        send |= ui.add_enabled(!draft.trim().is_empty(), egui::Button::new(words.text("Save changes"))).clicked();
+                    }
                     return;
                 }
                 if voice { mic_button(app,ui,voice_team); }
@@ -669,8 +701,7 @@ pub fn composer(
         let mut text = draft.trim().to_string();
         if let Some(sel) = selection {
             if let Some(saved) = sel.saved {
-                let m = sel.message;
-                if app.act(app.store.edit_user_message(&m.team_id,&m.id,&m.text,&text)).is_some() {
+                if app.submit_edit(ui.ctx(), key, draft, sel.message, text) {
                     *draft = saved;
                     ui.data_mut(|d| d.remove::<Selection>(id));
                 }

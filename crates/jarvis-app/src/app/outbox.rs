@@ -2,7 +2,7 @@
 //! A confirmation applies only to the same conversation and submitted files.
 use super::{JarvisApp, Route};
 use crate::conv;
-use jarvis_core::{assistant, store::Store, uploads};
+use jarvis_core::{assistant, model::Message, store::Store, uploads};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
@@ -12,6 +12,11 @@ use std::sync::{
 };
 use std::time::Instant;
 
+enum Operation {
+    Send(conv::Sent),
+    Edit { id: String, expected: String, text: String },
+}
+
 struct Pending {
     team: String,
     previous_channel: Option<String>,
@@ -19,6 +24,7 @@ struct Pending {
     welcome: Option<Instant>,
     draft: String,
     files: Vec<PathBuf>,
+    edit_id: Option<String>,
     result: Receiver<anyhow::Result<()>>,
     cancelled: Arc<AtomicBool>,
     context: egui::Context,
@@ -71,9 +77,46 @@ impl JarvisApp {
                 None => self.build_idea_with_files(&sent.text, &sent.files),
             };
         }
+        self.enqueue(ctx, key, draft, team, project.map(|(_, name)| name), Operation::Send(sent));
+        false
+    }
+
+    pub(crate) fn submit_edit(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        draft: &str,
+        message: Message,
+        text: String,
+    ) -> bool {
+        let team = &message.team_id;
+        if self.sending(key) || self.check_stopping(team) {
+            return false;
+        }
+        if self.reader.is_none() {
+            return self.act(self.store.edit_user_message(team, &message.id, &message.text, &text)).is_some();
+        }
+        let operation = Operation::Edit { id: message.id, expected: message.text, text };
+        self.enqueue(ctx, key, draft, team, None, operation);
+        false
+    }
+
+    fn enqueue(
+        &mut self,
+        ctx: &egui::Context,
+        key: &str,
+        draft: &str,
+        team: &str,
+        lead: Option<&str>,
+        operation: Operation,
+    ) {
+        let previous_channel = lead.map(|_| self.ui_for(team).conversation.clone());
         let team = team.to_owned();
-        let lead = project.map(|(_, name)| name.to_owned());
-        let previous_channel = project.map(|(id, _)| self.ui_for(id).conversation.clone());
+        let lead = lead.map(str::to_owned);
+        let (files, edit_id) = match &operation {
+            Operation::Send(sent) => (sent.files.clone(), None),
+            Operation::Edit { id, .. } => (Vec::new(), Some(id.clone())),
+        };
         let (tx, result) = channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let pending = Pending {
@@ -82,7 +125,8 @@ impl JarvisApp {
             lead: lead.clone(),
             welcome: self.welcome.as_ref().map(|w| w.started),
             draft: draft.to_owned(),
-            files: sent.files.clone(),
+            files,
+            edit_id,
             result,
             cancelled: cancelled.clone(),
             context: ctx.clone(),
@@ -96,6 +140,12 @@ impl JarvisApp {
         self.sup.spawn_worker(move || {
             let deliver = || -> anyhow::Result<()> {
                 let mut store = Store::open_delivery(&path, cancelled.clone())?;
+                let sent = match operation {
+                    Operation::Send(sent) => sent,
+                    Operation::Edit { id, expected, text } => {
+                        return store.edit_user_message(&team, &id, &expected, &text);
+                    }
+                };
                 let uploaded = uploads::copy_batch(&dir, &team, &sent.files)?;
                 anyhow::ensure!(!cancelled.load(Ordering::Acquire), "Meddelandet avbröts.");
                 if let Some(lead) = lead {
@@ -111,7 +161,6 @@ impl JarvisApp {
             }
             wake.request_repaint();
         });
-        false
     }
 
     pub(super) fn poll_outbox(&mut self) {
@@ -135,6 +184,15 @@ impl JarvisApp {
             };
             conv::set_delivery_pending(&p.context, &key, false);
             if self.act(result).is_none() {
+                continue;
+            }
+            if let Some(id) = p.edit_id {
+                let draft = if p.team == assistant::ID {
+                    &mut self.idea
+                } else {
+                    &mut self.ui_for(&p.team).draft
+                };
+                conv::confirm_edit(&p.context, &key, &id, &p.draft, draft);
                 continue;
             }
             conv::clear_selection(&p.context, &key);
