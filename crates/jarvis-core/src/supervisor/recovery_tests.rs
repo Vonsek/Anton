@@ -232,6 +232,32 @@ fn quiet_work_does_not_verify_a_replaced_or_expired_handoff() {
 }
 
 #[test]
+fn quiet_work_stays_with_its_owner_after_a_local_commit_or_an_unreadable_checkout() {
+    for state in ["fresh", "old", "unreadable"] {
+        let q = QuietProject::new();
+        let dir = q._tmp.path();
+        if state == "unreadable" {
+            std::fs::write(dir.join(".git"), "invalid metadata").unwrap();
+        } else {
+            crate::storage::git_text(dir, &["init", "-q"]).unwrap();
+            let mut commit = std::process::Command::new("git");
+            commit.current_dir(dir).args([
+                "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+                "-c", "commit.gpgSign=false", "-c", "core.hooksPath=empty-hooks",
+                "commit", "-q", "--allow-empty", "-m", "Local work",
+            ]);
+            if state == "old" {
+                commit.env("GIT_COMMITTER_DATE", "2001-01-01T00:00:00Z");
+            }
+            assert!(commit.output().unwrap().status.success());
+        }
+        q.sup.tick().unwrap();
+        let expected = if state == "old" { "spare" } else { "developer" };
+        assert_eq!(q.assigned(), expected, "repository {state}");
+    }
+}
+
+#[test]
 fn quiet_work_goes_to_an_idle_implementer_with_a_single_lead_notice() {
     let q = QuietProject::new();
     q.sup.tick().unwrap();

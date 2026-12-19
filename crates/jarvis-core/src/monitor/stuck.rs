@@ -8,6 +8,25 @@ use super::*;
 use crate::{adaptive, control, delegation};
 use rusqlite::{params, Transaction, TransactionBehavior};
 
+/// A local commit outside Anton may not be in the run ledger. Only probe Git
+/// after an actionable candidate exists, once per project, without a DB lock.
+fn recent_project_work(team: &Team, cutoff: i64) -> Result<bool> {
+    let dir = std::path::Path::new(&team.project_path);
+    anyhow::ensure!(dir.is_dir(), "Project folder is unavailable");
+    match std::fs::symlink_metadata(dir.join(".git")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let stamp = crate::storage::git_text(
+        dir,
+        &["--no-lazy-fetch", "log", "-1", "--no-show-signature", "--format=%ct", "HEAD", "--"],
+    )?;
+    // Commit dates have one-second resolution. Treat the whole boundary
+    // second as recent rather than transferring work slightly too early.
+    Ok(stamp.parse::<i64>()? >= cutoff.div_euclid(1_000))
+}
+
 fn managed(s: &Store, team: &str) -> Result<bool> {
     Ok(team != crate::assistant::ID
         && s.get_meta(&format!("anton_managed:{team}")).as_deref() == Some("1")
@@ -53,6 +72,7 @@ pub(crate) fn check_team(
         rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
     let count = due.len();
+    let mut checked_project = false;
     for (index, row) in due.into_iter().enumerate() {
         let task = s.task(&row.id)?;
         // Advance over recent comments and busy members as well as successful
@@ -76,6 +96,12 @@ pub(crate) fn check_team(
         // Cheap early exit before taking a write lock, then check every condition again.
         if current_owner(s, &task, cutoff, &busy)?.is_none() {
             continue;
+        }
+        if !checked_project {
+            if recent_project_work(team, cutoff)? {
+                return Ok(());
+            }
+            checked_project = true;
         }
         handle(
             s,
@@ -209,7 +235,11 @@ pub(super) fn handle(
         return Ok(());
     }
     let tx = Transaction::new_unchecked(s.conn(), TransactionBehavior::Immediate)?;
-    let team = &s.team(&team.id)?;
+    let current = s.team(&team.id)?;
+    if current.project_path != team.project_path {
+        return Ok(());
+    }
+    let team = &current;
     if !delegation::can_auto_start(s, &team.id)? || (live.is_some() && !managed(s, &team.id)?) {
         return Ok(());
     }
