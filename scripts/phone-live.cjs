@@ -64,6 +64,37 @@ async function phone(browser, language = 'sv') {
   return {page, state, errors, receipts};
 }
 
+async function deliveredBeforeDisconnect(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  const requests = [];
+  let release;
+  const waiting = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/say', async route => {
+    requests.push(route.request().postDataJSON());
+    await waiting;
+    await route.fulfill({json:{ok:true}});
+  });
+  await page.click('.start[data-team="jarvis"]');
+  const message = page.locator('#in-jarvis');
+  await message.fill('Once only');
+  const sending = page.waitForRequest('**/api/say');
+  const send = page.locator('.send');
+  await send.click();
+  await sending;
+  const disabled = await send.isDisabled();
+  await page.route('**/api/state', route => route.fulfill({status:503, json:{error:'offline'}}));
+  release();
+  await page.locator('#conn').filter({hasText:'Offline'}).waitFor({state:'attached', timeout:4000});
+  assert.equal(await message.inputValue(), '', 'a confirmed post was left in the editor after a refresh failure');
+  assert.equal(disabled, true, 'send button stayed active while waiting for confirmation');
+  assert.equal(await send.isDisabled(), false, 'a successful post left the editor locked');
+  await send.click();
+  await page.waitForFunction(() => document.querySelector('#toast').className.includes('show'), null, {timeout:3000});
+  assert.deepEqual(requests,[{text:'Once only'}]);
+  assert.deepEqual(errors,[]);
+  await page.close();
+}
+
 async function cancelDelayedMic(browser) {
   const {page, errors} = await phone(browser, 'en');
   const sent = [];
@@ -325,6 +356,8 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await deliveredBeforeDisconnect(browser);
+      console.log(engine.name(), 'confirmed delivery survived the next refresh failing');
       await cancelDelayedMic(browser);
       console.log(engine.name(), 'released late microphone permission without sending audio');
       await slowUpload(browser);

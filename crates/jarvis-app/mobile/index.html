@@ -522,10 +522,11 @@ function compose(id, placeholder) {
     `<span class="chip"><span>${esc(f.name)}</span><button aria-label="${label('Remove attachment')}" ${attr({a:'rm-file', box:id, idx:String(i)})}>${I.close}</button></span>`
   ).join('') + `</div>` : '';
   const uploading = !sel?.edit && uploads.has(id);
+  const sending = posting.has(id);
   const progress = uploading ? `<div class="upload-state" role="status">${label('Uploading…')}</div>` : '';
   return `${prompt}${sel?.edit?"":chips}${progress}<div class="compose${sel?.edit?" editing":""}"><button class="att" aria-label="${label('Attach file')}" ${attr({a:'attach', box:id})}>${I.clip}</button><textarea id="in-${esc(id)}" data-box="${esc(id)}" rows="1" aria-label="${esc(placeholder)}" placeholder="${esc(placeholder)}">${esc(drafts[id] || '')}</textarea>
     <button class="mic" id="mic-${esc(id)}" data-box="${esc(id)}" aria-label="${label('Hold to talk')}">${I.mic}</button>
-    <button class="send" ${uploading?'disabled aria-busy="true"':''} aria-label="${label(sel?.edit?'Save':'Send')}" ${attr({a:'send', box:id})}>${sel?.edit?label('Save'):I.send}</button></div>`;
+    <button class="send" ${uploading || sending?'disabled aria-busy="true"':''} aria-label="${label(sel?.edit?'Save':'Send')}" ${attr({a:'send', box:id})}>${sel?.edit?label('Save'):I.send}</button></div>`;
 }
 function grow(t) { const max = parseFloat(getComputedStyle(t).maxHeight) || 140; t.style.height = 'auto'; t.style.height = Math.min(max, t.scrollHeight) + 'px'; t.style.overflowY = t.scrollHeight > max ? 'auto' : 'hidden'; }
 
@@ -549,6 +550,7 @@ async function send(id, textOverride) {
   const original = drafts[id], page = historyPage;
   posting.add(id);
   try {
+    render();
     if (sel?.edit) {
       await api('/api/edit',{team:id,id:sel.m.id,expected:sel.m.text,text});
       if (drafts[id] === original) cancelMessage(id);
@@ -568,11 +570,17 @@ async function send(id, textOverride) {
       if (page && historyPage === page && teamId === id) showLatest();
       if (id==='jarvis' && view==='list') await openChat(id);
     }
-    lastHtml = '';
-    await poll();
-    if (id!=='jarvis' && teamId===id) await pollTeam();
-  } catch (e) { toast(e.message,true); }
-  finally { posting.delete(id); }
+  } catch (e) {
+    toast(e.message,true);
+    return;
+  } finally {
+    // Acknowledgement belongs to the POST. A failed or delayed dashboard
+    // refresh must never leave confirmed text in a sendable field.
+    posting.delete(id);
+    render();
+  }
+  await poll();
+  if (id!=='jarvis' && teamId===id) await pollTeam();
 }
 
 function answerHtml(text) {
