@@ -56,6 +56,17 @@ final class RoadmapTests: XCTestCase {
         XCTAssertFalse(detail == updated, "A new saved link must invalidate the old Mac view")
     }
 
+    func testInspectorCountsAllLinkedStepsInsteadOfTheBoardOrRecentActivity() throws {
+        let goal = try XCTUnwrap(decode(project).roadmap)
+        let progress = try XCTUnwrap(RoadmapProgress(goal))
+        XCTAssertEqual(progress.total, 8)
+        XCTAssertEqual(progress.done, 4)
+        XCTAssertEqual(progress.tested, 3)
+        XCTAssertEqual(progress.running, 1)
+        XCTAssertEqual(progress.missing, 1)
+        XCTAssertEqual(progress.stages.last?.items[1].step.owner, "Operator")
+    }
+
     func testMissingAndWorkingLabelsFollowTheSelectedLanguage() {
         for language in ["en", "sv", "ar"] {
             let words = Words(language)

@@ -40,26 +40,16 @@ struct ProjectPanel: View {
                     if info.roadmapError {
                         Label(words("The server returned an unexpected response."), systemImage: "exclamationmark.triangle")
                     } else if let goal = info.roadmap {
-                        Text(verbatim: goal.title).font(.system(size: 21, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
-                        progress(goal.done, goal.total)
-                        Text(words("Milestones")).font(.headline)
-                        ForEach(Array(goal.milestones.enumerated()), id: \.offset) { _, step in
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack(alignment: .firstTextBaseline) {
-                                    Text(verbatim: step.title).fontWeight(.semibold)
-                                    Spacer()
-                                    Text("\(step.done)/\(step.tasks.count)").monospacedDigit().foregroundStyle(.secondary)
-                                }
-                                if !step.acceptance.isEmpty {
-                                    Text(verbatim: step.acceptance).font(.callout).foregroundStyle(.secondary)
-                                }
-                                ForEach(Array(step.tasks.enumerated()), id: \.offset) { _, task in
-                                    stepRow(task)
-                                }
-                            }.fixedSize(horizontal: false, vertical: true)
+                        if let progress = RoadmapProgress(goal) {
+                            roadmap(goal, progress)
+                        } else {
+                            Label(words("The server returned an unexpected response."), systemImage: "exclamationmark.triangle")
                         }
                     } else {
-                        if let totals = info.goal { progress(totals.done, totals.total) }
+                        if let totals = info.goal {
+                            Text(words("Whole project board")).fontWeight(.semibold)
+                            meter("Marked as done", totals.done, totals.total, palette.copper)
+                        }
                         Text(words("No milestones yet")).foregroundStyle(.secondary)
                         ForEach(info.tasks, id: \.number) { task in
                             VStack(alignment: .leading, spacing: 4) {
@@ -94,32 +84,82 @@ struct ProjectPanel: View {
         }.background(palette.rail)
     }
 
-    @ViewBuilder private func progress(_ done: Int, _ total: Int) -> some View {
-        if total > 0 {
-            VStack(alignment: .leading, spacing: 9) {
+    @ViewBuilder private func roadmap(_ goal: NamedRoadmap, _ progress: RoadmapProgress) -> some View {
+        Text(verbatim: goal.title).font(.system(size: 21, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 12) {
+            meter("Marked as done", progress.done, progress.total, palette.copper)
+            meter("Verified by tests", progress.tested, progress.total, palette.mint)
+            meter("Running on Windows", progress.running, progress.total, .primary)
+            if progress.missing > 0 {
                 HStack {
-                    Text(words("Marked as done")).foregroundStyle(.secondary)
+                    Label(words("Unavailable"), systemImage: "exclamationmark.triangle")
                     Spacer()
-                    Text("\(done)/\(total)").monospacedDigit().contentTransition(.numericText())
+                    Text("\(progress.missing)").monospacedDigit().contentTransition(.numericText())
+                }.foregroundStyle(palette.copper).font(.callout)
+            }
+        }.animation(reduced ? nil : .smooth(duration: 0.35), value: progress.missing)
+        Divider()
+        Text(words("Milestones")).font(.headline)
+        ForEach(progress.stages) { stage in
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: stage.milestone.title).fontWeight(.semibold)
+                    Spacer(minLength: 0)
+                    fraction(stage.milestone.done, stage.total)
                 }
-                ProgressView(value: Double(done), total: Double(total)).tint(palette.copper)
-            }.animation(reduced ? nil : .smooth(duration: 0.4), value: done)
+                if !stage.milestone.acceptance.isEmpty {
+                    Text(verbatim: stage.milestone.acceptance).font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(stage.items) { item in stepRow(item) }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .animation(reduced ? nil : .smooth(duration: 0.32), value: stage)
         }
     }
 
-    private func stepRow(_ task: NamedRoadmap.Step) -> some View {
-        HStack(alignment: .top, spacing: 9) {
-            Image(systemName: task.status == "done" ? "checkmark.circle.fill" : "circle")
-                .foregroundStyle(task.status == "done" ? palette.mint : palette.copper)
+    private func fraction(_ count: Int, _ total: Int) -> some View {
+        Text("\(count)/\(total)").monospacedDigit().contentTransition(.numericText()).fixedSize()
+    }
+
+    @ViewBuilder private func meter(_ label: String, _ count: Int, _ total: Int, _ tint: Color) -> some View {
+        if total > 0 {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(words(label)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    fraction(count, total)
+                }
+                ProgressView(value: Double(count), total: Double(total)).tint(tint)
+            }
+            .animation(reduced ? nil : .smooth(duration: 0.4), value: count)
+            .animation(reduced ? nil : .smooth(duration: 0.4), value: total)
+        }
+    }
+
+    private func stepRow(_ item: RoadmapProgress.Item) -> some View {
+        let task = item.step
+        let complete = task.status == "done"
+        let symbol = item.missing ? "exclamationmark.triangle" : complete ? "checkmark.circle.fill" : "circle"
+        // A removed project has a placeholder instead of its original name.
+        let source = item.missing && task.team == "Saknas" ? words("Task") : task.team
+        return HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Image(systemName: symbol).foregroundStyle(complete ? palette.mint : palette.copper)
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: task.title).fixedSize(horizontal: false, vertical: true)
-                Text([words.status(task.status), task.owner].compactMap { $0 }.joined(separator: " · "))
-                    .foregroundStyle(.secondary).font(.caption)
-                if let revision = task.testedRevision, !revision.isEmpty {
+                Text(verbatim: item.missing ? words("Unavailable") : task.title)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "\(source) · #\(task.number)")
+                    .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                if !item.missing {
+                    Text(verbatim: [words.status(task.status), task.owner].compactMap { $0 }.joined(separator: " · "))
+                        .foregroundStyle(.secondary).font(.caption)
+                }
+                if let revision = item.testedRevision {
                     Label(words("Verified by tests"), systemImage: "checkmark.seal")
                         .foregroundStyle(palette.mint).help(revision)
+                } else if complete {
+                    Text(words("Not verified")).font(.caption).foregroundStyle(.secondary)
                 }
-                if task.running == true {
+                if item.running {
                     Label(words("Running on Windows"), systemImage: "desktopcomputer").foregroundStyle(palette.copper)
                 }
             }

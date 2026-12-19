@@ -285,6 +285,7 @@ public struct LogItem: Decodable, Equatable, Sendable {
 /// `GET /api/team?id=…`: one team's chat and pending approvals.
 public struct NamedRoadmap: Decodable, Equatable, Sendable {
     public struct Step: Decodable, Equatable, Sendable {
+        public let id: String?
         public let team, title, status: String
         public let testedRevision: String?
         public let running: Bool?
