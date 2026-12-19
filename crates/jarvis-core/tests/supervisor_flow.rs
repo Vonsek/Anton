@@ -812,6 +812,19 @@ fn orphan_pid_from_previous_run_is_killed_on_recover_and_before_new_turn() {
     })
     .unwrap();
     jarvis_core::supervisor::record_pid_identity(&s, &dev.id, orphan_pid);
+    // A real interrupted turn also holds the member's unique run reservation.
+    use jarvis_core::org::{self, RunLedgerStatus, StartRun};
+    let previous = org::start_run(&s, StartRun {
+        team_id: team.id.clone(),
+        member: dev.name.clone(),
+        task_id: None,
+        provider: dev.provider.as_str().into(),
+        provider_session_id: None,
+        reason: "Interrupted turn".into(),
+        head_before: None,
+        owner_identity: None,
+    }).unwrap();
+    let ledger = || org::list_runs_for_team(&s, &team.id, 10).unwrap();
 
     let fake_exe = fake();
     let sup = Supervisor::new(
@@ -821,6 +834,7 @@ fn orphan_pid_from_previous_run_is_killed_on_recover_and_before_new_turn() {
         Arc::new(move |_| Some(CliCommand::plain(fake_exe.clone()))),
     );
 
+    assert_eq!(ledger()[0].status, RunLedgerStatus::Running, "live child must be protected");
     // recover() kills the surviving orphan process and clears stale runtime state.
     sup.recover().unwrap();
     let _ = orphan.wait();
@@ -828,6 +842,14 @@ fn orphan_pid_from_previous_run_is_killed_on_recover_and_before_new_turn() {
         !jarvis_core::supervisor::process_alive(orphan_pid),
         "recover() must terminate orphaned member processes from earlier runs"
     );
+
+    let swept = ledger();
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept[0].id, previous.id);
+    assert_eq!(swept[0].status, RunLedgerStatus::Indeterminate,
+        "an exited child must not keep the member busy until a second restart");
+    assert!(s.pending_inbox(&dev.id).unwrap().is_empty(), "never replay the abandoned work");
+    assert!(sup.sweep_orphan_runs().unwrap().is_empty(), "startup already reconciled the ledger");
 
     // 2. Even without recover(), start_turn / launch must kill an alive runtime.pid before spawning.
     let mut orphan2 = std::process::Command::new(fake())
@@ -853,6 +875,10 @@ fn orphan_pid_from_previous_run_is_killed_on_recover_and_before_new_turn() {
         !jarvis_core::supervisor::process_alive(orphan2_pid),
         "launch() must terminate any live persisted PID before clearing runtime.pid"
     );
+    sup.tick().unwrap();
+    let runs = ledger();
+    assert_eq!(runs.len(), 2, "one fresh command must run on the first restart");
+    assert_ne!(runs[0].id, previous.id);
 
     sup.stop(&team.id).unwrap();
 }

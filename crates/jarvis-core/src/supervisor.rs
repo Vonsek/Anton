@@ -1691,15 +1691,24 @@ impl Supervisor {
     pub fn recover(&self) -> Result<usize> {
         let s = self.store()?;
         workspace::recover(&s, &self.data_dir)?;
+        let mut recheck_runs = false;
         for team in s.workspaces()? {
             for m in s.members(&team.id).unwrap_or_default() {
                 if !self.is_running(&m.id) {
                     if let Some(pid) = s.runtime(&m.id).pid {
                         let msg = format!("Avslutade kvarliggande process (PID {pid}) från en tidigare körning");
-                        let _ = terminate_persisted_pid(&s, &team.id, &m.id, &m.name, pid, Some(&msg));
+                        recheck_runs |= terminate_persisted_pid(
+                            &s, &team.id, &m.id, &m.name, pid, Some(&msg),
+                        );
                     }
                 }
             }
+        }
+        // The constructor protected live children during its first sweep.
+        // Once they have exited, release their ledger reservations too. The
+        // regular sweep still protects other live owners and never retries.
+        if recheck_runs {
+            self.sweep_orphan_runs()?;
         }
         s.reconcile_stale_runtimes_for(|member_id, pid| is_owned_agent_process(&s, member_id, pid))
     }
