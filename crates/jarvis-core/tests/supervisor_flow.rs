@@ -326,6 +326,15 @@ fn quota_after_progress_is_not_replayed_when_the_team_restarts() {
 
 #[test]
 fn retry_after_partial_work_checks_state_before_continuing_once() {
+    check_interrupted_retry(false);
+}
+
+#[test]
+fn retry_after_relaunch_still_allows_the_owner_to_check_interrupted_work() {
+    check_interrupted_retry(true);
+}
+
+fn check_interrupted_retry(relaunch: bool) {
     let env = setup("quota-after-tool", &[]);
     let s = Store::open(&env.db).unwrap();
     let mut lead = s.lead(&env.team).unwrap();
@@ -341,6 +350,15 @@ fn retry_after_partial_work_checks_state_before_continuing_once() {
     let notice = jarvis_core::supervisor::humanize_error(&why);
     assert!(!notice.contains("byter konto"), "false account switch: {notice}");
     assert!(s.pending_inbox(&lead.id).unwrap().is_empty());
+    if relaunch {
+        env.sup.stop(&env.team).unwrap();
+        env.sup.recover().unwrap();
+        env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+        env.sup.tick().unwrap();
+        assert_eq!(jarvis_core::org::list_runs_for_team(&s, &env.team, 10).unwrap().len(), 1);
+        assert_eq!(s.runtime(&lead.id).status, RunStatus::Error, "the interruption lost its retry control");
+        assert!(s.pending_inbox(&lead.id).unwrap().is_empty());
+    }
     lead.model = "check-continuation".into();
     s.update_member(&lead).unwrap();
     env.sup.resume(&lead.id).unwrap();
