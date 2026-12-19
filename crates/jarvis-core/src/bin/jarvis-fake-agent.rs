@@ -88,6 +88,17 @@ fn main() {
         _ => {}
     }
     let tag = match model.as_str() {
+        "check-private-context" => {
+            // Report only which synthetic marker was present, never its contents.
+            let in_args = args.iter().any(|arg| arg.contains("private-fixture-"));
+            match (in_args, prompt.contains("private-fixture-window"), prompt.contains("private-fixture-aisle")) {
+                (true, _, _) => " [note-in-args]",
+                (false, true, true) => " [both-notes]",
+                (false, true, false) => " [original-note]",
+                (false, false, true) => " [corrected-note]",
+                (false, false, false) => " [no-note]",
+            }
+        }
         "overflow-on-resume" if prompt.contains("[System handoff:") => " [handoff-ok]",
         "check-continuation" if prompt.contains("[Interrupted work]")
             && prompt.contains("Add one calendar entry")

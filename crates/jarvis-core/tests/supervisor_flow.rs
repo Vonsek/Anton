@@ -2092,3 +2092,53 @@ fn rejected_codex_models_are_remembered_as_a_set_across_variants() {
     );
     env.sup.stop(&env.team).unwrap();
 }
+
+#[test]
+fn private_notes_reach_direct_stdin_on_resume_and_never_the_team() {
+    use jarvis_core::{assistant, memory::private};
+
+    let env = setup("check-private-context", &[]);
+    let mut store = Store::open(&env.db).unwrap();
+    let dir = env._dir.path().join("data");
+    assistant::ensure(&mut store, &dir).unwrap();
+    let mut anton = store.member_by_name(assistant::ID, assistant::NAME).unwrap().unwrap();
+    anton.provider = Provider::Claude;
+    anton.model = "check-private-context".into();
+    assistant::configure(&mut store, &anton).unwrap();
+    let mut note = private::add(&store, "private-fixture-window").unwrap();
+
+    let lead = store.lead(&env.team).unwrap();
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    store.send_message(&env.team, USER, &lead.name, "Read my project request").unwrap();
+    wait_for(&env, "project reply", |s| {
+        !env.sup.is_running(&lead.id)
+            && s.messages(&env.team, 10).unwrap().iter().any(|m| m.from == lead.name && m.to == USER)
+    });
+    let project = store.messages(&env.team, 10).unwrap();
+    assert!(project.iter().any(|m| m.from == lead.name && m.text.contains("[no-note]")));
+    env.sup.stop(&env.team).unwrap();
+
+    for (step, (request, expected)) in [
+        ("Read my first request", "[original-note]"),
+        ("Read my second request", "[corrected-note]"),
+        ("Read my third request", "[no-note]"),
+    ].into_iter().enumerate() {
+        if step == 1 {
+            note = private::correct(&store, &note, "private-fixture-aisle").unwrap();
+        } else if step == 2 {
+            private::forget(&store, &note).unwrap();
+        }
+        assistant::send(&mut store, &env.sup, &dir, request, &[]).unwrap();
+        let reply = |m: &Message| m.from == assistant::NAME && m.to == USER && m.text.contains(request);
+        wait_for(&env, "direct reply", |s| {
+            !env.sup.is_running(&anton.id)
+                && s.messages(assistant::ID, 10).unwrap().iter().any(reply)
+        });
+        let messages = store.messages(assistant::ID, 10).unwrap();
+        let result = messages.iter().find(|m| reply(m)).unwrap();
+        assert!(result.text.contains(expected), "expected {expected}, got {}", result.text);
+        let session = if step == 0 { "fake-session" } else { "resumed-session" };
+        assert_eq!(store.runtime(&anton.id).session_id.as_deref(), Some(session));
+    }
+    assert!(private::all(&store).unwrap().is_empty());
+}
