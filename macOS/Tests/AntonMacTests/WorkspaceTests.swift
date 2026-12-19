@@ -13,6 +13,8 @@ final class MemoryVault: LinkVault {
 
 actor FixtureHost: HostTransport {
     var requests: [URLRequest] = []
+    private var projectStatus = 200
+    func projectResponds(with status: Int) { projectStatus = status }
     private var code = 200
     private var unread = 0
     private var precise = true
@@ -36,6 +38,7 @@ actor FixtureHost: HostTransport {
         case "/api/state":
             json = #"{"first_name":"Alex","jarvis_team":"home","supports_read_through":\#(precise),"teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
         case "/api/team":
+            if projectStatus != 200 { return (projectStatus, Data()) }
             json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
         case "/api/upload":
             json = #"{"ok":true,"path":"uploads/p/note.txt"}"#
@@ -60,6 +63,28 @@ final class WorkspaceTests: XCTestCase {
         let detail = try JSONDecoder().decode(TeamDetail.self, from: Data(reply.utf8))
         let lines = Present.lines(for: .team("p"), state: nil, detail: detail)
         XCTAssertEqual(lines.map(\.text), ["First", "Reply", "Second"])
+    }
+
+    @MainActor
+    func testProjectFailuresSurviveSuccessfulDashboardPolls() async {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        model.draft.text = "Keep this draft"
+        await host.projectResponds(with: 503)
+        await model.refresh()
+        XCTAssertTrue(model.online, "A single failed poll should not flicker")
+        await model.refresh()
+        XCTAssertEqual(model.state.failures, 2)
+        XCTAssertFalse(model.online)
+        XCTAssertFalse(model.canSend)
+        XCTAssertEqual(model.lines.last?.text, "Ready")
+        await host.projectResponds(with: 200)
+        await model.refresh()
+        XCTAssertTrue(model.online && model.canSend)
+        XCTAssertEqual(model.state.failures, 0)
+        XCTAssertEqual(model.draft.text, "Keep this draft")
     }
 
     @MainActor
