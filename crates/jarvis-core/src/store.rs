@@ -40,6 +40,8 @@ fn busy_timeout_of(conn: &Connection) -> Duration {
 const TASK_INDEXES: &str = r#"
 CREATE INDEX IF NOT EXISTS tasks_by_checkout ON tasks(team_id,checkout_at,updated_at,checkout_by)
     WHERE checkout_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_by_quiet_time ON tasks(team_id,updated_at,id)
+    WHERE status='in_progress' AND checkout_by IS NULL AND assignee IS NOT NULL;
 CREATE INDEX IF NOT EXISTS comments_by_task_time ON task_comments(task_id,created_at);
 "#;
 
