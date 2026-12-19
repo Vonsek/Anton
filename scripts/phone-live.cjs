@@ -165,6 +165,49 @@ async function stopEveryWorkingMember(browser) {
   await page.close();
 }
 
+async function stalledDeliveryReleasesEditor(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  await page.click('.start[data-team="jarvis"]');
+  await page.locator('#in-jarvis').fill('Still here');
+  const outcome = await page.evaluate(async () => {
+    const originalFetch = window.fetch;
+    const schedule = window.setTimeout;
+    const delays = [], attempts = [];
+    // Accelerate the network deadline, leaving animation and UI timers alone.
+    window.setTimeout = (fn, delay, ...args) => {
+      if (delay >= 5000) { delays.push(delay); delay = 40; }
+      return schedule(fn, delay, ...args);
+    };
+    window.fetch = (url, opts) => {
+      if (url !== '/api/say') return originalFetch(url, opts);
+      attempts.push(opts.headers['Idempotency-Key']);
+      if (attempts.length > 1) return Promise.resolve(Response.json({ok:true}));
+      return new Promise((_, reject) => {
+        opts.signal?.addEventListener('abort', () => reject(new DOMException('Deadline', 'AbortError')), {once:true});
+      });
+    };
+    const result = await Promise.race([
+      send('jarvis').then(() => 'returned'),
+      new Promise(resolve => schedule(() => resolve('stuck'), 1100)),
+    ]);
+    const locked = document.querySelector('.send').disabled;
+    const draft = document.querySelector('#in-jarvis').value;
+    const error = document.querySelector('#toast').textContent;
+    if (result === 'returned') await send('jarvis');
+    return {result, locked, draft, error, attempts, delays};
+  });
+  assert.equal(outcome.result, 'returned', 'an unanswered send left the editor locked');
+  assert.equal(outcome.locked, false);
+  assert.equal(outcome.draft, 'Still here');
+  assert.match(outcome.error, /check the conversation/i);
+  assert.ok(outcome.delays.every(ms => ms <= 30000));
+  assert.equal(outcome.attempts.length, 2);
+  assert.equal(outcome.attempts[0], outcome.attempts[1]);
+  assert.equal(await page.locator('#in-jarvis').inputValue(), '');
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function explicitRetryAfterLostAcknowledgment(browser) {
   const {page, errors} = await phone(browser, 'en');
   const deliveries = new Map(), attempts = [];
@@ -499,6 +542,8 @@ async function main() {
       console.log(engine.name(), 'stop reached every active member after one refused');
       await oneApprovalAtATime(browser);
       console.log(engine.name(), 'one decision per request, retry after a refused action');
+      await stalledDeliveryReleasesEditor(browser);
+      console.log(engine.name(), 'stalled delivery released the draft for a deliberate retry');
       await explicitRetryAfterLostAcknowledgment(browser);
       console.log(engine.name(), 'lost responses keep delivery IDs until a manual retry succeeds');
       await deliveredBeforeDisconnect(browser);

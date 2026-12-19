@@ -346,11 +346,27 @@ async function readReply(response) {
   return payload;
 }
 
+async function fetchReply(path, options, timeout) {
+  const request = new AbortController();
+  const timer = setTimeout(() => request.abort(), timeout);
+  try {
+    const response = await fetch(path, {...options, signal:request.signal});
+    return await readReply(response);
+  } catch (error) {
+    if (!request.signal.aborted) throw error;
+    throw new Error(path === '/api/say'
+      ? word('Could not send this message. Check the conversation before trying again.')
+      : word('Offline'));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function api(path, body, requestKey) {
-  const r = await fetch(path, body === undefined ? {headers:{'X-Jarvis-Key':KEY}} :
+  const deadline = body === undefined ? 10000 : body instanceof Blob ? 120000 : 20000;
+  const result = await fetchReply(path, body === undefined ? {headers:{'X-Jarvis-Key':KEY}} :
     {method:'POST', headers:{'X-Jarvis-Key':KEY,...(requestKey ? {'Idempotency-Key':requestKey} : {}),
-      'Content-Type': body instanceof Blob ? 'audio/wav' : 'application/json'}, body: body instanceof Blob ? body : JSON.stringify(body)});
-  const result = await readReply(r);
+      'Content-Type': body instanceof Blob ? 'audio/wav' : 'application/json'}, body: body instanceof Blob ? body : JSON.stringify(body)}, deadline);
   if (body !== undefined && (body instanceof Blob ? typeof result.text !== 'string' : result.ok !== true)) {
     throw new Error(result.error || word('The server returned an unexpected response.'));
   }
@@ -964,8 +980,7 @@ $('#filepick').onchange = async e => {
     for (const f of picked) {
       try {
         toast(word('Attach file') + ' · ' + f.name + '…');
-        const r = await fetch('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f});
-        const j = await readReply(r);
+        const j = await fetchReply('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f}, 120000);
         if (j.ok !== true || typeof j.path !== 'string' || !j.path.trim()) {
           throw new Error(j.error || word('The server returned an unexpected response.'));
         }
