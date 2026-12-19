@@ -1,0 +1,68 @@
+"""Usage settings must use the active interface language, including model names."""
+import json
+from pathlib import Path
+import re
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / "crates" / "jarvis-app" / "src"
+
+
+class UsageLabels(unittest.TestCase):
+    def setUp(self) -> None:
+        catalog = json.loads((ROOT / "locales" / "translations.json").read_text(encoding="utf-8"))
+        self.languages = [item["id"] for item in catalog["languages"]]
+        self.messages: dict[str, list[str]] = catalog["messages"]
+        self.overview = (APP / "subscriptions.rs").read_text(encoding="utf-8")
+
+    def labels(self, source: str) -> set[str]:
+        labels = set(re.findall(r'words\.text\("([^"]+)"\)', source))
+        self.assertTrue(labels, "Missing calls to the selected language catalog")
+        for key in sorted(labels):
+            with self.subTest(key=key):
+                self.assertIn(key, self.messages.keys(), "Missing label in bundled catalog")
+                values = self.messages[key]
+                self.assertEqual(len(values), len(self.languages))
+                self.assertEqual(values[0], key)
+                variables = sorted(re.findall(r"\{\w+\}", key))
+                for language, value in zip(self.languages, values, strict=True):
+                    self.assertTrue(value.strip() and "\ufffd" not in value, language)
+                    self.assertEqual(variables, sorted(re.findall(r"\{\w+\}", value)), language)
+        return labels
+
+    def test_selected_service_survives_translation(self) -> None:
+        self.assertIn("Words::new(&app.prefs.ui_language)", self.overview)
+        for key in ("Choose {service}", "Switch team to {service}"):
+            self.assertIn(f'words.text("{key}").replace("{{service}}", adaptive::label(p))', self.overview)
+            for service in ("Antigravity Neon", "Claude", "Codex"):
+                labels = [text.replace("{service}", service) for text in self.messages[key]]
+                self.assertTrue(all(label.count(service) == 1 for label in labels))
+                self.assertGreaterEqual(len(set(labels)), 16)
+                if key == "Choose {service}":
+                    self.assertEqual(labels[self.languages.index("sv")], f"Välj {service}")
+
+    def test_how_work_is_split_is_clear_in_every_language(self) -> None:
+        explanation = [key for key in self.labels(self.overview) if "{service}" in key and "DeepSeek Flash" in key]
+        self.assertEqual(len(explanation), 1)
+        for value in self.messages[explanation[0]]:
+            self.assertEqual(value.count("DeepSeek Flash"), 1)
+            self.assertEqual(value.count("Anton"), 1)
+
+    def test_provider_and_project_controls_follow_language_changes(self) -> None:
+        visible = self.labels(self.overview)
+        for key, swedish in [
+            ("Subscriptions and usage", "Abonnemang och förbrukning"),
+            ("Planning and review for new coding teams", "Planering och granskning för nya kodteam"),
+            ("Project tools", "Projektverktyg"),
+            ("Model history", "Modellhistorik"),
+            ("No reviewed Go runs yet.", "Inga bedömda Go-körningar ännu."),
+            ("Save project memory", "Spara projektminne"),
+            ("Queue night task", "Köa nattuppdrag"),
+            ("Remove from queue", "Ta bort ur kön"),
+        ]:
+            with self.subTest(key=key):
+                self.assertIn(key, visible)
+                self.assertEqual(self.messages[key][self.languages.index("sv")], swedish)
+                self.assertGreaterEqual(len(set(self.messages[key])), 14)
+        self.assertNotRegex(self.overview, r'\b(?:title|heading|secondary|hint_text|small)\("')
