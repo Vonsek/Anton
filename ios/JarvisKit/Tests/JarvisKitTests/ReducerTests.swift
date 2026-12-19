@@ -106,6 +106,75 @@ final class ReducerTests: XCTestCase {
         XCTAssertNil(s.pending[.jarvis])
     }
 
+    private func sentLine(_ id: String?, _ text: String = "Continue") -> ChatLine {
+        var line = ChatLine(from: "user", to: "lead", text: text, at: 1)
+        line.id = id
+        return line
+    }
+
+    func testRollingWindowReplacesAnOlderIdenticalLineAfterReconnect() throws {
+        var host = try Fixture.state("state-empty")
+        host.jarvis = [sentLine("old")] + (1..<40).map { sentLine("row-\($0)", "Other") }
+        send(.stateLoaded(host, at: 0))
+        send(.sendStarted(.jarvis, text: "Continue", localID: "pending", at: 1))
+        send(.stateFailed(.offline("Unavailable")))
+        send(.stateFailed(.offline("Unavailable")))
+        host.jarvis.removeFirst()
+        host.jarvis.append(sentLine("new"))
+        send(.stateLoaded(host, at: 2))
+        XCTAssertNil(s.pending[.jarvis], "A different Windows message ID replaced the old one")
+        XCTAssertEqual(s.lines(for: .jarvis).filter { $0.text == "Continue" }.map(\.messageID), ["new"])
+    }
+
+    func testOneHostEchoCanOnlyResolveOneSendAcrossRefreshesAndNavigation() throws {
+        var detail = try Fixture.team()
+        let project = ChatID.team(detail.id)
+        detail.messages = []
+        send(.openChat(project))
+        send(.detailLoaded(detail, at: 0))
+        for id in ["first", "second"] {
+            send(.sendStarted(project, text: "Continue", localID: id, at: 1))
+        }
+        detail.messages = [sentLine("echo1")]
+        send(.detailLoaded(detail, at: 2))
+        XCTAssertEqual(s.pending[project]?.map(\.localID), ["second"])
+        send(.openChat(.jarvis))
+        send(.openChat(project))
+        send(.detailLoaded(detail, at: 3))
+        XCTAssertEqual(s.pending[project]?.map(\.localID), ["second"])
+        detail.messages = [sentLine("echo2")]
+        send(.detailLoaded(detail, at: 4))
+        XCTAssertNil(s.pending[project])
+    }
+
+    func testEditOfExistingWindowsRowCannotConfirmANewSend() throws {
+        var host = try Fixture.state("state-empty")
+        host.jarvis = [sentLine("existing", "Earlier text")]
+        send(.stateLoaded(host, at: 0))
+        send(.sendStarted(.jarvis, text: "Continue", localID: "pending", at: 1))
+        host.jarvis[0].text = "Continue"
+        send(.stateLoaded(host, at: 2))
+        XCTAssertEqual(s.pending[.jarvis]?.map(\.localID), ["pending"])
+        host.jarvis.append(sentLine("new"))
+        send(.stateLoaded(host, at: 3))
+        XCTAssertNil(s.pending[.jarvis])
+    }
+
+    func testHostWithoutMessageIDsStillRequiresOneEchoPerSend() throws {
+        var host = try Fixture.state("state-empty")
+        send(.stateLoaded(host, at: 0))
+        for id in ["first", "second"] {
+            send(.sendStarted(.jarvis, text: "Continue", localID: id, at: 1))
+        }
+        host.jarvis = [sentLine(nil)]
+        send(.stateLoaded(host, at: 2))
+        send(.stateLoaded(host, at: 3))
+        XCTAssertEqual(s.pending[.jarvis]?.map(\.localID), ["second"])
+        host.jarvis.append(sentLine(nil))
+        send(.stateLoaded(host, at: 4))
+        XCTAssertNil(s.pending[.jarvis])
+    }
+
     func testPendingLinesExpire() throws {
         send(.stateLoaded(try Fixture.state("state-empty"), at: 0))
         send(.sendStarted(.jarvis, text: "borta", localID: "3", at: 0))
