@@ -1332,6 +1332,62 @@ mod tests {
     }
 
     #[test]
+    fn only_the_selected_reviewer_can_queue_a_trusted_project_test_once_per_round() {
+        let (dir, mut ctx, mut store, id) = setup();
+        let source = dir.path().join("repo");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("Cargo.toml"), "[workspace]").unwrap();
+        std::fs::write(source.join("Cargo.lock"), "version = 4").unwrap();
+        let mut team = store.team(&id).unwrap();
+        team.project_path = source.display().to_string();
+        store.update_team(&team).unwrap();
+        let mut lead = store.lead(&id).unwrap();
+        lead.prompt = crate::templates::NEON_GATE.into();
+        lead.provider = Provider::Antigravity;
+        store.update_member(&lead).unwrap();
+        let mut reviewer = Member::new(&id, "reviewer", false);
+        reviewer.provider = lead.provider;
+        store.add_member(&reviewer).unwrap();
+        let task = store.create_task(&id, "Feature", "", Some("dev"), "lead").unwrap();
+        ctx.member = "dev".into();
+        let review = call_tool(&ctx, &mut store, "update_task", &json!({"number":1,"status":"review"}));
+        assert_eq!(review["isError"], false, "{review}");
+        let tool = "request_review_tests";
+        let args = json!({"number":task.number});
+        let offered = |ctx, s| tools_for(ctx, s).as_array().unwrap().iter().any(|t| t["name"] == tool);
+        assert!(!offered(&ctx, &store));
+        ctx.member = reviewer.name.clone();
+        assert!(offered(&ctx, &store), "reviewer has no way to request a test run");
+        assert_eq!(call_tool(&ctx, &mut store, tool, &args)["isError"], true, "must require opt-in");
+        let grant = json!({"source": source.canonicalize().unwrap(), "id": "test-grant"});
+        store.set_meta(&format!("lab:trust:{id}"), &grant.to_string()).unwrap();
+        let key = format!("lab:queued:{id}");
+        for caller in ["dev", "lead"] {
+            ctx.member = caller.into();
+            assert!(!offered(&ctx, &store));
+            assert_eq!(call_tool(&ctx, &mut store, tool, &args)["isError"], true);
+        }
+        ctx.member = reviewer.name.clone();
+        for bad in [json!({"number":1,"path":"elsewhere"}), json!({"number":1,"command":"other"}), json!({"number":2})] {
+            assert_eq!(call_tool(&ctx, &mut store, tool, &bad)["isError"], true);
+        }
+        assert!(store.get_meta(&key).is_none());
+        let reply = call_tool(&ctx, &mut store, tool, &args);
+        assert_eq!(reply["isError"], false, "{reply}");
+        let queued = store.get_meta(&key).unwrap();
+        let job: Value = serde_json::from_str(&queued).unwrap();
+        assert_eq!(job["task"], task.id);
+        assert_eq!(job["reviewer"], reviewer.id);
+        assert_eq!(job["grant"], "test-grant");
+        assert_eq!(job["digest"], crate::archive::source_digest(&source).unwrap());
+        assert_eq!(call_tool(&ctx, &mut store, tool, &args)["isError"], false);
+        assert_eq!(store.get_meta(&key).unwrap(), queued);
+        reviewer.provider = Provider::Codex;
+        store.update_member(&reviewer).unwrap();
+        assert_eq!(call_tool(&ctx, &mut store, tool, &args)["isError"], true);
+    }
+
+    #[test]
     fn rust_review_rejects_a_comment_without_a_matching_test_run() {
         let (dir,mut ctx,mut s,id)=setup();
         let source=dir.path().join("src");
