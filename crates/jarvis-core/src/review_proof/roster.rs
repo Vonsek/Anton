@@ -33,6 +33,12 @@ fn assigned(s: &Store, team: &str) -> Result<Option<Reviewer>> {
     }))
 }
 
+/// Board edits can continue between removing and replacing a reviewer.
+/// Installing the replacement opens a fresh round for pending reviews.
+pub(crate) fn has_reviewer(s: &Store, team: &str) -> Result<bool> {
+    Ok(assigned(s, team)?.is_some())
+}
+
 pub(crate) fn edit<T>(s: &Store, team: &str, change: impl FnOnce() -> Result<T>) -> Result<T> {
     let tx = s.conn().is_autocommit().then(|| {
         Transaction::new_unchecked(s.conn(), TransactionBehavior::Immediate)

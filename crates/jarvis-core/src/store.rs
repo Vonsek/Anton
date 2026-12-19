@@ -1486,7 +1486,9 @@ impl Store {
                 rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
             }).transpose()?;
             let old = self.task(&t.id)?;
-            if t.status == TaskStatus::Review {
+            if t.status == TaskStatus::Review
+                && crate::review_proof::roster::has_reviewer(self, &old.team_id)?
+            {
                 self.check_independent_review(t, "[board]", None)?;
             }
             let reassigned = assignee_changed(old.assignee.as_deref(), t.assignee.as_deref());
@@ -1519,7 +1521,9 @@ impl Store {
                 rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
             }).transpose()?;
             let old = self.task(id)?;
-            if status == TaskStatus::Review && old.status != status {
+            if status == TaskStatus::Review && old.status != status
+                && crate::review_proof::roster::has_reviewer(self, &old.team_id)?
+            {
                 let next = Task { status, ..old.clone() };
                 self.check_independent_review(&next, "[board]", None)?;
             }
