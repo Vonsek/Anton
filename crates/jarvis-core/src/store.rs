@@ -1736,6 +1736,7 @@ impl Store {
     /// One page of the owner's conversation, including an optional exact search hit.
     /// Filter before limiting so a burst of internal traffic cannot displace the chat.
     pub fn owner_messages(&self, team: &str, until: Option<&str>, limit: usize) -> Result<Vec<Message>> {
+        let limit = i64::try_from(limit)?;
         let end = if let Some(id) = until {
             let at = self.conn.query_row(
                 "SELECT created_at,rowid FROM messages WHERE team_id=?1 AND id=?2",
@@ -2280,6 +2281,15 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_history_binds_page_size_without_unsigned_sql_extensions() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(s.owner_messages("example", None, 60).unwrap().is_empty());
+        if usize::BITS > 63 {
+            assert!(s.owner_messages("example", None, usize::MAX).is_err());
+        }
+    }
 
     fn team_with(store: &mut Store, names: &[&str]) -> Team {
         let team = Team {
