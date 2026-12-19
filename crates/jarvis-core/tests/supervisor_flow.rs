@@ -298,6 +298,69 @@ fn quota_rotation_retries_only_before_an_action_or_answer() {
 }
 
 #[test]
+fn quota_after_progress_is_not_replayed_when_the_team_restarts() {
+    for model in ["quota-after-tool", "quota-after-reply"] {
+        let env = setup(model, &[]);
+        let s = Store::open(&env.db).unwrap();
+        let lead = s.lead(&env.team).unwrap();
+        env.sup.use_single_voice();
+        env.sup.launch(&env.team, LaunchOptions {
+            brief: Some("Add one calendar entry".into()),
+            ..Default::default()
+        }).unwrap();
+        wait_for(&env, "interrupted after work", |s| {
+            s.runtime(&lead.id).status == RunStatus::Error && !env.sup.is_running(&lead.id)
+        });
+        let saved = s.messages(&env.team, 10).unwrap().into_iter()
+            .find(|m| m.text == "Add one calendar entry").unwrap();
+        env.sup.stop(&env.team).unwrap();
+        env.sup.recover().unwrap();
+        env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+        env.sup.tick().unwrap();
+        let runs = jarvis_core::org::list_runs_for_team(&s, &env.team, 10).unwrap();
+        assert_eq!(runs.len(), 1, "{model}: restarted work with uncertain effects");
+        assert_eq!(s.message(&saved.id).unwrap().unwrap().text, saved.text);
+        assert!(s.pending_inbox(&lead.id).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn retry_after_partial_work_checks_state_before_continuing_once() {
+    let env = setup("quota-after-tool", &[]);
+    let s = Store::open(&env.db).unwrap();
+    let mut lead = s.lead(&env.team).unwrap();
+    env.sup.use_single_voice();
+    env.sup.launch(&env.team, LaunchOptions {
+        brief: Some("Add one calendar entry".into()),
+        ..Default::default()
+    }).unwrap();
+    wait_for(&env, "interrupted after work", |s| {
+        s.runtime(&lead.id).status == RunStatus::Error && !env.sup.is_running(&lead.id)
+    });
+    let why = s.runtime(&lead.id).last_error.unwrap();
+    let notice = jarvis_core::supervisor::humanize_error(&why);
+    assert!(!notice.contains("byter konto"), "false account switch: {notice}");
+    assert!(s.pending_inbox(&lead.id).unwrap().is_empty());
+    lead.model = "check-continuation".into();
+    s.update_member(&lead).unwrap();
+    env.sup.resume(&lead.id).unwrap();
+    env.sup.resume(&lead.id).unwrap();
+    assert_eq!(s.pending_inbox(&lead.id).unwrap().len(), 1);
+    wait_for(&env, "explicit recovery completed", |s| {
+        s.runtime(&lead.id).turns == 1 && !env.sup.is_running(&lead.id)
+    });
+    let answers = s.messages(&env.team, 10).unwrap().into_iter()
+        .filter(|m| m.to == USER).collect::<Vec<_>>();
+    assert_eq!(answers.len(), 1);
+    assert!(answers[0].text.contains("[checked-resume]"), "unguarded replay: {}", answers[0].text);
+    env.sup.resume(&lead.id).unwrap();
+    env.sup.tick().unwrap();
+    let runs = jarvis_core::org::list_runs_for_team(&s, &env.team, 10).unwrap();
+    assert_eq!(runs.len(), 2);
+    assert!(s.pending_inbox(&lead.id).unwrap().is_empty());
+}
+
+#[test]
 fn anton_project_retries_overload_once_and_respects_the_pause() {
     let env=setup("fail",&[]);
     let s=Store::open(&env.db).unwrap();

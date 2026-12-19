@@ -78,7 +78,14 @@ fn main() {
         "slow" => std::thread::sleep(std::time::Duration::from_secs(30)),
         _ => {}
     }
-    let tag = if model == "overflow-on-resume" && prompt.contains("[System handoff:") { " [handoff-ok]" } else { "" };
+    let tag = match model.as_str() {
+        "overflow-on-resume" if prompt.contains("[System handoff:") => " [handoff-ok]",
+        "check-continuation" if prompt.contains("[Interrupted work]")
+            && prompt.contains("Add one calendar entry")
+            && prompt.ends_with("Verify the current state before continuing. Never repeat an uncertain action.") =>
+            " [checked-resume]",
+        _ => "",
+    };
     let reply = serde_json::json!({"type":"assistant","message":{"content":[
         {"type":"tool_use","name":"Bash","input":{"command":"echo hi"}},
         {"type":"text","text":format!("echo: {last}{tag}")}]}});

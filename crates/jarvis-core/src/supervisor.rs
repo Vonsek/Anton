@@ -19,6 +19,7 @@ mod review_lab;
 
 /// Teams to start again when the new build opens.
 const RELAUNCH_KEY: &str = "relaunch_after_update";
+const INTERRUPTED: &str = "[interrupted] ";
 
 pub type Resolver = Arc<dyn Fn(Provider) -> Option<CliCommand> + Send + Sync>;
 
@@ -1244,6 +1245,17 @@ pub fn compose_turn_prompt_with_replies(
     msgs: &[Message],
     quick_replies: &HashMap<String, String>,
 ) -> String {
+    turn_context(me, msgs, quick_replies, false)
+}
+
+// Keep the normal origin, external quotation and project return path when
+// checking interrupted work. Only new work receives the action instruction.
+fn turn_context(
+    me: &Member,
+    msgs: &[Message],
+    quick_replies: &HashMap<String, String>,
+    interrupted: bool,
+) -> String {
     if me.team_id == crate::assistant::ID {
         return msgs.iter().map(|m| {
             if m.from == crate::delegation::RESULT {
@@ -1273,6 +1285,9 @@ pub fn compose_turn_prompt_with_replies(
             had_quick = true;
             out.push_str(&format!("[Quick reply already sent to user: {}]\n", qr.trim()));
         }
+    }
+    if interrupted {
+        return out;
     }
     if had_quick {
         out.push_str("\nAct on these now. Use send_message to answer and the task tools to track work. If a message already has a quick reply above, do not repeat what was already answered unless you need to correct it or follow up with work.");
@@ -2099,6 +2114,12 @@ impl Supervisor {
         let tx = s.conn().unchecked_transaction()?;
         anyhow::ensure!(crate::control::state(&s,member_id)? != "retired", "Agenten är pensionerad");
         s.set_meta(&crate::control::key(member_id), "active")?;
+        if s.runtime(member_id).status == RunStatus::Error {
+            let held = s.held_inputs(member_id)?;
+            if !held.is_empty() && s.pending_inbox(member_id)?.is_empty() {
+                s.requeue(member_id, &held)?;
+            }
+        }
         {
             let mut inner = self.inner.lock().unwrap();
             inner.wakes.remove(member_id);
@@ -2944,7 +2965,19 @@ impl Supervisor {
         };
         let ids: Vec<String> = inbox.iter().map(|x| x.id.clone()).collect();
         let quick_replies = s.quick_replies_for(&ids);
-        let base_prompt = compose_turn_prompt_with_replies(m, &inbox, &quick_replies);
+        let held = s.held_inputs(&m.id)?;
+        let interrupted = held.iter().any(|id| ids.contains(id));
+        let base_prompt = if interrupted {
+            let prior = turn_context(m, &inbox, &quick_replies, true);
+            format!(
+                "[Interrupted work]\nThe owner requested a retry. The following requests may already \
+                 be partly fulfilled.\n\n{prior}\n\nInspect existing results and continue only confirmed \
+                 missing steps. If uncertain, report what needs checking. Verify the current state \
+                 before continuing. Never repeat an uncertain action."
+            )
+        } else {
+            compose_turn_prompt_with_replies(m, &inbox, &quick_replies)
+        };
         let prompt = match self.inner.lock().unwrap().fresh_handoffs.get(&m.id).cloned() {
             Some(handoff) if !resuming => format!("{handoff}\n\n{base_prompt}"),
             _ => base_prompt,
@@ -3330,7 +3363,8 @@ impl Supervisor {
                     latest_session.as_deref(),
                     &one_line(&why, 160),
                 );
-                let may_repeat = !used_tool && !messaged_user && reply.is_none()
+                let partial = interrupted || used_tool || messaged_user || reply.is_some();
+                let may_repeat = !partial
                     && sup.is_launched(&team_id) && !cancelled.load(Ordering::SeqCst);
                 let safe_retry = may_repeat && prev_retries == 0;
                 // Unsupported model for this account: retry once with the account's default model (omit -m).
@@ -3365,12 +3399,8 @@ impl Supervisor {
                     return;
                 }
                 clear_pid_identity(&st, &member.id);
-                let _ = st.update_runtime(&member.id, |r| {
-                    r.status = RunStatus::Error;
-                    r.pid = None;
-                    r.activity = String::new();
-                    r.last_error = Some(why.clone());
-                });
+                let detail = if partial { format!("{INTERRUPTED}{why}") } else { why.clone() };
+                let recorded = st.fail_turn(&member.id, &ids, &detail, partial);
                 let _ = st.add_log(&team_id, &member.name, LogKind::Error, &why);
                 if !is_chat {
                     match crate::org::record_run_brake_failure(
@@ -3389,9 +3419,8 @@ impl Supervisor {
                         }
                     }
                 }
-                // Put the messages back so nothing is lost; "Försök igen" re-runs them.
-                if let Err(e) = st.requeue(&member.id, &ids) {
-                    eprintln!("Kunde inte återställa inkorgen: {e:#}");
+                if let Err(e) = recorded {
+                    eprintln!("Could not record the failed turn: {e:#}");
                 } else if safe_retry && why == "model overloaded" {
                     if let Err(e) = crate::monitor::mark_overload(&st, &team_id, &member, &ids) {
                         eprintln!("Kunde inte köa omtag: {e:#}");
@@ -3896,6 +3925,10 @@ impl Supervisor {
 /// A provider error in plain Swedish for the owner. The raw text stays in the logs and
 /// in Diagnostik; unknown errors are passed through unchanged.
 pub fn humanize_error(raw: &str) -> String {
+    if let Some(reason) = raw.strip_prefix(INTERRUPTED) {
+        let cause = if is_limit_error(reason) { "Kvoten tog slut." } else { "Arbetet avbröts." };
+        return format!("{cause} Delar kan redan vara utförda. Vid nytt försök kontrollerar Anton läget först.");
+    }
     let l = raw.to_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| l.contains(w));
     if has(&["overloaded", "529", "capacity"]) {

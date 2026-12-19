@@ -1771,6 +1771,45 @@ impl Store {
         })
     }
 
+    /// Uncertain effects stay out of automatic delivery. Only the original
+    /// IDs are needed for an owner-initiated retry, never a copy of the text.
+    pub(crate) fn held_inputs(&self, member: &str) -> Result<Vec<String>> {
+        let raw: Option<String> = self.conn.query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [format!("interrupted:{member}")],
+            |r| r.get(0),
+        ).optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Keep the error and the inbox decision together. A restart either sees
+    /// the pre-work request queued or sees interrupted work in history only.
+    pub(crate) fn fail_turn(
+        &self, member: &str, ids: &[String], error: &str, interrupted: bool,
+    ) -> Result<()> {
+        self.retry_write(|| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                &self.conn, rusqlite::TransactionBehavior::Immediate,
+            )?;
+            if interrupted {
+                self.set_meta(&format!("interrupted:{member}"), &serde_json::to_string(ids)?)?;
+            } else {
+                self.requeue(member, ids)?;
+            }
+            self.update_runtime(member, |r| {
+                r.status = RunStatus::Error;
+                r.pid = None;
+                r.activity.clear();
+                r.last_error = Some(error.to_string());
+            })?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Marks messages as not delivered again (after a failed turn).
     pub fn requeue(&self, member_id: &str, ids: &[String]) -> Result<()> {
         self.retry_write(|| {
@@ -1959,6 +1998,9 @@ impl Store {
                     now
                 ],
             )?;
+            // A fresh user request supersedes a held retry. If this turn
+            // also fails, fail_turn records just this turn's input IDs.
+            tx.execute("DELETE FROM meta WHERE key=?1", [format!("interrupted:{member_id}")])?;
             if let Some(ident) = pid_identity {
                 tx.execute(
                     "INSERT OR REPLACE INTO meta(key,value) VALUES(?1,?2)",
