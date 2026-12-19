@@ -1781,6 +1781,14 @@ impl Store {
                     m.name == to_norm
                 };
                 if gets_it {
+                    // Paused members can resume. Retired members keep their
+                    // history but can never consume another queued message.
+                    if crate::control::state(self, &m.id)? == "retired" {
+                        if to_norm == EVERYONE {
+                            continue;
+                        }
+                        bail!("This team member has retired. Choose another recipient.");
+                    }
                     tx.execute(
                         "INSERT OR IGNORE INTO inbox(message_id, member_id, delivered_at) VALUES(?1,?2,NULL)",
                         params![msg.id, m.id],

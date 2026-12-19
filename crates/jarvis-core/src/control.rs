@@ -249,6 +249,10 @@ fn change(s: &Store, t: &Team, op: &str, name: &str, role: &str) -> Result<Value
             );
             if op == "agent_retire" {
                 ensure!(
+                    s.held_inputs(&m.id)?.is_empty(),
+                    "Resolve the interrupted work before retiring this agent."
+                );
+                ensure!(
                     s.pending_inbox(&m.id)?.is_empty()
                         && !s
                             .tasks(&t.id)?
@@ -321,6 +325,41 @@ pub fn execute(s: &Store, caller: &Member, op: &str, args: &Value) -> Result<Str
             tx.rollback()?;
             org::append_event(s, event("orchestration.denied"))?;
             Err(err)
+        }
+    }
+}
+
+#[test]
+fn managed_developer_retirement_preserves_the_required_coder_but_allows_manual_changes() {
+    for managed in [false, true] {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = Team {
+            id: new_id(),
+            name: "Product".into(),
+            description: String::new(),
+            project_path: String::new(),
+            permission_mode: PermissionMode::Ask,
+            isolate_plugins: true,
+            created_at: now_ms(),
+        };
+        let mut members = crate::templates::coding_members(&store, &team.id).unwrap();
+        if !managed {
+            members.iter_mut().find(|m| m.is_lead).unwrap().prompt.clear();
+        }
+        store.create_team(&team, &members).unwrap();
+        let lead = store.lead(&team.id).unwrap();
+        let dev = store.member_by_name(&team.id, "developer").unwrap().unwrap();
+        let args = json!({"member":"developer"});
+        execute(&store, &lead, "agent_stop", &args).unwrap();
+        let result = execute(&store, &lead, "agent_retire", &args);
+        if managed {
+            assert!(result.is_err(), "managed coding tasks require developer");
+            assert_eq!(state(&store, &dev.id).unwrap(), "stopped_by_lead");
+            execute(&store, &lead, "agent_start", &args).unwrap();
+            assert_eq!(state(&store, &dev.id).unwrap(), "active");
+        } else {
+            result.unwrap();
+            assert_eq!(state(&store, &dev.id).unwrap(), "retired");
         }
     }
 }
