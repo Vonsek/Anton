@@ -940,6 +940,21 @@ fn unrelated_process_with_reused_pid_survives_recover_launch_and_start_turn() {
         "start_turn() must NEVER kill an unrelated process whose PID was reused"
     );
 
+    // Each recover() represents a new startup. Finish the preceding fake
+    // turn before replacing its runtime with a simulated PID from a crash.
+    let finish_turn = || {
+        let until = Instant::now() + Duration::from_secs(10);
+        while sup.is_running(&dev.id) {
+            assert!(Instant::now() < until, "the previous test turn did not finish");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rt = s.runtime(&dev.id);
+        assert!(rt.pid.is_none(), "test turn left its own process behind");
+        assert_eq!(rt.status, RunStatus::Idle, "{:?}", rt.last_error);
+    };
+    finish_turn();
+    assert!(jarvis_core::supervisor::process_alive(bystander_pid));
+
     // 2. A live agent-named process in runtime.pid with NO pid_born record must survive recover,
     // launch, and tick, and recover() must clear the stale busy state instead of keeping it busy.
     let mut other_agent = std::process::Command::new(fake())
@@ -995,6 +1010,9 @@ fn unrelated_process_with_reused_pid_survives_recover_launch_and_start_turn() {
         "tick() must NOT kill an agent-named process with no pid_born record"
     );
 
+    finish_turn();
+    assert!(jarvis_core::supervisor::process_alive(other_pid));
+
     // 3. Creation-time mismatch with a stored pid:born:stem record must also spare the process.
     s.set_meta(&format!("pid_born:{}", dev.id), &format!("{other_pid}:1:jarvis-fake-agent")).unwrap();
     assert!(
@@ -1011,6 +1029,10 @@ fn unrelated_process_with_reused_pid_survives_recover_launch_and_start_turn() {
         jarvis_core::supervisor::process_alive(other_pid),
         "recover() must NOT kill an agent process whose creation time does not match"
     );
+
+    assert_eq!(s.runtime(&dev.id).status, RunStatus::Offline);
+    assert_eq!(s.runtime(&dev.id).pid, None);
+    assert!(jarvis_core::supervisor::process_alive(bystander_pid));
 
     // Clean up both test helper processes.
     let _ = bystander.kill();
