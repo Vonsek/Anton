@@ -21,6 +21,8 @@ actor FixtureHost: HostTransport {
     func projectResponds(with status: Int) { projectStatus = status }
     private var dropNext = false
     func loseNextAnswer() { dropNext = true }
+    private var quotedUpload = false
+    func includeQuotedUpload() { quotedUpload = true }
     private var echoUpload = false
     func includeUploadedMessage() { echoUpload = true }
     private var historyResponse = ""
@@ -51,6 +53,10 @@ actor FixtureHost: HostTransport {
             if projectStatus != 200 { return (projectStatus, Data()) }
             if interruptStatus != nil {
                 json = #"{"id":"p","name":"Atlas","launched":true,"members":[{"id":"first","status":"working"},{"id":"idle","status":"idle"},{"id":"second","status":"working"}]}"#
+                break
+            }
+            if quotedUpload {
+                json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66},{"id":"quoted1","from":"user","to":"lead","text":"> Ready\nBifogad fil: uploads/p/note.txt","at":77}]}"#
                 break
             }
             if echoUpload {
@@ -214,6 +220,30 @@ final class WorkspaceTests: XCTestCase {
         await model.refresh()
         XCTAssertEqual(model.lines.filter(\.isMine).map(\.messageID), ["upload1"])
         XCTAssertTrue(model.state.pending[.team("p"), default: []].isEmpty)
+    }
+
+    @MainActor
+    func testQuotedAttachmentWithoutTypedBodyMatchesWindowsEcho() async throws {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("Fixture".utf8).write(to: file)
+        addTeardownBlock { try FileManager.default.removeItem(at: file) }
+        model.draft.reply = try XCTUnwrap(model.lines.last)
+        model.draft.file = file
+        XCTAssertTrue(model.canSend)
+        await model.send()
+        XCTAssertNil(model.alert)
+        XCTAssertEqual(model.lines.filter(\.isPending).count, 1)
+        await host.includeQuotedUpload()
+        await model.refresh()
+        XCTAssertEqual(model.lines.filter(\.isMine).map(\.messageID), ["quoted1"])
+        XCTAssertTrue(model.state.pending[.team("p"), default: []].isEmpty)
+        let requests = await host.requests
+        XCTAssertEqual(requests.filter { $0.url?.path == "/api/upload" }.count, 1)
+        XCTAssertEqual(requests.filter { $0.url?.path == "/api/say" }.count, 1)
     }
 
     @MainActor
