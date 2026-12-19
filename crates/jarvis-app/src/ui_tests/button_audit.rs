@@ -308,3 +308,74 @@ fn holding_approve_on_home_decides_only_one_request() {
 fn holding_deny_on_the_banner_decides_only_one_request() {
     hold_decision_key(true, egui::Key::Backspace, PermissionState::Denied);
 }
+
+/// The harness records viewport and platform commands. No OS clipboard is involved.
+#[test]
+fn desktop_text_menus_round_trip_synthetic_clipboard_across_editors() {
+    use egui::accesskit::Role;
+    fn round_trip(
+        h: &mut Harness<'static, JarvisApp>,
+        role: Role,
+        index: usize,
+        name: &'static str,
+        missing: &mut Vec<&'static str>,
+    ) {
+        h.get_all_by_role(role).nth(index).unwrap_or_else(|| panic!("missing editor: {name}")).click_secondary();
+        settle(h);
+        if h.query_by_label("Klistra in").is_none() {
+            missing.push(name);
+            return;
+        }
+        for item in ["Klipp ut", "Kopiera", "Markera allt"] {
+            assert!(h.query_by_label(item).is_some(), "{name}: missing {item}");
+        }
+        h.get_by_label("Klistra in").click();
+        h.step();
+        assert!(
+            h.output().viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))),
+            "{name}: did not request paste"
+        );
+        let text = format!("Räksmörgås ☕ {name}");
+        h.input_mut().events.push(egui::Event::Paste(text.clone()));
+        settle(h);
+        assert_eq!(h.get_all_by_role(role).nth(index).unwrap().value().as_deref(), Some(text.as_str()), "{name}: paste missed the target");
+        h.get_all_by_role(role).nth(index).unwrap().click_secondary();
+        settle(h);
+        h.get_by_label("Markera allt").click();
+        settle(h);
+        for action in ["Kopiera", "Klipp ut"] {
+            h.get_all_by_role(role).nth(index).unwrap().click_secondary();
+            settle(h);
+            h.get_by_label(action).click();
+            h.step();
+            assert!(
+                h.output().platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == &text)),
+                "{name}: {action} lost the selection"
+            );
+            settle(h);
+            let current = h.get_all_by_role(role).nth(index).unwrap().value().unwrap_or_default();
+            assert_eq!(current, if action == "Kopiera" { text.as_str() } else { "" }, "{name}: {action} changed the wrong text");
+        }
+    }
+
+    let env = seed();
+    let mut h = harness(&env);
+    let mut missing = Vec::new();
+    settle(&mut h);
+    round_trip(&mut h, Role::MultilineTextInput, 0, "composer", &mut missing);
+    round_trip(&mut h, Role::TextInput, 0, "search", &mut missing);
+
+    h.set_size(egui::vec2(1500.0, 2200.0));
+    h.state_mut().go(Route::Settings(SettingsTab::General));
+    settle(&mut h);
+    round_trip(&mut h, Role::MultilineTextInput, 0, "house rules", &mut missing);
+
+    h.state_mut().go(Route::Settings(SettingsTab::Usage));
+    settle(&mut h);
+    h.get_by_label("Projektverktyg").click();
+    settle(&mut h);
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 2);
+    round_trip(&mut h, Role::MultilineTextInput, 0, "project memory", &mut missing);
+    round_trip(&mut h, Role::MultilineTextInput, 1, "night shift", &mut missing);
+    assert!(missing.is_empty(), "editors without a paste menu: {missing:?}");
+}
