@@ -422,3 +422,121 @@ fn goal_watch_accepts_only_runner_pass_and_queues_one_turn_atomically() {
         "opt-in must not transfer to a replacement plan"
     );
 }
+
+#[test]
+fn goal_watch_requires_the_selected_service_before_reopening() {
+    let mut store = Store::open_in_memory().unwrap();
+    let (team, task) = seed(&mut store, "Atlas");
+    let mut lead = store.lead(&team.id).unwrap();
+    lead.prompt = crate::templates::NEON_GATE.into();
+    lead.provider = Provider::Antigravity;
+    store.update_member(&lead).unwrap();
+    let mut reviewer = watcher(&store, &team, "reviewer");
+    reviewer.provider = Provider::Codex;
+    store.update_member(&reviewer).unwrap();
+    let fallback = watcher(&store, &team, "QA");
+    execute(&store, "set_roadmap", &plan(&team, &task)).unwrap();
+    watch::set(&store, &team.name, true).unwrap();
+    store.set_task_status(&task.id, TaskStatus::Done).unwrap();
+    let tick = || watch::check(&store, std::slice::from_ref(&team.id)).unwrap();
+
+    assert_eq!(tick(), 0, "another provider cannot review this goal");
+    assert_eq!(store.task(&task.id).unwrap().status, TaskStatus::Done);
+    assert!(store.comments(&task.id).unwrap().is_empty());
+    assert!(store.pending_inbox(&reviewer.id).unwrap().is_empty());
+    assert!(store.pending_inbox(&fallback.id).unwrap().is_empty());
+
+    reviewer.provider = lead.provider;
+    store.update_member(&reviewer).unwrap();
+    assert_eq!(tick(), 1, "the failed check must not consume the watch");
+    assert_eq!(store.task(&task.id).unwrap().status, TaskStatus::Review);
+    assert_eq!(store.pending_inbox(&reviewer.id).unwrap().len(), 1);
+    assert!(store.pending_inbox(&fallback.id).unwrap().is_empty());
+    assert_eq!(tick(), 0);
+}
+
+#[test]
+fn goal_active_checkout_matches_the_worker_receiving_the_milestone() {
+    let mut store = Store::open_in_memory().unwrap();
+    let (team, task) = seed(&mut store, "Atlas");
+    let worker = Member::new(&team.id, "helper", false);
+    store.add_member(&worker).unwrap();
+    execute(&store, "set_roadmap", &plan(&team, &task)).unwrap();
+    let owner = || {
+        let map = read(&store, &team.id).unwrap().unwrap();
+        map.milestones[0].tasks[0].owner.clone()
+    };
+    assert_eq!(owner().as_deref(), Some("dev"));
+    store.claim_task(&task.id, &worker.name, 60_000).unwrap();
+    assert!(tree::worker_line(&store, &team.id, "dev").unwrap().is_none());
+    assert!(tree::worker_line(&store, &team.id, &worker.name).unwrap().is_some());
+    assert_eq!(owner().as_deref(), Some("helper"));
+    assert!(store.release_task_checkout(&task.id, &worker.name).unwrap());
+    assert_eq!(owner().as_deref(), Some("dev"));
+}
+
+#[test]
+fn goal_replacement_rejects_reused_numbers_with_a_stale_identity() {
+    let mut store = Store::open_in_memory().unwrap();
+    let (team, original) = seed(&mut store, "Atlas");
+    let mut request = plan(&team, &original);
+    request["milestones"][0]["tasks"][0]["id"] = json!(original.id);
+    execute(&store, "set_roadmap", &request).unwrap();
+    store.delete_task(&original.id).unwrap();
+    let other = store.create_task(&team.id, "Replacement", "", None, "lead").unwrap();
+    assert_eq!(other.number, original.number);
+    store.set_task_status(&other.id, TaskStatus::Done).unwrap();
+
+    assert!(
+        execute(&store, "set_roadmap", &request).is_err(),
+        "a delayed write must not substitute another task with the same number"
+    );
+    let view = read(&store, &team.id).unwrap().unwrap();
+    assert_eq!((view.done, view.total), (0, 1));
+    assert_eq!(view.milestones[0].tasks[0].status, "missing");
+    assert!(primary_goal(&store, &other).is_none());
+    request["milestones"][0]["tasks"][0]["id"] = json!(other.id);
+    let response: Value = serde_json::from_str(&execute(&store, "set_roadmap", &request).unwrap()).unwrap();
+    assert_eq!(response["done"], 1);
+    assert_eq!(response["milestones"][0]["tasks"][0]["id"], other.id);
+}
+
+#[test]
+fn goal_replacement_rechecks_a_pause_committed_while_waiting_for_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("goals.db");
+    let mut store = Store::open(&db).unwrap();
+    let (team, task) = seed(&mut store, "Atlas");
+    let mut change = plan(&team, &task);
+    execute(&store, "set_roadmap", &change).unwrap();
+    watch::set(&store, &team.name, true).unwrap();
+    change["title"] = json!("Replacement");
+
+    // While the owner holds the WAL writer, another connection still sees
+    // automation enabled. That old read cannot authorize a later write.
+    let writer = Store::open(&db).unwrap();
+    let (reserved, wait) = std::sync::mpsc::channel();
+    let pause = std::thread::spawn(move || {
+        let tx = rusqlite::Transaction::new_unchecked(
+            writer.conn(),
+            rusqlite::TransactionBehavior::Immediate,
+        ).unwrap();
+        crate::monitor::set_anton_paused(&writer, true).unwrap();
+        reserved.send(()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        tx.commit().unwrap();
+    });
+    wait.recv().unwrap();
+    let result = execute(&store, "set_roadmap", &change);
+    pause.join().unwrap();
+
+    assert!(crate::monitor::anton_paused(&store).unwrap());
+    assert!(result.is_err(), "a delayed write replaced the owner's watched goal");
+    assert_eq!(read(&store, &team.id).unwrap().unwrap().title, "Ship Atlas");
+    let watches: i64 = store.conn()
+        .query_row("SELECT COUNT(*) FROM org_goal_watch", [], |row| row.get(0)).unwrap();
+    assert_eq!(watches, 1);
+    crate::monitor::set_anton_paused(&store, false).unwrap();
+    execute(&store, "set_roadmap", &change).unwrap();
+    assert_eq!(read(&store, &team.id).unwrap().unwrap().title, "Replacement");
+}
