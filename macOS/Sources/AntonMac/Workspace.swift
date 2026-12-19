@@ -170,7 +170,9 @@ final class Workspace: ObservableObject {
         do {
             let snapshot = try await service.snapshot()
             guard poll == request, !Task.isCancelled else { return }
-            _ = reduce(.stateLoaded(snapshot, at: now))
+            // The project and its dashboard are one poll. A reachable dashboard
+            // must not erase the failure counter of an unavailable project.
+            var project: TeamDetail?
             if let id = chat.teamID {
                 guard snapshot.team(id) != nil else {
                     alert = "The project is no longer available."
@@ -180,8 +182,10 @@ final class Workspace: ObservableObject {
                 let detail = try await service.decode(TeamDetail.self, service.api.team(id))
                 guard poll == request, !Task.isCancelled else { return }
                 guard detail.id == id else { throw JarvisError.decoding }
-                _ = reduce(.detailLoaded(detail, at: now))
+                project = detail
             }
+            _ = reduce(.stateLoaded(snapshot, at: now))
+            if let project { _ = reduce(.detailLoaded(project, at: now)) }
         } catch {
             guard poll == request, !Task.isCancelled else { return }
             let problem = error as? JarvisError ?? .offline("")
