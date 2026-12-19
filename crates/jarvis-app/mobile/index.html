@@ -316,12 +316,27 @@ function ago(ms) {
 }
 function toast(t, err) { const e = $('#toast'); e.textContent = t; e.className = 'show' + (err ? ' err' : ''); clearTimeout(e._t); e._t = setTimeout(() => e.className = '', 2600); }
 
+async function readReply(response) {
+  let payload;
+  try { payload = await response.json(); }
+  catch {
+    throw new Error(response.ok ? word('The server returned an unexpected response.') : word('Error') + ' ' + response.status);
+  }
+  if (!response.ok) throw new Error(payload?.error || (word('Error') + ' ' + response.status));
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error(word('The server returned an unexpected response.'));
+  }
+  return payload;
+}
+
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {headers:{'X-Jarvis-Key':KEY}} :
     {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type': body instanceof Blob ? 'audio/wav' : 'application/json'}, body: body instanceof Blob ? body : JSON.stringify(body)});
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || (word('Error') + ' ' + r.status));
-  return j;
+  const result = await readReply(r);
+  if (body !== undefined && (body instanceof Blob ? typeof result.text !== 'string' : result.ok !== true)) {
+    throw new Error(result.error || word('The server returned an unexpected response.'));
+  }
+  return result;
 }
 async function act(what, body, okText) {
   try { await api('/api/' + what, body); if (okText !== false) toast(okText || word('Done')); await poll(); }
@@ -842,8 +857,10 @@ $('#filepick').onchange = async e => {
     try {
       toast(word('Attach file') + ' · ' + f.name + '…');
       const r = await fetch('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f});
-      const j = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(j.error || (word('Error') + ' ' + r.status));
+      const j = await readReply(r);
+      if (j.ok !== true || typeof j.path !== 'string' || !j.path.trim()) {
+        throw new Error(j.error || word('The server returned an unexpected response.'));
+      }
       (attached[box] = attached[box] || []).push({path: j.path, name: j.name || f.name});
       toast(word('Done') + ' · ' + (j.name || f.name)); render();
     } catch (err) { toast(err.message, true); }

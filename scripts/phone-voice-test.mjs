@@ -60,6 +60,7 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
 
   const sent = [];
   const requests = [];
+  const replies = new Map();
   let voicePending = [];
   const state = {
     jarvis: [], needs: [], feed: [], jarvis_team: 'jarvis', now: 1,
@@ -72,6 +73,11 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
   const fetchMock = (url, opts = {}) => {
     const u = String(url);
     requests.push({ url: u, opts });
+    if (replies.has(u)) {
+      const json = replies.get(u);
+      replies.delete(u);
+      return Promise.resolve({ok:true, status:200, json});
+    }
     if (u.startsWith('/api/voice')) {
       return new Promise(resolve => {
         voicePending.push((payload, ok = true) => resolve({ ok, json: async () => payload }));
@@ -117,6 +123,7 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
   vm.runInContext(script + exportTail, sandbox);
   return {
     doc, phone: sandbox.__phone, sent, requests, teamRequests, stateRequests, state, media, tracks, speech, utterances,
+    replyOnce(url, json) { replies.set(url, json); },
     tap(dataset) { for (const listener of listeners.click) listener({ target: { closest: () => ({dataset}) } }); },
     get proc() { return proc; },
     voicePending,
@@ -464,5 +471,33 @@ for (const reduced of [false, true]) {
   await settle();
   const chat = doc.querySelector('#main').innerHTML;
   assert.ok(chat.includes('New revision') && !chat.includes('Old revision'), 'chat moved backwards');
+}
+// A failed write must never look sent just because a proxy returned HTTP 200.
+for (const json of [async () => { throw new SyntaxError('HTML'); },
+                    async () => ({ok:false}), async () => ({}), async () => null]) {
+  const env = makeEnv();
+  await settle();
+  const {phone, doc} = env;
+  await phone.openChat('jarvis');
+  phone.drafts.jarvis = 'Keep draft';
+  phone.attached.jarvis = [{name:'Note',path:'stored/note'}];
+  env.replyOnce('/api/say', json);
+  await phone.send('jarvis', 'Keep draft');
+  assert.equal(phone.drafts.jarvis, 'Keep draft', 'unconfirmed send cleared a draft');
+  assert.equal(phone.attached.jarvis[0].name, 'Note', 'unconfirmed send lost a file');
+  assert.ok(doc.querySelector('#toast').className.includes('err'));
+  assert.equal(env.requests.filter(x => x.url === '/api/say').length, 1, 'never retry a writing action');
+  phone.select({id:'mine',from:'user',text:'My original'});
+  phone.drafts.jarvis = 'My revision';
+  env.replyOnce('/api/edit', json);
+  await phone.send('jarvis', 'My revision');
+  assert.equal(phone.drafts.jarvis, 'My revision', 'unconfirmed edit discarded changes');
+  env.tap({a:'cancel-msg',box:'jarvis'});
+  assert.equal(phone.drafts.jarvis, 'Keep draft');
+  env.tap({a:'attach',box:'jarvis'});
+  env.replyOnce('/api/upload?team=jarvis&name=bad.txt', json);
+  await doc.querySelector('#filepick').onchange({target:{files:[{name:'bad.txt'}]}});
+  assert.equal(phone.attached.jarvis.length, 1, 'invalid upload was attached');
+  assert.ok(doc.querySelector('#toast').className.includes('err'));
 }
 console.log('phone conversation and navigation checks passed');
