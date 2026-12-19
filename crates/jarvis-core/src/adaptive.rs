@@ -67,6 +67,7 @@ pub fn switch(s: &Store, team: &str, p: Provider) -> Result<()> {
     // The old service's report must not count as approval by the new reviewer.
     for t in s.tasks(team)?.iter().filter(|t| t.status == TaskStatus::Review) {
         s.add_comment(&t.id,"[review]","Ny granskning krävs efter tjänstebyte.")?;
+        crate::review_proof::reviewer_changed(s, t)?;
         let reviewer = s.member_by_name(team,"reviewer")?.ok_or_else(|| anyhow::anyhow!("Granskare saknas."))?;
         let id = crate::model::new_id();
         tx.execute("INSERT INTO messages(id,team_id,sender,recipient,text,created_at) VALUES(?1,?2,'lead','reviewer',?3,?4)",

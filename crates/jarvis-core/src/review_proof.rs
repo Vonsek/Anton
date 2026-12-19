@@ -17,6 +17,27 @@ fn key(id: &str) -> String {
     format!("review:cargo:{id}")
 }
 
+fn retire_results(s: &Store, task: &Task) -> Result<()> {
+    s.conn().execute(
+        "INSERT OR IGNORE INTO org_retired_tests(result_id)
+         SELECT id FROM org_verified_results WHERE team_id=?1 AND task_id=?2
+         AND kind='test' AND origin='runner'",
+        rusqlite::params![task.team_id, task.id],
+    )?;
+    Ok(())
+}
+
+/// A new reviewer must start from a clean round even when the task itself
+/// hasn't changed. The previous evidence stays available for auditing.
+pub(crate) fn reviewer_changed(s: &Store, task: &Task) -> Result<()> {
+    retire_results(s, task)?;
+    s.conn().execute(
+        "UPDATE meta SET value='pending' WHERE key=?1",
+        [key(&task.id)],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn begin(s: &Store, task: &Task) -> Result<()> {
     let source = PathBuf::from(s.team(&task.team_id)?.project_path);
     if !source.as_os_str().is_empty() && source.join("Cargo.toml").try_exists()? {
@@ -80,12 +101,7 @@ pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result
             if managed && round.is_none() {
                 continue;
             }
-            tx.execute(
-                "INSERT OR IGNORE INTO org_retired_tests(result_id)
-                 SELECT id FROM org_verified_results WHERE team_id=?1 AND task_id=?2
-                 AND kind='test' AND origin='runner'",
-                rusqlite::params![team, task.id],
-            )?;
+            retire_results(s, &task)?;
             s.set_meta(&key(&task.id), &attempt)?;
             pending.push((task, round));
         }

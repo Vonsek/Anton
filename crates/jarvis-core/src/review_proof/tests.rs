@@ -118,6 +118,26 @@ impl Fixture {
 }
 
 #[test]
+fn changing_review_service_retires_test_evidence_until_the_new_round_passes() {
+    let f = Fixture::new();
+    let latest = || latest_runner_test(&f.store, &f.team.id, Some(&f.task.id)).unwrap();
+    f.run("first-service").unwrap();
+    assert_eq!(latest().unwrap().commit_sha, f.head);
+    let first = marker(&f.store, &f.task.id).unwrap();
+    crate::adaptive::switch(&f.store, &f.team.id, Provider::Codex).unwrap();
+    let second = marker(&f.store, &f.task.id).unwrap();
+    assert_ne!(first, second);
+    assert!(latest().is_none(), "the previous reviewer still shows as tested");
+    assert_eq!(f.store.get_meta(&key(&f.task.id)).as_deref(), Some("pending"));
+    assert!(f.approval().is_err(), "the replacement reviewer needs a new run");
+    f.run("new-service").unwrap();
+    crate::adaptive::switch(&f.store, &f.team.id, Provider::Codex).unwrap();
+    assert_eq!(marker(&f.store, &f.task.id).unwrap(), second);
+    assert_eq!(latest().unwrap().commit_sha, f.head);
+    f.approval().unwrap();
+}
+
+#[test]
 fn cargo_evidence_tracks_only_the_reviewed_git_task_and_its_latest_verdict() {
     let f = Fixture::new();
     let mut other = f
