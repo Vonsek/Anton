@@ -78,6 +78,7 @@ pub(crate) fn require(s: &Store, t: &Task, candidate: Option<&str>) -> Result<()
     Ok(())
 }
 
+pub mod automatic;
 mod revision;
 
 pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result<PathBuf> {

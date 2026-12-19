@@ -222,6 +222,9 @@ fn tools_for(ctx: &McpContext, store: &Store) -> Value {
     if let Some(tools) = list.as_array_mut() {
         if let Ok(caller) = verified_member(store, &ctx.team_id, &ctx.member) {
             tools.extend(crate::control::schemas(ctx.team_id == crate::assistant::ID, caller.is_lead));
+            if crate::review_proof::automatic::selected(store, &caller).unwrap_or(false) {
+                tools.push(crate::review_proof::automatic::schema());
+            }
         }
     }
     list
@@ -273,6 +276,7 @@ where
         };
         match name {
             "request_capability" if direct => crate::capability::request(store, args),
+            "request_review_tests" if !direct => crate::review_proof::automatic::request(store, &caller, args),
             "open_destination" if direct => crate::destinations::open(store, &str_arg("target").unwrap_or_default()),
             "service_status" if direct => crate::service_status::status(store, &str_arg("service").unwrap_or_default()),
             "send_message" => {
@@ -1354,7 +1358,7 @@ mod tests {
         assert_eq!(review["isError"], false, "{review}");
         let tool = "request_review_tests";
         let args = json!({"number":task.number});
-        let offered = |ctx, s| tools_for(ctx, s).as_array().unwrap().iter().any(|t| t["name"] == tool);
+        let offered = |ctx: &McpContext, s: &Store| tools_for(ctx, s).as_array().unwrap().iter().any(|t| t["name"] == tool);
         assert!(!offered(&ctx, &store));
         ctx.member = reviewer.name.clone();
         assert!(offered(&ctx, &store), "reviewer has no way to request a test run");
