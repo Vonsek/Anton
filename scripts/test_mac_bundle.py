@@ -27,6 +27,7 @@ class MacArchiveTests(unittest.TestCase):
             "_CodeSignature/CodeResources": b"signature",
             "Resources/Anton.icns": b"icon",
             "Resources/glod-poster.png": b"image",
+            "Resources/glod.png": b"strip",
             "Resources/InstrumentSerif.ttf": b"font",
             "Resources/instrumentserif-OFL.txt": b"license",
             "Resources/translations.json": b'{"en": {}}',
