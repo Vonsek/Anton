@@ -17,6 +17,15 @@ fn main() {
     let resumed = args.iter().any(|a| a == "--resume" || a == "resume");
     let mut prompt = String::new();
     let _ = std::io::stdin().read_to_string(&mut prompt);
+    if model == "receipt" && prompt.contains("dispatch the fixture") {
+        use std::io::Write;
+        let mut receipt = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("fixture-receipts")
+            .unwrap();
+        writeln!(receipt, "ran").unwrap();
+    }
     let last = prompt
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with("Act on") && !l.starts_with('['))

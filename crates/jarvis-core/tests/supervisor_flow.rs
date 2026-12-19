@@ -1740,6 +1740,40 @@ fn open_circuit_breaker_does_not_pause_worker_and_runs_probe_after_backoff() {
 }
 
 #[test]
+fn rejected_delivery_never_releases_the_prompt_to_the_worker() {
+    let env = setup("echo", &[("dev", "receipt")]);
+    let mut store = Store::open(&env.db).unwrap();
+    let worker = store.member_by_name(&env.team, "dev").unwrap().unwrap();
+    let receipts = env._dir.path().join("project/fixture-receipts");
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    store.send_message(&env.team, "lead", "dev", "dispatch the fixture").unwrap();
+    // Give the real child time to consume a premature prompt before the
+    // database rejects delivery. No provider, network or owner data is used.
+    let writer = rusqlite::Connection::open(&env.db).unwrap();
+    writer.execute_batch(
+        "CREATE TRIGGER reject_delivery BEFORE UPDATE OF delivered_at ON inbox
+         WHEN NEW.delivered_at IS NOT NULL BEGIN
+            WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1500000)
+            SELECT sum(i) FROM n;
+            SELECT RAISE(ABORT, 'fixture delivery rejected');
+         END;"
+    ).unwrap();
+    env.sup.tick().unwrap();
+    let failure = store.runtime(&worker.id);
+    assert_eq!(failure.status, RunStatus::Error);
+    assert!(failure.last_error.unwrap().contains("fixture delivery rejected"));
+    assert_eq!(store.pending_inbox(&worker.id).unwrap().len(), 1);
+    assert!(!receipts.exists(), "a rolled-back delivery reached the child");
+    writer.execute_batch("DROP TRIGGER reject_delivery").unwrap();
+    env.sup.resume(&worker.id).unwrap();
+    wait_for(&env, "one committed worker action", |s| {
+        receipts.exists() && !env.sup.is_running(&worker.id)
+            && s.pending_inbox(&worker.id).unwrap().is_empty()
+    });
+    assert_eq!(std::fs::read_to_string(&receipts).unwrap(), "ran\n");
+}
+
+#[test]
 fn managed_retry_waits_for_budget_then_verifies_one_real_turn() {
     use jarvis_core::org::{self, OrgBudget, RunLedgerStatus};
     let env = setup("echo", &[("dev", "overload-once")]);
