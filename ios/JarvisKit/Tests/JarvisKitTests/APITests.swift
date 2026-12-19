@@ -91,6 +91,25 @@ final class APITests: XCTestCase {
         XCTAssertEqual(b["to"] as? String, "lead")
     }
 
+    func testProjectRetryIdentifiesTheDisplayedFailure() throws {
+        for version: Int64 in [1776000000123, 1776000000138] {
+            let json = #"{"id":"worker","status":"error","at":\#(version)}"#
+            let member = try JarvisJSON.decoder.decode(MemberInfo.self, from: Data(json.utf8))
+            let request = api.retry(member: member)
+            XCTAssertEqual(request.url?.path, "/api/retry")
+            XCTAssertEqual(try body(request)["member"] as? String, "worker")
+            XCTAssertEqual(try body(request)["at"] as? Int64, version)
+        }
+    }
+
+    func testProjectRetryOnAnOlderHostOmitsUnknownTime() throws {
+        let json = #"{"id":"worker","status":"error"}"#
+        let member = try JarvisJSON.decoder.decode(MemberInfo.self, from: Data(json.utf8))
+        let request = api.retry(member: member)
+        XCTAssertEqual(try body(request)["member"] as? String, "worker")
+        XCTAssertNil(try body(request)["at"])
+    }
+
     func testActions() throws {
         let d = api.decide(permission: "p1", allow: false)
         XCTAssertEqual(d.url?.path, "/api/decide")
