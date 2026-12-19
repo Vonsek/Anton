@@ -46,7 +46,10 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
   let proc = null;
   class FakeAudioContext {
     constructor() { this.sampleRate = 16000; this.destination = {}; }
-    createMediaStreamSource() { return { connect() {} }; }
+    createMediaStreamSource() {
+      if (media.failSetup) throw new Error('simulated unavailable audio graph');
+      return { connect() {} };
+    }
     createScriptProcessor() {
       proc = { connect() {}, disconnect() {}, onaudioprocess: null };
       return proc;
@@ -56,7 +59,10 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
   const tracks = [];
   const media = { getUserMedia: null };
   const navigator = { language: 'sv-SE', mediaDevices: { getUserMedia: (...a) => media.getUserMedia(...a) } };
-  const window = { speechSynthesis: speech, AudioContext: FakeAudioContext, webkitAudioContext: FakeAudioContext };
+  const window = {
+    speechSynthesis: speech, AudioContext: FakeAudioContext, webkitAudioContext: FakeAudioContext,
+    addEventListener: (name, fn) => { (listeners[name] ||= []).push(fn); },
+  };
 
   const sent = [];
   const requests = [];
@@ -114,7 +120,7 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   const exportTail = `\n;globalThis.__phone = {
-    get conv(){return conv}, get convGen(){return convGen}, get convOn(){return convOn}, set convOn(v){convOn=v},
+    bindMic, get rec(){return rec}, get conv(){return conv}, get convGen(){return convGen}, get convOn(){return convOn}, set convOn(v){convOn=v},
     get view(){return view}, set view(v){view=v}, get teamId(){return teamId}, set teamId(v){teamId=v},
     get drafts(){return drafts}, get attached(){return attached}, get convStarting(){return convStarting},
     searchList(q, state) { searchQ = q; S = state; return renderList(); },
@@ -125,6 +131,8 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
     doc, phone: sandbox.__phone, sent, requests, teamRequests, stateRequests, state, media, tracks, speech, utterances,
     replyOnce(url, json) { replies.set(url, json); },
     tap(dataset) { for (const listener of listeners.click) listener({ target: { closest: () => ({dataset}) } }); },
+    hide() { doc.hidden = true; for (const fn of listeners.visibilitychange) fn(); },
+    pagehide() { for (const fn of listeners.pagehide || []) fn(); },
     get proc() { return proc; },
     voicePending,
     resolveVoice(payload, ok = true) { const f = voicePending.shift(); assert(f, 'expected a pending /api/voice request'); f(payload, ok); },
@@ -593,4 +601,101 @@ for (const json of [async () => { throw new SyntaxError('HTML'); },
   await phone.poll();
   assert.equal(doc.querySelector('#dot').className, 'dot ok');
 }
+// Press-to-talk owns one pointer, one permission request and one destination.
+function holdButton(env) {
+  const button = el();
+  button.dataset.box = env.phone.teamId || 'jarvis';
+  env.phone.bindMic(button);
+  const event = { pointerId: 7, preventDefault() {} };
+  return { button, event };
+}
+
+async function testHoldMicrophone() {
+  const failures = [];
+  async function check(name, run) {
+    try { await run(); }
+    catch (error) { failures.push(name + ': ' + error.message); }
+  }
+  for (const end of ['release', 'cancel', 'navigate', 'hidden', 'pagehide']) {
+    await check('late permission after ' + end, async () => {
+      const env = makeEnv();
+      await env.phone.openChat('A');
+      let grant;
+      env.media.getUserMedia = () => new Promise(resolve => { grant = resolve; });
+      const {button, event} = holdButton(env);
+      const start = button.onpointerdown(event);
+      if (end === 'release') await button.onpointerup(event);
+      if (end === 'cancel') await button.onpointercancel(event);
+      if (end === 'navigate') await env.phone.openChat('B');
+      if (end === 'hidden') env.hide();
+      if (end === 'pagehide') env.pagehide();
+      grant(env.makeStream());
+      await start;
+      assert.equal(env.tracks[0].stopped, true, 'microphone left open');
+      assert.equal(env.proc, null);
+      assert.equal(env.voicePending.length, 0);
+    });
+  }
+  for (const end of ['cancel', 'leave', 'navigate', 'goal', 'graph', 'hidden', 'pagehide', 'send', 'transcribing']) {
+    await check('recording ' + end, async () => {
+      const env = makeEnv();
+      await env.phone.openChat('A');
+      env.media.getUserMedia = async () => env.makeStream();
+      const {button, event} = holdButton(env);
+      await button.onpointerdown(event);
+      assert.ok(env.phone.rec);
+      env.phone.rec.t0 -= 750;
+      feedChunk(env, .6, .1);
+      if (end === 'cancel') button.onpointercancel(event);
+      if (end === 'leave') button.onpointerleave(event);
+      if (end === 'goal' || end === 'graph') env.tap({a:end});
+      if (end === 'navigate') await env.phone.openChat('B');
+      if (end === 'hidden') env.hide();
+      if (end === 'pagehide') env.pagehide();
+      if (end === 'send' || end === 'transcribing') {
+        button.onpointerup({...event, pointerId:9});
+        assert.equal(env.tracks[0].stopped, false, 'unrelated finger ended recording');
+        const result = button.onpointerup(event);
+        await settle();
+        assert.equal(env.voicePending.length, 1);
+        if (end === 'transcribing') await env.phone.openChat('B');
+        env.resolveVoice({text:'message'});
+        await result;
+      }
+      assert.equal(env.tracks[0].stopped, true, 'microphone left open');
+      assert.equal(env.phone.rec, null);
+      assert.equal(env.voicePending.length, 0);
+      assert.equal(env.sent.length, end === 'send' ? 1 : 0);
+      if (end === 'send') assert.equal(env.sent[0].body.team, 'A');
+    });
+  }
+  for (const mode of ['press', 'conversation']) {
+    await check('audio setup error in ' + mode, async () => {
+      const env = makeEnv();
+      await env.phone.openChat('A');
+      env.media.getUserMedia = async () => env.makeStream();
+      env.media.failSetup = true;
+      if (mode === 'press') {
+        const {button, event} = holdButton(env);
+        await button.onpointerdown(event);
+      } else {
+        env.phone.convOn = true;
+        await env.phone.startConv();
+      }
+      assert.equal(env.tracks[0].stopped, true, 'microphone left open on setup failure');
+      assert.equal(env.phone.rec, null);
+      assert.equal(env.phone.conv, null);
+    });
+  }
+  await check('page hidden in conversation', async () => {
+    const env = await newConversation();
+    env.hide();
+    assert.equal(env.tracks[0].stopped, true, 'continuous mic left open');
+    assert.equal(env.phone.convOn, false);
+    assert.equal(env.phone.conv, null);
+  });
+  assert.deepEqual(failures, []);
+}
+await testHoldMicrophone();
+
 console.log('phone conversation and navigation checks passed');

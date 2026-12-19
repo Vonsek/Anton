@@ -392,17 +392,19 @@ $('#language').onchange = e => {
   render();
 };
 async function startConv() {
-  if (conv) return;
+  if (conv || convStarting) return;
+  cancelPress();
   if (!navigator.mediaDevices?.getUserMedia) { toast(word('Microphone access needs the Tailscale HTTPS link.'), true); convOn = false; setConvBtn(); return; }
   // Guard pending getUserMedia: a stop or navigation while the permission prompt is open
   // bumps convGen, so the late stream is closed instead of starting a stale session.
   const token = ++convGen;
   convStarting = token;
+  const audio = {};
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
+    const stream = audio.stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true}});
     if (token !== convGen || !convOn || conv) { stream.getTracks().forEach(t => t.stop()); return; }
-    const ac = new (window.AudioContext || window.webkitAudioContext)();
-    const src = ac.createMediaStreamSource(stream); const proc = ac.createScriptProcessor(2048, 1, 1);
+    const ac = audio.ac = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ac.createMediaStreamSource(stream); const proc = audio.proc = ac.createScriptProcessor(2048, 1, 1);
     const c = {stream, ac, proc, rate: ac.sampleRate, chunks: [], pre: [], speaking: false, speechMs: 0, silenceMs: 0, totalMs: 0, loudMs: 0, busy: false, busySeq: 0, target: null, utteranceGen: token};
     conv = c; updateGlod();
     const T = 0.02, PAUSE = 700, SPEECH = 120, MAX = 30000, INTERRUPT = 0.08;
@@ -428,13 +430,17 @@ async function startConv() {
     };
     src.connect(proc); proc.connect(ac.destination);
   } catch (err) {
+    releaseAudio(audio);
     if (token !== convGen) return;
+    conv = null;
+    updateGlod();
     toast(word('Cannot access the microphone') + ' · ' + err.message, true); convOn = false; setConvBtn();
   } finally {
     if (convStarting === token) convStarting = 0;
   }
 }
 function convCancelPending() {
+  cancelPress();
   if (convStarting && !conv) { convOn = false; setConvBtn(); }
   // Any pending permission request or in-flight transcription belongs to an old session.
   convGen++;
@@ -448,7 +454,7 @@ function stopConv() {
   convGen++;
   convStarting = 0;
   const c = conv; conv = null; updateGlod(); if (!c) return;
-  try { c.proc.disconnect(); c.stream.getTracks().forEach(t => t.stop()); c.ac.close(); } catch (e) {}
+  releaseAudio(c);
   if (window.speechSynthesis) speechSynthesis.cancel();
 }
 async function finishConv(c) {
@@ -870,9 +876,9 @@ document.addEventListener('click', e => {
     case 'stop': stopWork(d.team); break;
     case 'attach': attachTarget = d.box; $('#filepick').click(); break;
     case 'rm-file': if (attached[d.box]) { attached[d.box].splice(Number(d.idx), 1); render(); } break;
-    case 'goal': if (teamId && teamId !== 'jarvis') { view='goal'; render(); pollTeam(); } break;
+    case 'goal': if (teamId && teamId !== 'jarvis') { suspendMicrophones(); view='goal'; render(); pollTeam(); } break;
     case 'goal-back': view='chat'; render(); markOpenChatRead(); break;
-    case 'graph': if (teamId && teamId !== 'jarvis') { view = 'graph'; render(); pollTeam(); scrollTo(0,0); } break;
+    case 'graph': if (teamId && teamId !== 'jarvis') { suspendMicrophones(); view = 'graph'; render(); pollTeam(); scrollTo(0,0); } break;
     case 'agent': agentName = d.name || agentName; view = 'agent'; render(); scrollTo(0,0); break;
     case 'zin': setZoom(gzoom * 1.25); break;
     case 'zout': setZoom(gzoom / 1.25); break;
@@ -1159,31 +1165,121 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) { po
 poll();
 
 // ---- Voice: hold the mic, talk, let go. Recorded as 16 kHz WAV and turned into text on the PC.
-let rec = null;
+let rec = null, press = null, pressGeneration = 0;
+
+// Permission may arrive after the finger is gone. Release the stream even
+// when audio setup failed halfway through or a processor failed to disconnect.
+function releaseAudio(audio) {
+  if (audio.stream) {
+    for (const track of audio.stream.getTracks()) {
+      try { track.stop(); } catch (error) { console.warn('Could not stop microphone', error); }
+    }
+  }
+  if (audio.proc) {
+    audio.proc.onaudioprocess = null;
+    try { audio.proc.disconnect(); } catch (error) { console.warn('Could not disconnect audio', error); }
+  }
+  if (audio.ac) {
+    try {
+      Promise.resolve(audio.ac.close()).catch(error => console.warn('Could not close audio', error));
+    } catch (error) { console.warn('Could not close audio', error); }
+  }
+}
+
+function cancelPress() {
+  pressGeneration++;
+  press = null;
+  if (!rec) return;
+  const previous = rec;
+  rec = null;
+  previous.btn.classList.remove('rec');
+  releaseAudio(previous);
+  updateGlod();
+}
+
+function suspendMicrophones() {
+  cancelPress();
+  if (conv || convStarting || convOn) {
+    convOn = false;
+    stopConv();
+    setConvBtn();
+  }
+}
+window.addEventListener('pagehide', suspendMicrophones);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) suspendMicrophones();
+});
+
+async function releasePress(event) {
+  if (!press || event.pointerId !== press.pointerId) return;
+  event.preventDefault();
+  const active = press;
+  press = null;
+  if (!rec) return;
+  const recording = rec;
+  rec = null;
+  const rate = recording.ac.sampleRate;
+  releaseAudio(recording);
+  recording.btn.classList.remove('rec');
+  updateGlod();
+  if (Date.now() - recording.t0 < 500) { toast(word('Hold to talk'), true); return; }
+  recording.btn.classList.add('busy');
+  toast(word('Transcribing…'));
+  try {
+    const reply = await api('/api/voice', wav16k(recording.chunks, rate));
+    if (active.generation !== pressGeneration || document.hidden) return;
+    toast(word('You') + ' · ' + reply.text);
+    await sendText(active.id, reply.text);
+  } catch (error) {
+    if (active.generation === pressGeneration) toast(error.message, true);
+  } finally { recording.btn.classList.remove('busy'); }
+}
+
+function abandonPress(event) {
+  if (press && event.pointerId === press.pointerId) cancelPress();
+}
+
+// Polling can replace the original button while a permission dialog is open.
+document.addEventListener('pointerup', releasePress);
+document.addEventListener('pointercancel', abandonPress);
+
 function bindMic(btn) {
   const id = btn.dataset.box;
-  const start = async e => { e.preventDefault(); if (rec) return;
+  btn.onpointerdown = async event => {
+    event.preventDefault();
+    if (press || document.hidden) return;
     if (!navigator.mediaDevices?.getUserMedia) { toast(word('Microphone access needs the Tailscale HTTPS link.'), true); return; }
+    suspendMicrophones();
+    const active = press = {generation:pressGeneration, pointerId:event.pointerId, id};
+    const audio = {btn, chunks:[]};
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}});
-      const ac = new (window.AudioContext || window.webkitAudioContext)();
-      const src = ac.createMediaStreamSource(stream); const proc = ac.createScriptProcessor(4096, 1, 1); const chunks = [];
-      proc.onaudioprocess = ev => chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
-      src.connect(proc); proc.connect(ac.destination);
-      rec = {stream, ac, proc, chunks, id, btn, t0: Date.now()}; btn.classList.add('rec'); updateGlod(); toast(word('Listening') + ' · ' + word('Release to send'));
-    } catch (err) { toast(word('Cannot access the microphone') + ' · ' + err.message, true); }
+      audio.stream = await navigator.mediaDevices.getUserMedia({audio: {channelCount: 1, echoCancellation: true, noiseSuppression: true}});
+      if (press !== active || document.hidden) { releaseAudio(audio); return; }
+      audio.ac = new (window.AudioContext || window.webkitAudioContext)();
+      const src = audio.ac.createMediaStreamSource(audio.stream);
+      audio.proc = audio.ac.createScriptProcessor(4096, 1, 1);
+      audio.proc.onaudioprocess = ev => {
+        if (rec === audio) audio.chunks.push(new Float32Array(ev.inputBuffer.getChannelData(0)));
+      };
+      src.connect(audio.proc);
+      audio.proc.connect(audio.ac.destination);
+      audio.t0 = Date.now();
+      rec = audio;
+      btn.classList.add('rec');
+      updateGlod();
+      toast(word('Listening') + ' · ' + word('Release to send'));
+    } catch (error) {
+      releaseAudio(audio);
+      if (press !== active) return;
+      press = rec = null;
+      btn.classList.remove('rec');
+      updateGlod();
+      toast(word('Cannot access the microphone') + ' · ' + error.message, true);
+    }
   };
-  const stop = async e => { e.preventDefault(); if (!rec || rec.id !== id) return;
-    const r = rec; rec = null; r.btn.classList.remove('rec'); updateGlod();
-    r.proc.disconnect(); r.stream.getTracks().forEach(t => t.stop()); const rate = r.ac.sampleRate; r.ac.close();
-    if (Date.now() - r.t0 < 500) { toast(word('Hold to talk'), true); return; }
-    r.btn.classList.add('busy'); toast(word('Transcribing…'));
-    try { const j = await api('/api/voice', wav16k(r.chunks, rate)); toast(word('You') + ' · ' + j.text); await sendText(id, j.text); }
-    catch (err) { toast(err.message, true); }
-    finally { r.btn.classList.remove('busy'); }
-  };
-  btn.onpointerdown = start; btn.onpointerup = stop; btn.onpointerleave = stop; btn.onpointercancel = stop;
-  btn.oncontextmenu = e => e.preventDefault();
+  btn.onpointerup = releasePress;
+  btn.onpointerleave = btn.onpointercancel = abandonPress;
+  btn.oncontextmenu = event => event.preventDefault();
 }
 function wav16k(chunks, rate) {
   const n = chunks.reduce((a, c) => a + c.length, 0), all = new Float32Array(n); let o = 0;

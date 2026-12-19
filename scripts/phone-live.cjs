@@ -64,6 +64,38 @@ async function phone(browser, language = 'sv') {
   return {page, state, errors, receipts};
 }
 
+async function cancelDelayedMic(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  const sent = [];
+  await page.route('**/api/voice*', route => {
+    sent.push(route.request().url());
+    return route.fulfill({json:{text:'discard'}});
+  });
+  await page.click('.start[data-team="jarvis"]');
+  await page.evaluate(() => {
+    const testMic = {stopped:0, requests:0};
+    window.testMic = testMic;
+    Object.defineProperty(navigator,'mediaDevices',{configurable:true, value:{
+      getUserMedia() {
+        testMic.requests++;
+        return new Promise(resolve => {
+          testMic.allow = () => resolve({getTracks:() => [{stop:() => testMic.stopped++}]});
+        });
+      }
+    }});
+  });
+  const button = page.locator('.mic');
+  await button.dispatchEvent('pointerdown', {pointerId:2, pointerType:'touch'});
+  await button.dispatchEvent('pointerup', {pointerId:2, pointerType:'touch'});
+  await page.evaluate(() => window.testMic.allow());
+  await page.waitForFunction(() => window.testMic.stopped === 1, null, {timeout:3000});
+  assert.equal(await page.evaluate(() => window.testMic.requests), 1);
+  assert.equal(await button.evaluate(el => el.classList.contains('rec')), false);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function slowUpload(browser) {
   const {page, errors} = await phone(browser, 'en');
   let acknowledge;
@@ -293,6 +325,8 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await cancelDelayedMic(browser);
+      console.log(engine.name(), 'released late microphone permission without sending audio');
       await slowUpload(browser);
       console.log(engine.name(), 'partial sends blocked and typing preserved during uploads');
       await customTeamLead(browser);
