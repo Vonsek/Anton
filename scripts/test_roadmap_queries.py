@@ -71,6 +71,38 @@ class WatchedGoalQuery(unittest.TestCase):
                 # Bound SQLite work, independent of host speed or concurrent builds.
                 self.assertLess(calls * 1000, 300_000 + watched * 200 * 500)
 
+    def test_idle_tick_ignores_unrelated_blockers_on_other_projects(self) -> None:
+        db = self.board(20, 200, 8_000)
+        db.execute("""INSERT INTO org_blockers(id,team_id,task_id,title,severity,status,created_at)
+                      SELECT id,team_id,id,'Owner','high','open',1 FROM tasks WHERE team_id<>'0' ORDER BY rowid LIMIT 100""")
+        db.execute("INSERT INTO org_goal_watch VALUES('r0')")
+        for watched in (1, 20):
+            with self.subTest(watched=watched):
+                if watched == 20:
+                    db.execute("INSERT OR IGNORE INTO org_goal_watch SELECT id FROM org_goals WHERE level=0")
+                calls = 0
+
+                def count_steps() -> int:
+                    nonlocal calls
+                    calls += 1
+                    return 0
+
+                db.set_progress_handler(count_steps, 1000)
+                self.assertEqual(db.execute(WATCH).fetchall(), [])
+                db.set_progress_handler(None, 0)
+                print(f"SQLite {sqlite3.sqlite_version}, 100 open blockers and {watched} watched goals, "
+                      f"one idle query <{(calls + 1) * 1000} steps")
+                self.assertLess(calls * 1000, 100_000 + watched * 200 * 500)
+
+        db.execute("UPDATE org_verified_results SET status='fail' WHERE task_id IN ('task-1','task-20')")
+        self.assertEqual(db.execute(WATCH).fetchall(), [('r0', '0', '0', 'task-20', 2)])
+        db.execute("UPDATE org_blockers SET team_id=NULL WHERE task_id='task-1'")
+        self.assertEqual(db.execute(WATCH).fetchall(), [('r0', '0', '0', 'task-20', 2)])
+        db.execute("UPDATE org_blockers SET status='resolved' WHERE task_id='task-1'")
+        self.assertEqual(db.execute(WATCH).fetchall(), [
+            ('r0', '0', '0', 'task-20', 2), ('r1', '1', '1', 'task-1', 1)
+        ])
+
     def test_goal_transitions_only_visit_the_changed_tasks_goals(self) -> None:
         db = self.board(20, 200, 80_000)
         db.execute("UPDATE org_goals SET status='done'")
