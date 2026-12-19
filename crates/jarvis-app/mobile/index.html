@@ -525,7 +525,12 @@ async function send(id, textOverride) {
   try {
     if (sel?.edit) {
       await api('/api/edit',{team:id,id:sel.m.id,expected:sel.m.text,text});
-      cancelMessage(id);
+      if (drafts[id] === original) cancelMessage(id);
+      else {
+        // Keep typing against the revision Windows just accepted. The next
+        // save still checks for competing edits on the other devices.
+        selection.set(id, {...sel, m:{...sel.m, text}});
+      }
       toast(word('Saved in history'));
     } else {
       const body = sel ? '> '+sel.quote+'\n\n'+text : text;

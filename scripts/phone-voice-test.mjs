@@ -500,4 +500,28 @@ for (const json of [async () => { throw new SyntaxError('HTML'); },
   assert.equal(phone.attached.jarvis.length, 1, 'invalid upload was attached');
   assert.ok(doc.querySelector('#toast').className.includes('err'));
 }
+// A slow save must not overwrite edits typed while waiting for Windows.
+{
+  const {phone, requests, replyOnce, doc} = makeEnv();
+  await settle();
+  await phone.openChat('jarvis');
+  phone.drafts.jarvis = 'My original draft';
+  phone.select({id:'m1',from:'user',text:'Original'});
+  phone.drafts.jarvis = 'First correction';
+  let confirm;
+  replyOnce('/api/edit', () => new Promise(resolve => { confirm = resolve; }));
+  const saving = phone.send('jarvis', 'First correction');
+  await settle();
+  phone.drafts.jarvis = 'Second correction';
+  doc.querySelector('#in-jarvis').value = 'Second correction';
+  confirm({ok:true});
+  await saving;
+  assert.equal(phone.drafts.jarvis, 'Second correction', 'typing disappeared while edit was saving');
+  await phone.send('jarvis', 'Second correction');
+  const sent = requests.filter(r => r.url === '/api/edit').map(r => JSON.parse(r.opts.body));
+  assert.deepEqual(sent.map(r => [r.id, r.expected, r.text]),
+    [['m1','Original','First correction'], ['m1','First correction','Second correction']]);
+  assert.equal(phone.drafts.jarvis, 'My original draft');
+  assert.equal(requests.filter(r => r.url === '/api/say').length, 0);
+}
 console.log('phone conversation and navigation checks passed');
