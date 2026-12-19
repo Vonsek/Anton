@@ -142,6 +142,24 @@ impl Drop for ReviewLab {
 }
 
 #[test]
+fn damaged_review_permission_never_queues_an_automatic_suite() {
+    let mut fx = ReviewLab::new("#[test] fn fixture() {}");
+    let key = format!("lab:trust:{}", fx.team.id);
+    let source = fx.dir.path().join("project").canonicalize().unwrap();
+    for raw in [
+        "{".to_owned(),
+        serde_json::json!({"source":source, "id":new_id(), "suite":"unknown"}).to_string(),
+        serde_json::json!({"source":source, "id":new_id(), "suite":"antonui"}).to_string(),
+        serde_json::json!({"source":source, "id":""}).to_string(),
+    ] {
+        fx.store.set_meta(&key, &raw).unwrap();
+        let reply = fx.request(1);
+        assert_eq!(reply["isError"], true, "{reply}");
+        assert!(!fx.queued());
+    }
+}
+
+#[test]
 fn python_review_requires_a_passing_test_in_a_copy_and_a_fresh_verdict() {
     use crate::review_proof::automatic;
     for (name, body) in [

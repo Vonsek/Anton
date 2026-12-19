@@ -46,10 +46,37 @@ fn value(s: &Store, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-pub fn granted_suite(s: &Store, team: &str) -> Result<Option<Check>> {
-    value(s, &trust_key(team))?
-        .map(|raw| serde_json::from_str::<Grant>(&raw).map(|g| g.suite).map_err(Into::into))
-        .transpose()
+impl Grant {
+    fn parse(raw: &str) -> Result<Self> {
+        let grant: Self = serde_json::from_str(raw)?;
+        ensure!(
+            !grant.id.trim().is_empty()
+                && grant.source.is_absolute() && grant.source.parent().is_some()
+                && matches!(grant.suite, Check::Rust | Check::Python),
+            "Invalid automatic test permission."
+        );
+        Ok(grant)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    Disabled,
+    Allowed(Check),
+    Invalid,
+}
+
+/// Reading the dashboard must not parse a damaged permission as active or
+/// prevent other projects from loading. Leave it intact for an explicit reset.
+pub fn access(s: &Store, team: &str) -> Result<Access> {
+    let Some(raw) = value(s, &trust_key(team))? else {
+        return Ok(Access::Disabled);
+    };
+    Ok(match Grant::parse(&raw) {
+        Ok(grant) => Access::Allowed(grant.suite),
+        Err(_) => Access::Invalid,
+    })
 }
 
 fn project_source(path: &Path, suite: Check) -> Result<PathBuf> {
@@ -124,7 +151,7 @@ pub(crate) fn schema() -> Value {
 fn grant(s: &Store, team: &str) -> Result<Grant> {
     let raw = value(s, &trust_key(team))?
         .context("Automatic tests are disabled. The owner can run the lab manually.")?;
-    Ok(serde_json::from_str(&raw)?)
+    Grant::parse(&raw).context("Reset test permission in Project tools.")
 }
 
 pub(crate) fn queued(s: &Store, team: &str) -> Result<Option<Job>> {

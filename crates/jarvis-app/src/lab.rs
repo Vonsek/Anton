@@ -5,6 +5,7 @@ use jarvis_core::{
     archive,
     lab::{self, Check},
     model::new_id,
+    review_proof::automatic::{self, Access},
     store::Store,
 };
 use std::path::{Path, PathBuf};
@@ -95,13 +96,18 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("Kunde inte läsa teststatus."))?
         .clone();
     let mut chosen = None;
-    if view.review_tests || view.lead().is_some_and(|lead| jarvis_core::adaptive::managed(&lead.prompt)) {
+    if view.review_access == Access::Invalid {
+        ui.label(small(words.text("Saved test permission could not be read. Automatic tests are off.")));
+        if ui.add(secondary(words.text("Reset test permission"))).clicked() {
+            automatic::permission(&app.store, team, &source, false)?;
+        }
+    } else if view.review_tests || view.lead().is_some_and(|lead| jarvis_core::adaptive::managed(&lead.prompt)) {
         ui.label(small(words.text("Only allow trusted projects. Tests run with your computer permissions.")));
         for (suite, label) in [
             (Check::Rust, words.text("Allow automatic Rust tests in a copy")),
             (Check::Python, words.text("Allow automatic Python tests in a copy")),
         ] {
-            let mut active = view.review_tests && view.review_suite == suite;
+            let mut active = view.review_access == Access::Allowed(suite);
             let can_change = active || (!view.review_tests && !matches!(last, Some(Status::Busy)));
             if ui.add_enabled(can_change, egui::Checkbox::new(&mut active, label)).changed() {
                 if active {
@@ -109,7 +115,7 @@ pub fn panel(app: &JarvisApp, ui: &mut egui::Ui, team: &str) -> Result<()> {
                     chosen = Some(Action::GrantTests(suite));
                 } else {
                     // Revocation must also work if the project directory is gone.
-                    jarvis_core::review_proof::automatic::permission(&app.store, team, &source, false)?;
+                    automatic::permission(&app.store, team, &source, false)?;
                 }
             }
         }

@@ -2110,6 +2110,42 @@ fn desktop_settings_open_general_from_the_conversation_sidebar() {
 }
 
 #[test]
+fn damaged_review_permission_keeps_all_chats_open_and_can_be_reset() {
+    let env = seed();
+    let s = store(&env);
+    let key = format!("lab:trust:{}", env.team_id);
+    let queue = format!("lab:queued:{}", env.team_id);
+    let other = "lab:trust:unrelated";
+    s.set_meta(other, "keep").unwrap();
+    let before = crate::state::Snapshot::load(&s, &[], &[]).unwrap();
+    s.set_meta(&key, "{").unwrap();
+    s.set_meta(&queue, "pending").unwrap();
+    let snap = crate::state::Snapshot::load(&s, &[], &[])
+        .expect("one invalid test permission must not hide conversations");
+    assert_eq!(snap.teams.len(), before.teams.len());
+    let team = snap.team(&env.team_id).unwrap();
+    assert_eq!(team.messages.len(), before.team(&env.team_id).unwrap().messages.len());
+    assert!(!team.review_tests);
+    assert_eq!(s.get_meta(&key).as_deref(), Some("{"));
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Settings(SettingsTab::Usage));
+    settle(&mut h);
+    h.get_by_label("Projektverktyg").click();
+    settle(&mut h);
+    assert!(h.query_by_label("Återställ testbehörighet").is_some());
+    h.state_mut().prefs.ui_language = "en".into();
+    settle(&mut h);
+    let button = "Reset test permission";
+    h.get_by_label(button).scroll_to_me();
+    h.run_steps(28);
+    h.get_by_label(button).click();
+    settle(&mut h);
+    assert!(s.get_meta(&key).is_none());
+    assert!(s.get_meta(&queue).is_none());
+    assert_eq!(s.get_meta(other).as_deref(), Some("keep"));
+}
+
+#[test]
 fn project_owner_can_grant_and_revoke_automatic_review_for_one_source_only() {
     let env = seed();
     let s = store(&env);
