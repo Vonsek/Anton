@@ -118,6 +118,35 @@ fn start_system_sample(
 }
 
 #[test]
+fn minimized_logic_keeps_resource_admission_fresh_without_repolling_each_frame() {
+    use jarvis_core::supervisor::Supervisor;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let sup = Supervisor::new(dir.path().join("jarvis.db"), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+    let mut app = JarvisApp::headless(&ctx, dir.path().into(), sup.clone()).unwrap();
+    app.prefs.global_anton = false;
+    app.prefs.pc_watch = false;
+    app.prefs.phone_push = false;
+    app.prefs.desktop_notifications = false;
+    let mut run = || {
+        let mut input = egui::RawInput::default();
+        input.viewports.get_mut(&input.viewport_id).unwrap().minimized = Some(true);
+        let mut output = ctx.run_ui(input, |_| {
+            eframe::App::logic(&mut app, &ctx, &mut eframe::Frame::_new_kittest());
+        });
+        output.textures_delta.clear();
+        (app.services.res_at, app.services.observations_at, app.services.sys_at)
+    };
+    let first = run();
+    let second = run();
+    sup.stop_all_and_wait(Duration::from_secs(5));
+    assert!(first.0.is_some(), "game lock and resource limits went stale while minimized");
+    assert!(first.1.is_some(), "the observation worker never got a refresh opportunity");
+    assert!(first.2.is_none(), "full system monitoring was disabled");
+    assert_eq!(second, first, "a second frame should reuse the in-flight sample");
+}
+
+#[test]
 fn closing_profile_waits_for_a_pending_computer_sample() {
     use jarvis_core::supervisor::{learning_db_path_for, Supervisor};
     use std::sync::mpsc::{channel, RecvTimeoutError};
