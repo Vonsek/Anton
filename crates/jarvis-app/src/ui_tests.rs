@@ -1741,6 +1741,45 @@ fn subscription_center_opens_from_settings() {
 }
 
 #[test]
+fn project_owner_can_grant_and_revoke_automatic_review_for_one_source_only() {
+    let env = seed();
+    let s = store(&env);
+    let mut lead = s.lead(&env.team_id).unwrap();
+    lead.prompt = jarvis_core::templates::builtin_templates().into_iter()
+        .find(|t| jarvis_core::adaptive::managed(&t.lead_prompt)).unwrap().lead_prompt;
+    s.update_member(&lead).unwrap();
+    let project = PathBuf::from(s.team(&env.team_id).unwrap().project_path);
+    for f in ["Cargo.toml", "Cargo.lock"] {
+        std::fs::write(project.join(f), "").unwrap();
+    }
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Settings(SettingsTab::Usage));
+    settle(&mut h);
+    h.get_by_label("Projektverktyg").click();
+    settle(&mut h);
+    let grant = format!("lab:trust:{}", env.team_id);
+    let queue = format!("lab:queued:{}", env.team_id);
+    let button = "Tillåt automatiska Rust-tester i kopia";
+    assert!(s.get_meta(&grant).is_none());
+    assert!(h.query_by_label(button).is_some(), "missing project opt-in");
+    h.get_by_label(button).scroll_to_me();
+    h.run_steps(28);
+    h.get_by_label(button).click();
+    settle(&mut h);
+    let permission: serde_json::Value = serde_json::from_str(&s.get_meta(&grant).unwrap()).unwrap();
+    assert_eq!(permission["source"], project.canonicalize().unwrap().to_string_lossy().as_ref());
+    assert!(permission["id"].as_str().is_some_and(|id| !id.is_empty()));
+    for team in s.teams().unwrap().iter().filter(|t| t.id != env.team_id) {
+        assert!(s.get_meta(&format!("lab:trust:{}", team.id)).is_none());
+    }
+    s.set_meta(&queue, "pending").unwrap();
+    h.get_by_label(button).click();
+    settle(&mut h);
+    assert!(s.get_meta(&grant).is_none());
+    assert!(s.get_meta(&queue).is_none());
+}
+
+#[test]
 fn usage_page_shows_every_account_and_remaining_quota() {
     let env = seed();
     let s = store(&env);
