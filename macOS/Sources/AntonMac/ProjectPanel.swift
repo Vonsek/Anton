@@ -25,12 +25,36 @@ struct PermissionView: View {
     }
 }
 
+/// Keep the same evidence colors when the window is inactive.
+private struct RoadmapTrack: ProgressViewStyle {
+    let tint: Color
+    let track: Color
+    let motion: Animation?
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fraction = CGFloat(configuration.fractionCompleted ?? 0)
+        return GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(track)
+                Capsule()
+                    .fill(LinearGradient(colors: [tint, tint.opacity(0.90)], startPoint: .leading, endPoint: .trailing))
+                    .frame(width: proxy.size.width * fraction)
+                    .animation(motion, value: fraction)
+            }
+        }
+        .frame(height: 8)
+    }
+}
+
 struct ProjectPanel: View {
     @ObservedObject var model: Workspace
     @Environment(\.words) var words
     @Environment(\.colorScheme) var scheme
     @Environment(\.accessibilityReduceMotion) var reduced
     private var palette: Palette { Palette(dark: scheme == .dark) }
+    private var liveTint: Color {
+        palette.dark ? Color(red: 0.60, green: 0.70, blue: 1) : Color(red: 0.18, green: 0.31, blue: 0.65)
+    }
 
     var body: some View {
         ScrollView {
@@ -89,7 +113,7 @@ struct ProjectPanel: View {
         VStack(alignment: .leading, spacing: 12) {
             meter("Marked as done", progress.done, progress.total, palette.copper)
             meter("Verified by tests", progress.tested, progress.total, palette.mint)
-            meter("Running on Windows", progress.running, progress.total, .primary)
+            meter("Running on Windows", progress.running, progress.total, liveTint)
             if progress.missing > 0 {
                 HStack {
                     Label(words("Unavailable"), systemImage: "exclamationmark.triangle")
@@ -125,12 +149,19 @@ struct ProjectPanel: View {
         if total > 0 {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(words(label)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Text(words(label)).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     fraction(count, total)
                 }
-                ProgressView(value: Double(count), total: Double(total)).tint(tint)
+                ProgressView(value: Double(count), total: Double(total))
+                    .progressViewStyle(RoadmapTrack(
+                        tint: tint, track: palette.line,
+                        motion: reduced ? nil : .smooth(duration: 0.4)
+                    ))
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(words(label)))
+            .accessibilityValue(Text("\(count) / \(total)"))
             .animation(reduced ? nil : .smooth(duration: 0.4), value: count)
             .animation(reduced ? nil : .smooth(duration: 0.4), value: total)
         }
@@ -160,7 +191,7 @@ struct ProjectPanel: View {
                     Text(words("Not verified")).font(.caption).foregroundStyle(.secondary)
                 }
                 if item.running {
-                    Label(words("Running on Windows"), systemImage: "desktopcomputer").foregroundStyle(palette.copper)
+                    Label(words("Running on Windows"), systemImage: "desktopcomputer").foregroundStyle(liveTint)
                 }
             }
         }.font(.callout)
