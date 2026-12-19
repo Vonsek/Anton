@@ -52,3 +52,15 @@ class CatalogTests(unittest.TestCase):
         needed -= {"English", "Anton", "Windows · ", "Tänker"}
         self.assertGreater(len(needed), 45)
         self.assertEqual(sorted(needed - self.catalog["messages"].keys()), [])
+
+    def test_windows_chat_controls_have_translations(self) -> None:
+        messages = self.catalog["messages"]
+        for key in ["Home", "Chat", "Open Anton", "Recent conversations", "Show earlier messages",
+                    "Write to Anton…", "Save changes", "Cancel", "Remove attachment",
+                    "Send", "Reply", "Edit", "Allow", "Deny", "New team"]:
+            self.assertIn(key, messages.keys(), f"missing desktop control {key}")
+        source = Path(__file__).resolve().parents[1] / "crates" / "jarvis-app" / "src"
+        for name in ["shell", "home", "welcome", "conv", "chat", "prefs_ui", "settings"]:
+            text = (source / f"{name}.rs").read_text(encoding="utf-8")
+            for key in re.findall(r'words\.text\("([^"]+)"\)', text):
+                self.assertIn(key, messages.keys(), f"missing {name} label {key}")
