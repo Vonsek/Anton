@@ -282,22 +282,41 @@ mod tests {
         // A cheaper family still fits the configured sonnet and is shown.
         tv.used_models.insert("lead".into(), last("claude", "haiku"));
         assert_eq!(tv.model_of(&m), "haiku");
-        // Non-Claude model changed in settings: old model must not show.
+        // A legacy Pro setting now dispatches Flash on that same billing route.
         let mut dev = Member::new("t", "dev", false);
         dev.provider = Provider::OpenCode;
         dev.model = "deepseek/deepseek-v4-pro".into();
         tv.used_models.insert("dev".into(), last("opencode", "deepseek/deepseek-flash"));
-        assert_eq!(tv.model_of(&dev), "deepseek/deepseek-v4-pro");
-        // Gemini switched down to Hydrogen Low: a stale Neon High row must not show.
+        assert_eq!(tv.model_of(&dev), "deepseek/deepseek-flash");
+        assert_eq!(tv.model_hover(&dev), "deepseek/deepseek-flash (inställd: deepseek/deepseek-v4-pro)");
+        dev.model = jarvis_core::adaptive::FLASH.into();
+        assert_eq!(tv.model_of(&dev), jarvis_core::adaptive::FLASH, "direct billing row is stale");
+        // Gemini switched down to Low: a stale Neon High row must not show.
         let mut gem = Member::new("t", "gem", false);
         gem.provider = Provider::Antigravity;
-        gem.model = "gemini-4-hydrogen-low".into();
+        gem.model = "gemini-4-neon-low".into();
         tv.used_models.insert("gem".into(), last("antigravity", "gemini-4-neon-high"));
-        assert_eq!(tv.model_of(&gem), "gemini-4-hydrogen-low");
-        // The real budget fallback Neon -> Hydrogen Low still fits.
+        assert_eq!(tv.model_of(&gem), "gemini-4-neon-low");
+        // Hydrogen is a historical value. The current budget fallback is Neon Low.
         gem.model = "gemini-4-neon-high".into();
         tv.used_models.insert("gem".into(), last("antigravity", "gemini-4-hydrogen-low"));
-        assert_eq!(tv.model_of(&gem), "gemini-4-hydrogen-low");
+        assert_eq!(tv.model_of(&gem), "gemini-4-neon-high");
+        tv.used_models.insert("gem".into(), last("antigravity", "gemini-4-neon-low"));
+        assert_eq!(tv.model_of(&gem), "gemini-4-neon-low");
+    }
+
+    #[test]
+    fn model_badges_normalize_legacy_settings_even_without_a_current_turn() {
+        let tv = TeamView::default();
+        let mut m = Member::new("t", "dev", false);
+        m.provider = Provider::OpenCode;
+        m.model = "opencode-go/deepseek-v4-pro".into();
+        assert_eq!(tv.model_of(&m), jarvis_core::adaptive::FLASH);
+        assert!(tv.model_hover(&m).contains(&m.model));
+        m.provider = Provider::Antigravity;
+        m.model = "gemini-4-hydrogen-low".into();
+        assert_eq!(tv.model_of(&m), "gemini-4-neon-low");
+        assert!(tv.model_hover(&m).contains(&m.model));
     }
 
     fn last(provider: &str, model: &str) -> jarvis_core::store::LastTurnModel {

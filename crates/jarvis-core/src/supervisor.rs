@@ -4362,6 +4362,11 @@ pub fn route_turn(
     };
     let mut effective = m.clone();
     effective.model = base_model.clone();
+    // Neon selects its model from the explicit effort, even on a resumed turn.
+    // A previous high effort must not override the reduced budget model.
+    if budget == Budget::Tight && !exempt && m.provider == Provider::Antigravity && m.effort != Effort::Default {
+        effective.effort = Effort::Low;
+    }
     let tier = crate::router::classify_turn(inbox, prev_failed, prev_tier);
     let (routed_model, effort) = crate::router::route(tier, prefs.usage_mode, &effective);
     let candidate = routed_model.unwrap_or(base_model);
@@ -4390,7 +4395,7 @@ pub fn cheaper_model(p: Provider, model: &str) -> String {
     let m = model.to_lowercase();
     match p {
         Provider::Claude if m.contains("opus") || m.contains("fable") => "claude-sonnet-5-5".into(),
-        Provider::Antigravity if m.contains("neon") => "gemini-4-hydrogen-low".into(),
+        Provider::Antigravity => crate::adaptive::neon_id(model, Effort::Low).into(),
         _ => model.to_string(),
     }
 }

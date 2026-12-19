@@ -216,14 +216,14 @@ fn clamp_effort(provider: Provider, wanted: Effort, ceiling: Effort) -> Effort {
 /// Picks `(optional_model_override, effort)` for a turn.
 /// - `UsageMode::Max` always keeps the member's configured model (`None`) and effort.
 /// - `UsageMode::Eco` always uses the lowest effort (`Low`, clamped) and the cheapest model
-///   for Claude (`haiku`) and Antigravity (`gemini-4-hydrogen-low`).
+///   for Claude (`haiku`) and Antigravity (`gemini-4-neon-low`).
 /// - `UsageMode::Balanced` scales effort (`Low`/`Medium`/`High`/`Max`) by tier.
 /// - Model routing never exceeds the configured model:
 ///   - Claude maps `haiku`/`sonnet`/`opus` within the configured family ceiling.
 ///   - Codex keeps the model the owner set on the member: ChatGPT-account Codex only
 ///     guarantees that model (`gpt-6.3-astra` or whatever is configured), so the router
 ///     never substitutes `gpt-6.3` or `gpt-6.3-mini`.
-///   - Antigravity maps light turns to `gemini-4-hydrogen-low`, medium to
+///   - Antigravity maps light turns to `gemini-4-neon-low`, medium to
 ///     `gemini-4-neon-medium`, hard keeps configured.
 ///   - OpenCode keeps its configured model.
 pub fn route(tier: Tier, mode: UsageMode, member: &Member) -> (Option<String>, Effort) {
@@ -268,43 +268,42 @@ pub fn route(tier: Tier, mode: UsageMode, member: &Member) -> (Option<String>, E
     (model_override, effort)
 }
 
-/// Ordered cheapest to strongest: Hydrogen Low/Medium/High, Carbon High (the mid family
-/// between Hydrogen and Neon), Neon Medium/High/XHigh, then Orchestrator Neon (the
-/// supported orchestration slug at the top of the list).
-pub(crate) const GEMINI_MODELS: &[&str] = &[
-    "gemini-4-hydrogen-low",
-    "gemini-4-hydrogen-medium",
-    "gemini-4-hydrogen-high",
-    "gemini-4-carbon-high",
+/// Ordered by effort. Historical slugs are accepted only as saved settings.
+const NEON_MODELS: &[&str] = &[
+    "gemini-4-neon-low",
     "gemini-4-neon-medium",
     "gemini-4-neon-high",
     "gemini-4-neon-xhigh",
-    "gemini-pro-orchestrator-neon",
 ];
 
-/// Tier-to-model map for Antigravity: Eco always picks the cheapest model; Balanced maps
-/// light (T0-T1) to the cheapest, medium (T2) to the mid model, and hard (T3-T4) keeps
-/// configured. Never exceeds the configured model; unknown configured models are left
-/// untouched. Codex has no model downroute: ChatGPT-account Codex only guarantees the
-/// configured model (`gpt-6.3-astra` or whatever the owner set).
+fn neon_rank(model: &str) -> Option<usize> {
+    NEON_MODELS.iter().position(|id| id.eq_ignore_ascii_case(model.trim()))
+}
+
+fn configured_neon_rank(model: &str) -> Option<usize> {
+    neon_rank(model).or_else(|| {
+        let legacy = model.trim().to_ascii_lowercase();
+        match legacy.as_str() {
+            "gemini-pro-orchestrator-neon" => Some(NEON_MODELS.len() - 1),
+            "gemini-4-hydrogen-low" | "gemini-4-hydrogen-medium" | "gemini-4-hydrogen-high"
+            | "gemini-4-carbon-high" => neon_rank(crate::adaptive::neon_id(&legacy, Effort::Default)),
+            _ => None,
+        }
+    })
+}
+
+/// Keep the configured ceiling for heavy jobs. Codex and OpenCode keep their
+/// configured account and model, with Flash normalization at dispatch.
 fn provider_model_override(provider: Provider, configured: &str, tier: Tier, mode: UsageMode) -> Option<String> {
-    let (ladder, mid): (&[&str], &str) = match provider {
-        Provider::Antigravity => (GEMINI_MODELS, "gemini-4-neon-medium"),
+    if provider != Provider::Antigravity {
+        return None;
+    }
+    let target = match (mode, tier.level()) {
+        (UsageMode::Eco, _) | (UsageMode::Balanced, 0 | 1) => 0,
+        (UsageMode::Balanced, 2) => 1,
         _ => return None,
     };
-    let configured = configured.trim();
-    let configured_rank = ladder.iter().position(|m| m.eq_ignore_ascii_case(configured))?;
-    let target = match mode {
-        UsageMode::Eco => ladder[0],
-        UsageMode::Balanced => match tier.level() {
-            0 | 1 => ladder[0],
-            2 => mid,
-            _ => return None,
-        },
-        UsageMode::Max => return None,
-    };
-    let target_rank = ladder.iter().position(|m| *m == target)?;
-    (target_rank < configured_rank).then(|| target.to_string())
+    (target < configured_neon_rank(configured)?).then(|| NEON_MODELS[target].to_owned())
 }
 
 /// Whether a resumed session keeps its pinned model name: only when the routed
@@ -326,33 +325,18 @@ pub fn used_model_fits(provider: Provider, configured: &str, used: &str) -> bool
     if used.is_empty() || configured.is_empty() {
         return false;
     }
-    if used.eq_ignore_ascii_case(configured) {
-        return true;
-    }
     match provider {
-        Provider::Claude => match (ClaudeFamily::detect(configured), ClaudeFamily::detect(used)) {
-            (Some(c), Some(u)) => u <= c,
-            _ => false,
-        },
-        Provider::Codex | Provider::Antigravity => {
-            let routed = [Tier::T0, Tier::T1, Tier::T2, Tier::T3, Tier::T4].iter().any(|tier| {
-                [UsageMode::Eco, UsageMode::Balanced].iter().any(|mode| {
-                    provider_model_override(provider, configured, *tier, *mode)
-                        .is_some_and(|target| target.eq_ignore_ascii_case(used))
-                })
-            });
-            if routed {
-                return true;
+        Provider::OpenCode => crate::adaptive::flash_only(configured)
+            .is_ok_and(|normalized| normalized.eq_ignore_ascii_case(used)),
+        Provider::Antigravity => configured_neon_rank(configured).zip(neon_rank(used))
+            .is_some_and(|(ceiling, actual)| actual <= ceiling),
+        Provider::Claude if !used.eq_ignore_ascii_case(configured) => {
+            match (ClaudeFamily::detect(configured), ClaudeFamily::detect(used)) {
+                (Some(c), Some(u)) => u <= c,
+                _ => false,
             }
-            // The budget guard may also fall back via supervisor::cheaper_model.
-            let fallback = crate::supervisor::cheaper_model(provider, configured);
-            let generation_ok = provider != Provider::Antigravity || {
-                let generation = |s: &str| s.to_ascii_lowercase().split('-').take(2).collect::<Vec<_>>().join("-");
-                generation(configured) == generation(used)
-            };
-            fallback.eq_ignore_ascii_case(used) && generation_ok
         }
-        Provider::OpenCode => false,
+        Provider::Claude | Provider::Codex => used.eq_ignore_ascii_case(configured),
     }
 }
 
@@ -486,9 +470,9 @@ mod tests {
         assert_eq!(route(Tier::T1, UsageMode::Eco, &opencode_def), (None, Effort::Default));
 
         let agy_def = member(Provider::Antigravity, "gemini-4-neon-high", Effort::Default);
-        assert_eq!(route(Tier::T1, UsageMode::Balanced, &agy_def), (Some("gemini-4-hydrogen-low".into()), Effort::Default));
+        assert_eq!(route(Tier::T1, UsageMode::Balanced, &agy_def), (Some("gemini-4-neon-low".into()), Effort::Default));
         assert_eq!(route(Tier::T4, UsageMode::Balanced, &agy_def), (None, Effort::Default));
-        assert_eq!(route(Tier::T1, UsageMode::Eco, &agy_def), (Some("gemini-4-hydrogen-low".into()), Effort::Default));
+        assert_eq!(route(Tier::T1, UsageMode::Eco, &agy_def), (Some("gemini-4-neon-low".into()), Effort::Default));
     }
 
     #[test]
@@ -563,23 +547,23 @@ mod tests {
     #[test]
     fn routes_gemini_models_per_tier_and_never_exceeds_configured() {
         let neon = member(Provider::Antigravity, "gemini-4-neon-high", Effort::High);
-        assert_eq!(route(Tier::T0, UsageMode::Balanced, &neon), (Some("gemini-4-hydrogen-low".into()), Effort::Low));
-        assert_eq!(route(Tier::T1, UsageMode::Balanced, &neon), (Some("gemini-4-hydrogen-low".into()), Effort::Low));
+        assert_eq!(route(Tier::T0, UsageMode::Balanced, &neon), (Some("gemini-4-neon-low".into()), Effort::Low));
+        assert_eq!(route(Tier::T1, UsageMode::Balanced, &neon), (Some("gemini-4-neon-low".into()), Effort::Low));
         assert_eq!(route(Tier::T2, UsageMode::Balanced, &neon), (Some("gemini-4-neon-medium".into()), Effort::Medium));
         assert_eq!(route(Tier::T3, UsageMode::Balanced, &neon), (None, Effort::High));
         assert_eq!(route(Tier::T4, UsageMode::Max, &neon), (None, Effort::High));
         for t in [Tier::T0, Tier::T1, Tier::T2, Tier::T3, Tier::T4] {
-            assert_eq!(route(t, UsageMode::Eco, &neon), (Some("gemini-4-hydrogen-low".into()), Effort::Low), "Eco sends Gemini to its cheapest model on every tier");
+            assert_eq!(route(t, UsageMode::Eco, &neon), (Some("gemini-4-neon-low".into()), Effort::Low), "Eco sends Gemini to its cheapest model on every tier");
         }
 
         let neon_med = member(Provider::Antigravity, "gemini-4-neon-medium", Effort::Medium);
-        assert_eq!(route(Tier::T1, UsageMode::Balanced, &neon_med), (Some("gemini-4-hydrogen-low".into()), Effort::Low));
+        assert_eq!(route(Tier::T1, UsageMode::Balanced, &neon_med), (Some("gemini-4-neon-low".into()), Effort::Low));
         assert_eq!(route(Tier::T2, UsageMode::Balanced, &neon_med), (None, Effort::Medium), "never exceeds configured neon-medium");
         assert_eq!(route(Tier::T3, UsageMode::Balanced, &neon_med), (None, Effort::Medium));
 
         let hydrogen = member(Provider::Antigravity, "gemini-4-hydrogen-high", Effort::High);
-        assert_eq!(route(Tier::T1, UsageMode::Balanced, &hydrogen), (Some("gemini-4-hydrogen-low".into()), Effort::Low));
-        assert_eq!(route(Tier::T2, UsageMode::Balanced, &hydrogen), (None, Effort::Medium), "cheap configured model is never exceeded by neon-medium");
+        assert_eq!(route(Tier::T1, UsageMode::Balanced, &hydrogen), (Some("gemini-4-neon-low".into()), Effort::Low));
+        assert_eq!(route(Tier::T2, UsageMode::Balanced, &hydrogen), (Some("gemini-4-neon-medium".into()), Effort::Medium), "a legacy high setting still permits medium");
         assert_eq!(route(Tier::T3, UsageMode::Balanced, &hydrogen), (None, Effort::High));
 
         let cheapest = member(Provider::Antigravity, "gemini-4-hydrogen-low", Effort::Low);
@@ -587,12 +571,12 @@ mod tests {
             assert_eq!(route(t, UsageMode::Balanced, &cheapest), (None, Effort::Low), "configured cheapest model is never exceeded");
         }
 
-        // The supported Orchestrator Neon slug from suggested_models routes like the top model.
+        // A saved Orchestrator Neon slug retains its historical ceiling.
         let orch = member(Provider::Antigravity, "gemini-pro-orchestrator-neon", Effort::High);
-        assert_eq!(route(Tier::T0, UsageMode::Balanced, &orch), (Some("gemini-4-hydrogen-low".into()), Effort::Low));
+        assert_eq!(route(Tier::T0, UsageMode::Balanced, &orch), (Some("gemini-4-neon-low".into()), Effort::Low));
         assert_eq!(route(Tier::T2, UsageMode::Balanced, &orch), (Some("gemini-4-neon-medium".into()), Effort::Medium));
         assert_eq!(route(Tier::T3, UsageMode::Balanced, &orch), (None, Effort::High));
-        assert_eq!(route(Tier::T4, UsageMode::Eco, &orch), (Some("gemini-4-hydrogen-low".into()), Effort::Low), "Eco sends Orchestrator Neon to the cheapest model too");
+        assert_eq!(route(Tier::T4, UsageMode::Eco, &orch), (Some("gemini-4-neon-low".into()), Effort::Low), "Eco sends Orchestrator Neon to the cheapest model too");
         assert_eq!(route(Tier::T4, UsageMode::Max, &orch), (None, Effort::High));
 
         // A truly unknown model stays untouched.
@@ -611,7 +595,7 @@ mod tests {
 
         let agy_high = member(Provider::Antigravity, "gemini-4-neon-high", Effort::High);
         assert_eq!(route(Tier::T0, UsageMode::Max, &agy_high), (None, Effort::High));
-        assert_eq!(route(Tier::T4, UsageMode::Eco, &agy_high), (Some("gemini-4-hydrogen-low".into()), Effort::Low), "Eco sends Gemini to its cheapest model on every tier");
+        assert_eq!(route(Tier::T4, UsageMode::Eco, &agy_high), (Some("gemini-4-neon-low".into()), Effort::Low), "Eco sends Gemini to its cheapest model on every tier");
     }
 
     #[test]
@@ -645,15 +629,20 @@ mod tests {
         assert!(!used_model_fits(Provider::Codex, "gpt-6.3-astra", "gpt-6.3"), "gpt-6.3 is not a routed Codex model");
         assert!(used_model_fits(Provider::Codex, "gpt-6.3-mini", "gpt-6.3-mini"), "a configured model always fits itself");
         assert!(!used_model_fits(Provider::Codex, "gpt-6.3-mini", "gpt-6.3-astra"), "a stale stronger Codex model must not show");
-        assert!(!used_model_fits(Provider::OpenCode, "deepseek/deepseek-v4-pro", "deepseek/deepseek-flash"));
-        assert!(used_model_fits(Provider::Antigravity, "gemini-4-neon-high", "gemini-4-hydrogen-low"));
+        assert!(used_model_fits(Provider::OpenCode, "deepseek/deepseek-v4-pro", "deepseek/deepseek-flash"));
+        assert!(!used_model_fits(Provider::Antigravity, "gemini-4-neon-high", "gemini-4-hydrogen-low"));
+        assert!(used_model_fits(Provider::Antigravity, "gemini-4-neon-high", "gemini-4-neon-low"));
+        assert!(used_model_fits(Provider::Antigravity, "gemini-4-neon-xhigh", "gemini-4-neon-high"));
         assert!(used_model_fits(Provider::Antigravity, "gemini-4-neon-high", "gemini-4-neon-medium"));
         assert!(!used_model_fits(Provider::Antigravity, "gemini-4-neon-high", "gemini-4-carbon-high"), "Carbon High is not a real downroute from Neon High");
         assert!(!used_model_fits(Provider::Antigravity, "gemini-4-hydrogen-low", "gemini-4-neon-high"), "stale stronger model after switching down must not show");
         assert!(!used_model_fits(Provider::Antigravity, "gemini-4-neon-medium", "gemini-4-neon-high"), "a stale upgrade must not show");
-        assert!(!used_model_fits(Provider::Antigravity, "gemini-4-carbon-high", "gemini-4-neon-medium"), "Carbon High never routes up to Neon Medium");
-        assert!(used_model_fits(Provider::Antigravity, "gemini-4-carbon-high", "gemini-4-hydrogen-low"));
-        assert!(used_model_fits(Provider::Antigravity, "gemini-pro-orchestrator-neon", "gemini-4-hydrogen-low"));
+        assert!(used_model_fits(Provider::Antigravity, "gemini-4-carbon-high", "gemini-4-neon-medium"), "legacy High normalizes to Neon High");
+        assert!(!used_model_fits(Provider::Antigravity, "gemini-4-carbon-high", "gemini-4-neon-xhigh"));
+        assert!(!used_model_fits(Provider::Antigravity, "gemini-4-carbon-high", "gemini-4-hydrogen-low"));
+        assert!(used_model_fits(Provider::Antigravity, "gemini-4-carbon-high", "gemini-4-neon-low"));
+        assert!(!used_model_fits(Provider::Antigravity, "gemini-pro-orchestrator-neon", "gemini-4-hydrogen-low"));
+        assert!(used_model_fits(Provider::Antigravity, "gemini-pro-orchestrator-neon", "gemini-4-neon-low"));
         assert!(used_model_fits(Provider::Antigravity, "gemini-pro-orchestrator-neon", "gemini-4-neon-medium"));
         assert!(!used_model_fits(Provider::Antigravity, "gemini-4-neon-high", "gemini-pro-orchestrator-neon"));
         assert!(!used_model_fits(Provider::Antigravity, "gemini-5-neon-high", "gemini-4-hydrogen-low"));
