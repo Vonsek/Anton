@@ -304,7 +304,9 @@ final class Workspace: ObservableObject {
                 // may already be visible in Windows history, so never predict a
                 // second bubble or upload the same file a second time.
                 if !retry {
-                    var expected = contents.message
+                    // Windows trims the text before adding the first attachment line.
+                    // A quote without a typed body still has a trailing paragraph break.
+                    var expected = contents.message.trimmingCharacters(in: .whitespacesAndNewlines)
                     for path in delivery.files ?? [] {
                         if !expected.isEmpty { expected += "\n" }
                         expected += "Bifogad fil: \(path)"
