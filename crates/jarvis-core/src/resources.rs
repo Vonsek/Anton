@@ -895,6 +895,8 @@ pub trait TelemetrySource: Send {
     fn sample(&mut self, game_lock_path: Option<&std::path::Path>, job: Option<&ProcessJob>) -> TelemetrySnapshot;
 }
 
+type GpuReading = (f32, u64, u64, Option<f32>);
+
 /// Real Windows telemetry reader using `windows-sys` (zero PowerShell, zero new crates).
 pub struct WindowsTelemetry {
     #[cfg(windows)]
@@ -902,7 +904,7 @@ pub struct WindowsTelemetry {
     #[cfg(windows)]
     prev_job: Option<(u64, u64, i64)>,
     last_gpu_ms: i64,
-    cached_gpu: Option<(f32, u64, u64, Option<f32>)>,
+    cached_gpu: Option<GpuReading>,
 }
 
 impl Default for WindowsTelemetry {
@@ -948,12 +950,7 @@ impl TelemetrySource for WindowsTelemetry {
         #[cfg(not(windows))]
         let _ = job;
 
-        // Refresh NVIDIA GPU metrics at most every 8 seconds so the loop stays light.
-        if now - self.last_gpu_ms >= 8_000 {
-            self.last_gpu_ms = now;
-            self.cached_gpu = sample_nvidia_gpu();
-        }
-        if let Some((util, free_mb, total_mb, temp)) = self.cached_gpu {
+        if let Some((util, free_mb, total_mb, temp)) = self.refresh_gpu(now, sample_nvidia_gpu) {
             snap.gpu_util_pct = Some(util);
             snap.vram_free_mb = Some(free_mb);
             snap.vram_total_mb = Some(total_mb);
@@ -963,13 +960,31 @@ impl TelemetrySource for WindowsTelemetry {
     }
 }
 
-fn sample_nvidia_gpu() -> Option<(f32, u64, u64, Option<f32>)> {
-    let mut c = std::process::Command::new("nvidia-smi");
+impl WindowsTelemetry {
+    fn refresh_gpu(
+        &mut self,
+        now: i64,
+        read: impl FnOnce() -> Option<GpuReading> + Send + 'static,
+    ) -> Option<GpuReading> {
+        // Refresh NVIDIA GPU metrics at most every 8 seconds so the loop stays light.
+        if now - self.last_gpu_ms >= 8_000 {
+            self.last_gpu_ms = now;
+            self.cached_gpu = read();
+        }
+        self.cached_gpu
+    }
+}
+
+fn sample_nvidia_gpu() -> Option<GpuReading> {
+    read_gpu_metrics(&crate::providers::CliCommand::plain("nvidia-smi"))
+}
+
+fn read_gpu_metrics(cli: &crate::providers::CliCommand) -> Option<GpuReading> {
+    let mut c = cli.command();
     c.args([
         "--query-gpu=utilization.gpu,memory.free,memory.total,temperature.gpu",
         "--format=csv,noheader,nounits",
     ]);
-    crate::providers::hide_window(&mut c);
     let out = c.output().ok()?;
     if !out.status.success() {
         return None;
@@ -1550,6 +1565,156 @@ mod tests {
         alloc.update_telemetry(locked);
         assert!(alloc.is_heavy_paused());
         assert!(!alloc.admit_heavy());
+    }
+
+    #[test]
+    fn pending_heavy_reservation_respects_pause_and_keeps_its_place_on_resume() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Balanced);
+        let AcquireOutcome::Granted(running) = alloc.request("a", "dev", JobClass::Tests, "test", 1_000)
+            else { panic!("first job") };
+        let AcquireOutcome::Queued { id, .. } = alloc.request("b", "qa", JobClass::Tests, "review", 1_100)
+            else { panic!("waiting review") };
+        alloc.request("c", "dev", JobClass::Indexing, "index", 1_200);
+        assert_eq!(alloc.release(&running.id, 1_300)[0].id, id);
+
+        // A reservation is not a running child. The owner pauses before the next poll.
+        alloc.pause_heavy();
+        let reply = alloc.claim_or_request("b", "qa", JobClass::Tests, "review", 1_400);
+        assert!(matches!(&reply, AcquireOutcome::Queued { id: queued, position: 1, .. }
+            if queued == &id), "manual pause admitted work: {reply:?}");
+        let paused = alloc.status();
+        assert!(paused.active.is_empty());
+        assert_eq!(paused.queued.len(), 2);
+        assert_eq!(paused.queued[0].id, id);
+        assert_eq!(paused.queued[0].requested_at_ms, 1_100);
+        assert!(matches!(alloc.request("a", "lead", JobClass::Chat, "chat", 1_500),
+            AcquireOutcome::Granted(_)));
+
+        let promoted = alloc.resume_heavy(1_600);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id, id);
+        let AcquireOutcome::Granted(lease) =
+            alloc.claim_or_request("b", "qa", JobClass::Tests, "review", 1_700)
+            else { panic!("resume did not restore the reservation") };
+        assert_eq!(lease.id, id);
+        assert_eq!(lease.test_threads, ResourceMode::Balanced.budget().test_threads);
+        assert_eq!(alloc.release(&id, 1_800)[0].team, "c");
+    }
+
+    #[test]
+    fn pending_heavy_expiry_uses_incoming_game_lock_before_promoting_work() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Balanced);
+        let AcquireOutcome::Granted(running) = alloc.request("a", "dev", JobClass::Tests, "test", 1_000)
+            else { panic!("first job") };
+        alloc.request("b", "qa", JobClass::Tests, "review", 1_100);
+        alloc.request("c", "dev", JobClass::Indexing, "index", 1_200);
+        assert_eq!(alloc.release(&running.id, 1_300)[0].team, "b");
+        let at = 1_300 + UNCLAIMED_LEASE_TTL_MS;
+        let mut locked = calm_telemetry(at);
+        locked.game_lock_active = true;
+
+        let promoted = alloc.update_telemetry(locked);
+        assert!(promoted.is_empty(), "new game lock promoted work: {promoted:?}");
+        assert!(alloc.status().active.is_empty());
+        assert_eq!(alloc.status().queued.len(), 1);
+        assert_eq!(alloc.status().queued[0].team, "c");
+        for sample in 1..6 {
+            assert!(alloc.update_telemetry(calm_telemetry(at + sample)).is_empty());
+        }
+        let resumed = alloc.update_telemetry(calm_telemetry(at + 6));
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].team, "c");
+    }
+
+    #[test]
+    fn pending_heavy_resume_keeps_the_current_blocker_visible_until_clear() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Balanced);
+        alloc.update_telemetry(calm_telemetry(1_000));
+        let calm = alloc.status().reason;
+        let mut locked = calm_telemetry(2_000);
+        locked.game_lock_active = true;
+        alloc.update_telemetry(locked.clone());
+        let game = alloc.status().reason;
+        alloc.pause_heavy();
+        let manual = alloc.status().reason;
+        locked.taken_ms = 3_000;
+        alloc.update_telemetry(locked);
+        assert_eq!(alloc.status().reason, manual);
+        alloc.resume_heavy(3_100);
+        assert!(!alloc.status().paused_heavy);
+        assert_eq!(alloc.status().reason, game, "resume still blames an owner pause");
+
+        for sample in 1..6 {
+            alloc.update_telemetry(calm_telemetry(3_100 + sample));
+            let recovering = alloc.status();
+            assert!(!recovering.admit_heavy);
+            assert_ne!(recovering.reason, game, "the game lock is no longer active");
+            assert_ne!(recovering.reason, manual);
+            assert_ne!(recovering.reason, calm, "admission is not open yet");
+        }
+        alloc.update_telemetry(calm_telemetry(3_106));
+        assert!(alloc.admit_heavy());
+        assert_eq!(alloc.status().reason, calm);
+    }
+
+    #[test]
+    fn gpu_probe_returns_without_waiting_for_a_slow_sensor() {
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let mut telemetry = WindowsTelemetry::default();
+        let reading = (41.0, 900, 1_000, Some(56.0));
+        let (ready, started) = channel();
+        let (release, gate) = channel();
+        // This is the refresh called with the supervisor's job mutex held.
+        // Hold only a synthetic reader; no OS sensors are queried here.
+        let now = Instant::now();
+        let first = telemetry.refresh_gpu(10_000, move || {
+            ready.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(2)).ok()?;
+            Some(reading)
+        });
+        let elapsed = now.elapsed();
+        println!("GPU poll with a blocked reader returned after {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(500), "job controls waited on the GPU reader");
+        assert!(first.is_none());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(telemetry.refresh_gpu(10_001, || None), None);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while telemetry.refresh_gpu(10_002, || None).is_none() {
+            assert!(Instant::now() < deadline, "the completed reading was never published");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(telemetry.refresh_gpu(10_003, || None), Some(reading));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_probe_discards_late_output_and_accepts_the_next_reading() {
+        use crate::providers::CliCommand;
+        use std::time::{Duration, Instant};
+
+        let fast = CliCommand {
+            program: "cmd.exe".into(),
+            prefix_args: vec!["/D".into(), "/C".into(), "echo 41,900,1000,56 & rem".into()],
+        };
+        let reading = (41.0, 900, 1_000, Some(56.0));
+        assert_eq!(read_gpu_metrics(&fast), Some(reading));
+        let stalled = CliCommand {
+            program: "powershell.exe".into(),
+            prefix_args: vec![
+                "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                "Start-Sleep -Seconds 5; Write-Output '41,900,1000,56'; exit 0 #".into(),
+            ],
+        };
+        let now = Instant::now();
+        let late = read_gpu_metrics(&stalled);
+        let elapsed = now.elapsed();
+        println!("GPU probe using a five-second fixture returned after {elapsed:?} with {late:?}");
+        assert_eq!(late, None, "a stalled reader must not report a stale measurement");
+        assert!(elapsed < Duration::from_secs(4), "GPU child did not time out");
+        assert_eq!(read_gpu_metrics(&fast), Some(reading));
     }
 
     #[test]

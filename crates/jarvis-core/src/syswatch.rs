@@ -151,9 +151,12 @@ fn drives_and_ram() -> (Vec<Drive>, f64, f64) {
 }
 
 fn gpus() -> Vec<Gpu> {
-    let mut c = std::process::Command::new("nvidia-smi");
+    gpus_from(&crate::providers::CliCommand::plain("nvidia-smi"))
+}
+
+fn gpus_from(cli: &crate::providers::CliCommand) -> Vec<Gpu> {
+    let mut c = cli.command();
     c.args(["--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"]);
-    crate::providers::hide_window(&mut c);
     let Ok(out) = c.output() else { return vec![] };
     String::from_utf8_lossy(&out.stdout)
         .lines()
@@ -241,6 +244,43 @@ pub fn cleanup(i: usize) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_probe_ignores_failed_command_output_and_preserves_multiple_gpus() {
+        let command = |suffix: &str| crate::providers::CliCommand {
+            program: "cmd.exe".into(),
+            prefix_args: vec![
+                "/D".into(), "/C".into(),
+                format!("echo Device A,41,90,1000,56 & echo Device B,37,44,300,49 & {suffix}rem"),
+            ],
+        };
+        let rows = gpus_from(&command(""));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "Device A");
+        assert_eq!(rows[1].temp_c, 49.0);
+        assert!(gpus_from(&command("exit /B 2 & ")).is_empty(), "failed probe published partial CSV");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_probe_does_not_hold_the_system_snapshot_open_for_a_stalled_driver() {
+        use std::time::{Duration, Instant};
+
+        let stalled = crate::providers::CliCommand {
+            program: "powershell.exe".into(),
+            prefix_args: vec![
+                "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                "Start-Sleep -Seconds 5; Write-Output 'Device A,41,90,1000,56'; exit 0 #".into(),
+            ],
+        };
+        let now = Instant::now();
+        let rows = gpus_from(&stalled);
+        let elapsed = now.elapsed();
+        println!("System GPU probe with five-second fixture: {elapsed:?}, {} readings", rows.len());
+        assert!(rows.is_empty(), "late GPU output was treated as a current reading");
+        assert!(elapsed < Duration::from_secs(4), "the system snapshot waited for the driver");
+    }
 
     #[test]
     fn parses_processes_and_warns() {
