@@ -108,6 +108,33 @@ fn releasing_outside_the_resized_board_does_not_create_a_draft() {
 }
 
 #[test]
+fn dropping_outside_the_resized_board_does_not_move_a_task() {
+    let env = seed();
+    let db = store(&env);
+    let task = db.task_by_number(&env.team_id, 5).unwrap();
+    let target = db.task_by_number(&env.team_id, 6).unwrap();
+    let mut h = tasks(&env);
+    let from = h.get_by_label(&task.title).rect().center();
+    let to = h.get_by_label(&target.title).rect().center();
+    h.hover_at(from);
+    h.step();
+    h.drag_at(from);
+    h.step();
+    h.hover_at(from + egui::vec2(20., 0.));
+    h.step();
+    h.hover_at(to);
+    h.step();
+    h.set_size(egui::vec2(to.x + 4., 920.));
+    h.drop_at(to);
+    settle(&mut h);
+    assert!(h.ctx.content_rect().contains(to));
+    assert!(to.x > h.ctx.content_rect().right() - crate::theme::S5);
+    assert!(h.state().dialog.is_none());
+    assert_eq!(db.task(&task.id).unwrap().status, TaskStatus::Review);
+    assert_eq!(db.task(&target.id).unwrap().status, TaskStatus::Done);
+}
+
+#[test]
 fn cross_project_counts_keep_old_tasks_and_separate_test_evidence_from_runtime() {
     let env = seed();
     let mut db = store(&env);
@@ -163,4 +190,19 @@ fn cross_project_counts_keep_old_tasks_and_separate_test_evidence_from_runtime()
     assert!(h.query_by_label("2 av 3 klara på tavlorna").is_some());
     assert!(h.query_by_label("Testad aaaaaaaa · I drift").is_none());
     assert_eq!(h.query_all_by_label("Test och drift ej bekräftade").count(), 2);
+}
+
+#[test]
+fn keyboard_activation_of_a_visible_card_does_not_require_pointer_hover() {
+    let env = seed();
+    let task = store(&env).task_by_number(&env.team_id, 6).unwrap();
+    let mut h = tasks(&env);
+    let label = format!("Uppgift {}: {}, {}", task.number, task.title, task.status.label());
+    h.hover_at(egui::pos2(4., 4.));
+    h.step();
+    h.get_by_label(&label).focus();
+    settle(&mut h);
+    h.key_press(egui::Key::Enter);
+    settle(&mut h);
+    assert!(matches!(&h.state().dialog, Some(Dialog::Task(edit)) if edit.task.id == task.id));
 }

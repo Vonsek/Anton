@@ -8,6 +8,13 @@ use jarvis_core::model::*;
 #[derive(Clone)]
 struct DragTask(String);
 
+// Egui picks a pointer target from the previous frame. Only accept the release
+// on its current visible area. Keyboard and accessibility clicks have no point.
+fn clicked_in_view(response: egui::Response) -> bool {
+    response.clicked()
+        && response.interact_pointer_pos().is_none_or(|point| response.interact_rect.contains(point))
+}
+
 pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView) {
     let id = tv.id().to_string();
     let goal = crate::goal::progress(&tv.tasks);
@@ -20,7 +27,7 @@ pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView
         }
         ui.label(RichText::new(format!("{open_n} öppna · {done_n} klara")).size(14.0).color(pal().ink2));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add(secondary("+ Ny uppgift")).clicked() {
+            if clicked_in_view(ui.add(secondary("+ Ny uppgift"))) {
                 crate::dialogs::open_new_task(app, &id);
             }
         });
@@ -71,7 +78,7 @@ pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView
                         .fill(theme::mix(pal().page, task_color(status), if theme::is_dark() { 0.065 } else { 0.045 }))
                         .corner_radius(CornerRadius::same(theme::R_LG))
                         .inner_margin(Margin::same(8));
-                    let (_, dropped) = ui.dnd_drop_zone::<DragTask, ()>(frame, |ui| {
+                    let (zone, dropped) = ui.dnd_drop_zone::<DragTask, ()>(frame, |ui| {
                         ui.set_min_height(height - 20.0);
                         ui.set_width(col_w - 16.0);
                         ui.horizontal(|ui| {
@@ -95,8 +102,8 @@ pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView
                                 if target.dragged() {
                                     drag_preview(ui, &target, t);
                                 }
-                                let clicked = target.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Klicka för att öppna, dra för att flytta").clicked();
+                                let clicked = clicked_in_view(target.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Klicka för att öppna, dra för att flytta"));
                                 match tile.inner {
                                     Some(CardAction::Left) => moved = Some((t.id.clone(), TaskStatus::ALL[ci - 1])),
                                     Some(CardAction::Right) => moved = Some((t.id.clone(), TaskStatus::ALL[ci + 1])),
@@ -122,7 +129,7 @@ pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView
                             ui.painter().text(egui::pos2(r.center().x, r.bottom() - 4.0), egui::Align2::CENTER_BOTTOM, "Fler \u{E136}", egui::FontId::proportional(12.0), pal().ink2);
                         }
                     });
-                    if let Some(d) = dropped {
+                    if let Some(d) = dropped.filter(|_| ui.rect_contains_pointer(zone.response.interact_rect)) {
                         moved = Some((d.0.clone(), status));
                     }
                 });
@@ -232,26 +239,27 @@ fn card(ui: &mut egui::Ui, t: &Task, col: usize) -> Option<CardAction> {
             ui.style_mut().interaction.selectable_labels = false;
             // Narrow columns (high scaling, small window): drop the arrows, dragging still moves cards.
             let roomy = ui.available_width() >= 190.0;
+            let worker = t.checkout_by.as_deref().or(t.assignee.as_deref());
             ui.horizontal(|ui| {
                 if !roomy {
                     ui.label(RichText::new(format!("#{}", t.number)).size(12.0).color(pal().ink3));
-                    if let Some(a) = &t.assignee {
+                    if let Some(a) = worker {
                         ui.label(RichText::new(jarvis_core::supervisor::one_line(a, 12)).size(12.0).color(pal().ink2));
                     }
                     return;
                 }
                 ui.label(RichText::new(format!("#{}", t.number)).size(12.0).color(pal().ink3));
-                if let Some(a) = &t.assignee {
+                if let Some(a) = worker {
                     ui.label(RichText::new(a).size(12.0).color(name_color(a)));
                 } else {
                     ui.label(RichText::new("ingen ägare").size(12.0).color(pal().ink3));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if col + 1 < TaskStatus::ALL.len() && ui.add(ghost("\u{E13A}")).on_hover_text(format!("Flytta till {}", TaskStatus::ALL[col + 1].label())).clicked() {
+                    if col + 1 < TaskStatus::ALL.len() && clicked_in_view(ui.add(ghost("\u{E13A}")).on_hover_text(format!("Flytta till {}", TaskStatus::ALL[col + 1].label()))) {
                         action = Some(CardAction::Right);
                     }
-                    if col > 0 && ui.add(ghost("\u{E138}")).on_hover_text(format!("Flytta till {}", TaskStatus::ALL[col - 1].label())).clicked() {
+                    if col > 0 && clicked_in_view(ui.add(ghost("\u{E138}")).on_hover_text(format!("Flytta till {}", TaskStatus::ALL[col - 1].label()))) {
                         action = Some(CardAction::Left);
                     }
                 });
