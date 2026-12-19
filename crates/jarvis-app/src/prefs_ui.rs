@@ -271,6 +271,8 @@ enum MemAction {
 }
 
 mod private_notes;
+#[cfg(test)]
+mod shared_memory;
 
 pub fn memory(app: &mut JarvisApp, ui: &mut egui::Ui) {
     if private_notes::show(app, ui) {
