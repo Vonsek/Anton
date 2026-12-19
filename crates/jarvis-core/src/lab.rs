@@ -138,7 +138,11 @@ pub(crate) fn verify_while(
             let script = builds.path().join("node_suite.cjs");
             fs::write(&script, include_str!("lab/node_suite.cjs"))?;
             let mut node = Command::new("node");
-            node.arg(script.canonicalize()?);
+            // The test copy and runner directory are siblings. Node 22 on
+            // Windows rejects Rust's canonical drive prefix before startup.
+            let folder = builds.path().file_name()
+                .ok_or_else(|| anyhow::anyhow!("Missing temporary runner directory."))?;
+            node.arg(Path::new("..").join(folder).join("node_suite.cjs"));
             node
         };
         runner.env_clear();
