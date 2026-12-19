@@ -28,6 +28,30 @@ fn flash_only_anton_creates_neon_plan_and_review() {
     assert!(store.pending_inbox(&developer.id).unwrap().is_empty());
 }
 
+#[test]
+fn anton_flow_repeat_after_restart_reuses_request_and_respects_owner_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("test.db");
+    let mut store = Store::open(&db).unwrap();
+    let first = delegate(&mut store, "Batch", "Fixa testerna", Some(&["developer".into()])).unwrap();
+    let team = store.team_by_name("Batch").unwrap().unwrap();
+    let lead = store.lead(&team.id).unwrap();
+    let request = store.pending_inbox(&lead.id).unwrap()[0].id.clone();
+    assert!(first.contains(&request));
+    store.set_meta(&start_key(&team.id), "").unwrap();
+    set_owner_stopped(&store, &team.id, true).unwrap();
+    drop(store);
+    let mut store = Store::open(&db).unwrap();
+    let duplicate = delegate(&mut store, "Batch", "  FIXA   testerna ", None).unwrap();
+    assert_eq!(store.pending_inbox(&lead.id).unwrap().len(), 1);
+    assert!(duplicate.contains(&request) && duplicate.contains("stopped"),"{duplicate}");
+    assert!(requested_starts(&store).unwrap().is_empty());
+    let other = delegate(&mut store, "Batch", "Fixa bilderna", None).unwrap();
+    assert!(!other.contains(&request));
+    assert_eq!(store.pending_inbox(&lead.id).unwrap().len(), 2);
+    assert!(requested_starts(&store).unwrap().is_empty());
+}
+
 pub fn start_key(id: &str) -> String {
     format!("{QUEUE}{id}")
 }
@@ -117,15 +141,33 @@ pub fn delegate(store: &mut Store, name: &str, text: &str, roles: Option<&[Strin
         None if roles.is_some() => create(store, name, roles.unwrap_or_default())?,
         _ => anyhow::bail!("Okänt projekt. Använd list_teams."),
     };
-    let msg = store.send_message(&team.id, REQUEST, "lead", text)?;
-    if is_owner_stopped(store, &team.id) {
-        return Ok(format!(
-            "Queued request {} for {}, but the owner stopped this team manually so it was not started. Tell the owner it is stopped.",
-            msg.id, team.name
-        ));
+    // The inbox entry and the request to wake the team commit together.
+    // Replayed handoffs keep their original ID without starting the team twice.
+    let tx = rusqlite::Transaction::new_unchecked(
+        store.conn(), rusqlite::TransactionBehavior::Immediate,
+    )?;
+    ensure!(!crate::monitor::anton_paused(store)?, "Automatisk delegering är pausad");
+    let outcome = crate::org::route_to_team(
+        store, &team.id, REQUEST, text, None, crate::org::DEFAULT_ROUTE_DEDUPE_WINDOW_MS,
+    )?;
+    let stopped = is_owner_stopped(store, &team.id);
+    let response = match outcome {
+        crate::org::RouteOutcome::Routed { message, .. } => {
+            if !stopped {
+                store.set_meta(&start_key(&team.id), &team.id)?;
+            }
+            format!("Queued request {} for {}.", message.id, team.name)
+        }
+        crate::org::RouteOutcome::Deduplicated { existing_message_id, .. } => {
+            let id = existing_message_id.ok_or_else(|| anyhow!("Det gamla uppdraget saknar meddelande. Inget skickades igen."))?;
+            format!("Request {id} for {} already exists. No duplicate was sent.", team.name)
+        }
+    };
+    tx.commit()?;
+    if stopped {
+        return Ok(format!("{response} The owner stopped this team manually so it was not started. Tell the owner it is stopped."));
     }
-    store.set_meta(&start_key(&team.id), &team.id)?;
-    Ok(format!("Queued request {} for {}. Wait for its report. Do not claim completion.", msg.id, team.name))
+    Ok(format!("{response} Wait for its report. Do not claim completion."))
 }
 
 pub fn report(store: &Store, team: &str, sender: &str, request: &str, text: &str) -> Result<String> {

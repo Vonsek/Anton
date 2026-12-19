@@ -1557,6 +1557,9 @@ pub fn route_to_team(
         let explicit = explicit_key.map(str::trim).filter(|s| !s.is_empty());
         let idem_key = match explicit {
             Some(k) => k.to_string(),
+            // The sender determines who receives the reply. A direct message
+            // from the owner may never consume a private Anton handoff.
+            None if from == crate::delegation::REQUEST => format!("anton:{}", route_key_for_content(&team.id, trimmed)),
             None => route_key_for_content(&team.id, trimmed),
         };
         let now = now_ms();
