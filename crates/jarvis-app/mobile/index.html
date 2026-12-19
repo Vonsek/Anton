@@ -891,7 +891,7 @@ function renderGoal() {
   <div><strong>${label('Marked as done')} · ${g.done}/${g.total}</strong><small>${label('Whole project board')}<br>${label('Tests and deployment are tracked separately.')}</small></div></div>
   ${milestones}
   ${stages.map(([status,name,n,tone])=>`<section class="stage ${status==='inprogress'&&n?'live-stage':''}" style="--tone:var(--${tone})"><h3>${label(name)}<span>${n}</span></h3>
-  ${status==='done'?`<small>${label('Completed in the last 24 hours')}</small>`:''}
+  ${status==='done'?`<small>${label('Showing only completed tasks updated in the last 24 hours')}</small>`:''}
   ${(T.tasks||[]).filter(t=>t.status===status).map(t=>`<article>${esc(t.title)}<small>#${t.n} · ${esc(t.who||word('Unassigned'))}</small></article>`).join('')}</section>`).join('')}</div></div>`;
 }
 function renderGraph() {

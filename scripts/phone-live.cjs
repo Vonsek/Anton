@@ -520,7 +520,10 @@ async function liveRoadmapPosition(browser) {
   milestones[2].tasks[7].status = 'missing';
   const detail = {
     id:'one', name:'River', members:[], perms:[], messages:[],
-    tasks:[{n:2, title:'Recent completion', status:'done', who:'Builder'}],
+    tasks:[
+      {n:2, title:'Recently edited completion', status:'done', who:'Builder'},
+      ...[3,4,7,8,11,12].map(n => ({n, title:'Active work ' + n, status:'inprogress', who:'Builder'})),
+    ],
     goal:{done:6, total:12, planned:0, review:0, working:6, percent:50},
     roadmap:{title:'Cross-project delivery', done:12, total:24, milestones},
   };
@@ -535,6 +538,19 @@ async function liveRoadmapPosition(browser) {
   assert.equal(await map.locator('.milestones article').filter({hasText:'Verified by tests'}).count(), 6);
   assert.equal(await map.locator('.milestones article').filter({hasText:'Running on Windows'}).count(), 3);
   assert.equal(await map.locator('.milestones article').filter({hasText:'Unavailable'}).count(), 1);
+  const step = i => map.locator('.milestones article').filter({hasText:'Design item ' + i}).textContent();
+  assert.match(await step(0), /Marked as done.*Verified by tests.*Running on Windows/);
+  assert.match(await step(1), /Marked as done.*Verified by tests.*Deployment unconfirmed/);
+  assert.match(await step(2), /Marked as done.*Not verified.*Deployment unconfirmed/);
+  assert.match(await step(4), /Working.*Not verified.*Deployment unconfirmed/);
+  const done = map.locator('section.stage').filter({hasText:'Recently edited completion'});
+  assert.equal(await map.locator('section.stage').filter({hasText:'Active work'}).locator('article').count(), 6);
+  assert.equal(await map.getByText('Showing only completed tasks updated in the last 24 hours').count(), 1);
+  assert.equal(await done.locator('h3 span').textContent(), '6', 'the heading must cover the whole board');
+  assert.equal(await done.locator('article').count(), 1, 'only one completed task was updated recently');
+  assert.equal(await done.locator('small').first().textContent(),
+    'Showing only completed tasks updated in the last 24 hours',
+    'a recent edit to an old task is not a recent completion');
   const marker = map.locator('.milestones article').filter({hasText:'Build item 3'});
   const before = await marker.evaluate(row => {
     const area = row.closest('.goalmap');
