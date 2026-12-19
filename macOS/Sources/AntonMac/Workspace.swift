@@ -31,6 +31,7 @@ final class Workspace: ObservableObject {
     private let transport: HostTransport
     private var generation = UUID()
     private var poll: UUID?
+    private var navigation = UUID()
     private var beforeEdit: [ChatID: Draft] = [:]
     private var requested: [ChatID: String] = [:]
     private struct Delivery {
@@ -151,6 +152,7 @@ final class Workspace: ObservableObject {
     func open(_ choice: ChatID) async {
         guard service != nil else { return }
         showLatest()
+        navigation = UUID()
         poll = nil
         _ = reduce(.openChat(choice))
         await refresh()
@@ -379,8 +381,15 @@ final class Workspace: ObservableObject {
     // visible. Do not let a second tap approve or start the same work.
     private func finishControl(_ identity: UUID) async {
         guard identity == generation else { return }
-        await loadLatest()
-        if identity == generation { working = false }
+        // Opening another chat invalidates the poll while working blocks its
+        // replacement. Repeat the read only, including a switch away and back.
+        var selection: UUID
+        repeat {
+            selection = navigation
+            await loadLatest()
+            guard identity == generation else { return }
+        } while selection != navigation && !Task.isCancelled
+        working = false
     }
 
     func perform(_ operation: (API) -> URLRequest) async {
