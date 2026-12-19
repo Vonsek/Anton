@@ -270,10 +270,12 @@ enum MemAction {
     CancelEdit,
 }
 
-#[cfg(test)]
 mod private_notes;
 
 pub fn memory(app: &mut JarvisApp, ui: &mut egui::Ui) {
+    if private_notes::show(app, ui) {
+        return;
+    }
     let changed = collapsible_section(ui, "project-advice", "Vad Anton har lärt sig", "", false, |ui| {
         use jarvis_core::shadow::Version;
         let mut enabled = app.prefs.shadow_version == Version::LinUcb1;
