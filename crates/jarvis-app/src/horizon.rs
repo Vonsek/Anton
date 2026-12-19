@@ -449,8 +449,8 @@ mod tests {
     fn glod_only_builds_meshes_for_visible_chat_rows() {
         let ctx = Context::default();
         let mut fixture = None;
-        let out = ctx.run_ui(Default::default(), |ui| {
-            // egui must create its font atlas before any application texture.
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            // Retain the fixture until after egui has submitted the shapes.
             let texture = ui.ctx().load_texture(
                 "test avatar", ColorImage::new([1, 1], vec![Color32::WHITE]), TextureOptions::LINEAR,
             );
@@ -469,6 +469,9 @@ mod tests {
             }
             ui.ctx().data_mut(|d| d.remove::<Animation>(key()));
         });
+        // This headless check inspects meshes without consuming GPU commands.
+        // Discard the deltas before any assertion, including on failure.
+        out.textures_delta.clear();
         let id = fixture.as_ref().expect("fixture must be drawn").id();
         let count = out.shapes.iter().filter(|s| {
             matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == id)
