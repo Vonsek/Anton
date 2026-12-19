@@ -267,6 +267,7 @@ if (location.search.includes('k=')) history.replaceState(null, '', '/');
 
 let lastHtml = '', S = null, view = 'list', teamId = null, T = null, drafts = {}, attached = {}, attachTarget = null, lastSpoken = 0, firstLoad = true, gzoom = 1, agentName = null;
 let searchQ = '', searchHits = [], searchTimer = null;
+let searchGeneration = 0, searching = false, searchError = '';
 // Compare accepted replies instead of dropping slow replies on every polling interval.
 let teamSent = 0, teamApplied = 0, stateSent = 0, stateApplied = 0;
 let speakOn = localStorage.getItem('speak') !== '0';
@@ -640,7 +641,9 @@ function renderList() {
       `<button class="chat-row" ${attr({a:'open', team:m.team})}><span class="cr-main"><span class="cr-top"><span class="cr-name">${esc(m.team_name)} · ${esc(m.from)}</span><span class="cr-time">${ago(m.at)}</span></span><span class="cr-prev">${esc(m.text)}</span></span></button>`
     ).join('') + `</div>`;
   }
-  if (q && !rows && !searchHits.length) h += `<div class="calm">${label('No matches')} ”${esc(searchQ.trim())}”.</div>`;
+  if (q && searching) h += `<div class="calm" role="status">${label('Searching')}…</div>`;
+  else if (q && searchError) h += `<div class="calm" role="alert">${esc(searchError)}</div>`;
+  else if (q && !rows && !searchHits.length) h += `<div class="calm">${label('No matches')} ”${esc(searchQ.trim())}”.</div>`;
   h += `<div class="bar">${compose('jarvis', word('Write a message'))}</div>`;
   return h;
 }
@@ -825,7 +828,7 @@ document.addEventListener('click', e => {
     case 'zin': setZoom(gzoom * 1.25); break;
     case 'zout': setZoom(gzoom / 1.25); break;
     case 'zreset': gzoom = 1; setZoom(1); break;
-    case 'clear-search': searchQ = ''; searchHits = []; render(); $('#search')?.focus(); break;
+    case 'clear-search': setSearch(''); render(); $('#search')?.focus(); break;
     case 'pause-heavy': act('pause-heavy', {}, word('Paused')); break;
     case 'resume-heavy': act('resume-heavy', {}, word('Working')); break;
     case 'stop-agent': act('interrupt', {member: d.member}, word('Stopped')); break;
@@ -846,18 +849,36 @@ $('#filepick').onchange = async e => {
     } catch (err) { toast(err.message, true); }
   }
 };
+function setSearch(value) {
+  clearTimeout(searchTimer);
+  const generation = ++searchGeneration;
+  searchQ = value;
+  searchHits = [];
+  searchError = '';
+  const query = value.trim();
+  searching = !!query;
+  if (!query) return;
+  searchTimer = setTimeout(async () => {
+    try {
+      const result = await api('/api/search?q=' + encodeURIComponent(query));
+      if (generation !== searchGeneration) return;
+      if (!Array.isArray(result.hits)) throw new Error(word('The server returned an unexpected response.'));
+      searchHits = result.hits;
+    } catch (error) {
+      if (generation !== searchGeneration) return;
+      searchError = error.message || word('The Windows PC could not perform this action.');
+    }
+    searching = false;
+    render();
+  }, 180);
+}
+
 document.addEventListener('input', e => {
   const t = e.target;
   if (t.tagName === 'TEXTAREA' && t.dataset.box) { drafts[t.dataset.box] = t.value; grow(t); }
   else if (t.id === 'search') {
-    searchQ = t.value;
-    clearTimeout(searchTimer);
-    if (!searchQ.trim()) { searchHits = []; render(); return; }
+    setSearch(t.value);
     render();
-    searchTimer = setTimeout(async () => {
-      try { const r = await api('/api/search?q=' + encodeURIComponent(searchQ.trim())); searchHits = r.hits || []; render(); }
-      catch (_) {}
-    }, 180);
   }
 });
 
@@ -899,7 +920,7 @@ function markOpenChatRead() {
 
 async function openChat(id) {
   convCancelPending();
-  searchQ = ''; searchHits = [];
+  setSearch('');
   teamApplied = teamSent; // Invalidate the previous visit, including A → B → A.
   view = 'chat'; teamId = id; T = null; gzoom = 1; agentName = null; render();
   if (id !== 'jarvis') await pollTeam();

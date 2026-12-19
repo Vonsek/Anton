@@ -101,6 +101,38 @@ async function liveDraft(browser) {
   await page.close();
 }
 
+async function searchOrder(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  let release;
+  const slow = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/search?*', async route => {
+    const term = new URL(route.request().url()).searchParams.get('q');
+    if (term === 'earlier') await slow;
+    if (term === 'failure') return route.fulfill({status:503, json:{error:'Search offline'}});
+    return route.fulfill({json:{hits:[{team:'one', team_name:'Example', from:'Lead',
+      text:term + ' result', at:Date.now(), id:'hit'}]}});
+  });
+  const box = page.locator('#search');
+  const sent = page.waitForRequest('**/api/search?q=earlier');
+  await box.fill('earlier');
+  await sent;
+  await box.fill('current');
+  await page.getByText('current result').waitFor({timeout:4000});
+  const finished = page.waitForResponse('**/api/search?q=earlier');
+  release();
+  await finished;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.getByText('current result').count(), 1, 'a stale request replaced the current search');
+  await box.fill('failure');
+  assert.equal(await page.getByText('current result').count(), 0, 'old hits stayed under a different term');
+  await page.getByText('Search offline').waitFor({timeout:4000});
+  assert.equal(await page.locator('.calm').getByText(/No matches/).count(), 0, 'an error was shown as no matches');
+  await page.click('[data-a="clear-search"]');
+  assert.equal(await box.inputValue(), '');
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function languages(browser) {
   const {page, state, errors} = await phone(browser, 'en-US');
   const selector = page.locator('#language');
@@ -166,6 +198,7 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await searchOrder(browser);
       await languages(browser);
       console.log(engine.name(), 'language selection, persistence, approval labels, chat and right-to-left layout passed');
       await liveDraft(browser);
