@@ -19,6 +19,8 @@ actor FixtureHost: HostTransport {
     func holdAfterDecision() { waitAfterDecision = true }
     private var projectStatus = 200
     func projectResponds(with status: Int) { projectStatus = status }
+    private var dropNext = false
+    func loseNextAnswer() { dropNext = true }
     private var echoUpload = false
     func includeUploadedMessage() { echoUpload = true }
     private var code = 200
@@ -54,6 +56,9 @@ actor FixtureHost: HostTransport {
                 break
             }
             json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
+        case "/api/say" where dropNext:
+            dropNext = false
+            throw URLError(.networkConnectionLost)
         case "/api/interrupt":
             if let status = interruptStatus {
                 interruptStatus = 200
@@ -128,6 +133,54 @@ final class WorkspaceTests: XCTestCase {
         await model.refresh()
         XCTAssertEqual(model.lines.filter(\.isMine).map(\.messageID), ["upload1"])
         XCTAssertTrue(model.state.pending[.team("p"), default: []].isEmpty)
+    }
+
+    @MainActor
+    func testLostMessageAcknowledgmentCanBeRetriedWithoutAnotherUploadOrBubble() async throws {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("Fixture".utf8).write(to: file)
+        addTeardownBlock { try FileManager.default.removeItem(at: file) }
+        model.draft.file = file
+        model.draft.text = "See note"
+        await host.loseNextAnswer()
+        await model.send()
+        XCTAssertNotNil(model.alert)
+        XCTAssertEqual(model.draft.file, file)
+        XCTAssertEqual(model.draft.text, "See note")
+        await host.includeUploadedMessage()
+        await model.refresh()
+        XCTAssertEqual(model.lines.filter(\.isMine).count, 1)
+        await model.send()
+        let requests = await host.requests
+        let sent = requests.filter { $0.url?.path == "/api/say" }
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(requests.filter { $0.url?.path == "/api/upload" }.count, 1)
+        let keys = sent.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }
+        XCTAssertEqual(keys.count, 2)
+        XCTAssertEqual(Set(keys).count, 1)
+        XCTAssertTrue(model.state.pending[.team("p"), default: []].isEmpty)
+        XCTAssertFalse(model.draft.hasContent)
+        XCTAssertNil(model.alert)
+    }
+
+    @MainActor
+    func testNewAndChangedDraftsUseDistinctDeliveryIdentifiers() async {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await host.loseNextAnswer()
+        for text in ["Old", "New", "New"] {
+            model.draft.text = text
+            await model.send()
+        }
+        let sent = await host.requests.filter { $0.url?.path == "/api/say" }
+        let keys = sent.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }
+        XCTAssertEqual(sent.count, 3)
+        XCTAssertEqual(Set(keys).count, 3)
     }
 
     @MainActor
