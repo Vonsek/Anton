@@ -224,7 +224,14 @@ final class Workspace: ObservableObject {
                     files = [try await service.upload(url, to: target)]
                     guard identity == generation else { return }
                 }
-                _ = reduce(.sendStarted(target, text: contents.message, localID: pending, at: now))
+                // Match the exact Windows history format, including file-only
+                // messages. Keep the wire payload separate to avoid adding files twice.
+                var expected = contents.message
+                for path in files ?? [] {
+                    if !expected.isEmpty { expected += "\n" }
+                    expected += "Bifogad fil: \(path)"
+                }
+                _ = reduce(.sendStarted(target, text: expected, localID: pending, at: now))
                 try await service.action(service.api.say(contents.message, to: target, files: files))
             }
             guard identity == generation else { return }
