@@ -165,6 +165,42 @@ async function stopEveryWorkingMember(browser) {
   await page.close();
 }
 
+async function explicitRetryAfterLostAcknowledgment(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  const deliveries = new Map(), attempts = [];
+  await page.route('**/api/say', async route => {
+    const key = await route.request().headerValue('Idempotency-Key');
+    attempts.push(key);
+    if (!deliveries.has(key)) deliveries.set(key, route.request().postDataJSON());
+    if (attempts.length === 1 || attempts.length === 4) return route.abort('failed');
+    return route.fulfill({json:{ok:true}});
+  });
+  await page.click('.start[data-team="jarvis"]');
+  const editor = page.locator('#in-jarvis');
+  const send = async text => {
+    await editor.fill(text);
+    await page.locator('.send').tap();
+    await page.waitForFunction(() => !document.querySelector('.send')?.disabled, null, {timeout:3000});
+  };
+  await send('Continue');
+  await page.locator('#toast.err').waitFor({state:'attached',timeout:3000});
+  assert.equal(await editor.inputValue(), 'Continue');
+  assert.equal(attempts.length, 1, 'a lost response must not trigger an automatic retry');
+  assert.ok(attempts[0], 'no stable ID for a retry');
+  await send('Continue');
+  await page.waitForFunction(() => document.querySelector('#in-jarvis').value === '', null, {timeout:3000});
+  assert.equal(attempts[0], attempts[1], 'manual retry could repeat an accepted request');
+  await send('Continue');
+  assert.notEqual(attempts[1], attempts[2], 'fresh message with identical text must still send');
+  await send('First idea');
+  await page.locator('#toast.err').waitFor({state:'attached',timeout:3000});
+  await send('Second idea');
+  assert.notEqual(attempts[3], attempts[4], 'edited text inherited an earlier ticket');
+  assert.equal(deliveries.size, 4);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function deliveredBeforeDisconnect(browser) {
   const {page, errors} = await phone(browser, 'en');
   const requests = [];
@@ -463,6 +499,8 @@ async function main() {
       console.log(engine.name(), 'stop reached every active member after one refused');
       await oneApprovalAtATime(browser);
       console.log(engine.name(), 'one decision per request, retry after a refused action');
+      await explicitRetryAfterLostAcknowledgment(browser);
+      console.log(engine.name(), 'lost responses keep delivery IDs until a manual retry succeeds');
       await deliveredBeforeDisconnect(browser);
       console.log(engine.name(), 'confirmed delivery survived the next refresh failing');
       await cancelDelayedMic(browser);

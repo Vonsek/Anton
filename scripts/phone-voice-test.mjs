@@ -110,6 +110,7 @@ function makeEnv(reducedMotion = false, holdTeams = false) {
   };
 
   const sandbox = {
+    crypto: globalThis.crypto,
     matchMedia: () => ({ matches: reducedMotion }),
     document: doc, window, navigator, speechSynthesis: speech, SpeechSynthesisUtterance: Utterance,
     location: { search: '' }, history: { replaceState() {} }, localStorage: { getItem: key => key === 'conv' ? '1' : null, setItem() {} },

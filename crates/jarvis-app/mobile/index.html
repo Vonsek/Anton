@@ -346,9 +346,10 @@ async function readReply(response) {
   return payload;
 }
 
-async function api(path, body) {
+async function api(path, body, requestKey) {
   const r = await fetch(path, body === undefined ? {headers:{'X-Jarvis-Key':KEY}} :
-    {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type': body instanceof Blob ? 'audio/wav' : 'application/json'}, body: body instanceof Blob ? body : JSON.stringify(body)});
+    {method:'POST', headers:{'X-Jarvis-Key':KEY,...(requestKey ? {'Idempotency-Key':requestKey} : {}),
+      'Content-Type': body instanceof Blob ? 'audio/wav' : 'application/json'}, body: body instanceof Blob ? body : JSON.stringify(body)});
   const result = await readReply(r);
   if (body !== undefined && (body instanceof Blob ? typeof result.text !== 'string' : result.ok !== true)) {
     throw new Error(result.error || word('The server returned an unexpected response.'));
@@ -580,6 +581,19 @@ async function sendText(id, raw) {
   else { await act('say', {text, team: id, to: 'lead'}, word('Sent') + ' · ' + word('Lead')); await pollTeam(); }
 }
 
+// Remember only the most recent unconfirmed draft in each conversation.
+// A manual retry uses the same ID. An edited or newly accepted send does not.
+const unconfirmed = new Map();
+function postKey(chat, payload) {
+  const serialized = JSON.stringify(payload);
+  const previous = unconfirmed.get(chat);
+  if (previous?.serialized === serialized) return previous.key;
+  const key = crypto.randomUUID?.() ??
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  unconfirmed.set(chat, {serialized, key});
+  return key;
+}
+
 async function send(id, textOverride) {
   const box = $('#in-' + CSS.escape(id));
   const text = (textOverride ?? box?.value ?? '').trim();
@@ -604,7 +618,9 @@ async function send(id, textOverride) {
       toast(word('Saved in history'));
     } else {
       const body = sel ? '> '+sel.quote+'\n\n'+text : text;
-      await api('/api/say',{text:body,...(id==='jarvis'?{}:{team:id,to:'lead'}),...(paths.length?{files:paths}:{})});
+      const payload = {text:body,...(id==='jarvis'?{}:{team:id,to:'lead'}),...(paths.length?{files:paths}:{})};
+      await api('/api/say', payload, postKey(id, payload));
+      unconfirmed.delete(id);
       if (drafts[id] === original) drafts[id] = '';
       attached[id] = (attached[id] || []).filter(f=>!paths.includes(f.path));
       cancelMessage(id);
