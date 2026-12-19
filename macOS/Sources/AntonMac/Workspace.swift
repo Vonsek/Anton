@@ -49,7 +49,23 @@ final class Workspace: ObservableObject {
     var online: Bool { state.connection == .online }
     var host: String { service?.api.pairing.baseURL.host ?? "" }
     var chat: ChatID { state.openChat ?? .jarvis }
-    var lines: [ThreadLine] { state.lines(for: chat) }
+    private struct EarlierPage {
+        let until: String
+        let newer: [String]
+        let rows: [ThreadLine]
+    }
+    @Published private var previous: EarlierPage?
+    @Published private var paging: UUID?
+    var pageID: String? { previous?.until }
+    var readingHistory: Bool { previous != nil }
+    var hasNewer: Bool { previous?.newer.isEmpty == false }
+    var loadingHistory: Bool { paging != nil }
+    var hasEarlier: Bool {
+        guard lines.first?.messageID != nil else { return false }
+        let limit = chat == .jarvis && !readingHistory ? 40 : 60
+        return lines.filter { !$0.isPending }.count >= limit
+    }
+    var lines: [ThreadLine] { previous?.rows ?? state.lines(for: chat) }
     var title: String { Present.title(for: chat, state: state.snapshot, detail: state.detail) }
     var draft: Draft {
         get { drafts[chat] ?? Draft() }
@@ -107,6 +123,7 @@ final class Workspace: ObservableObject {
     }
 
     func disconnect() {
+        showLatest()
         generation = UUID()
         poll = nil
         service = nil
@@ -133,15 +150,52 @@ final class Workspace: ObservableObject {
 
     func open(_ choice: ChatID) async {
         guard service != nil else { return }
+        showLatest()
         poll = nil
         _ = reduce(.openChat(choice))
         await refresh()
     }
 
+    func showLatest() {
+        paging = nil
+        previous = nil
+    }
+
+    func earlier() async {
+        guard let boundary = lines.first?.messageID else { return }
+        var back = previous?.newer ?? []
+        if let previous { back.append(previous.until) }
+        await page(until: boundary, newer: back)
+    }
+
+    func newer() async {
+        guard var back = previous?.newer, let boundary = back.popLast() else { return }
+        await page(until: boundary, newer: back)
+    }
+
+    private func page(until boundary: String, newer: [String]) async {
+        guard let service, online, !working, paging == nil,
+              let team = state.teamID(for: chat), !boundary.isEmpty else { return }
+        let request = UUID(), target = chat
+        paging = request
+        alert = nil
+        defer { if paging == request { paging = nil } }
+        do {
+            let result = try await service.decode(HistoryPage.self, service.api.history(team: team, until: boundary))
+            guard paging == request, !Task.isCancelled, target == chat, team == state.teamID(for: chat) else { return }
+            let lead = state.detail?.members.first(where: { $0.isLead && !$0.name.isEmpty })?.name ?? "lead"
+            let messages = try result.rows(for: target, hostTeam: team, until: boundary, lead: lead)
+            previous = EarlierPage(until: boundary, newer: newer, rows: messages)
+        } catch {
+            guard paging == request, !Task.isCancelled else { return }
+            fail(error, fallback: "The Windows PC could not perform this action.")
+        }
+    }
+
     // A snapshot can arrive while a different window is active or the reader
     // is looking at history. Only the rendered row can request a receipt.
     var latestReplyID: String? {
-        guard let snapshot = state.snapshot, snapshot.supportsReadThrough else { return nil }
+        guard !readingHistory, let snapshot = state.snapshot, snapshot.supportsReadThrough else { return nil }
         let messages: [ChatLine]
         switch chat {
         case .jarvis: messages = snapshot.jarvis
@@ -264,6 +318,7 @@ final class Workspace: ObservableObject {
                 unconfirmed[target] = nil
             }
             guard identity == generation else { return }
+            if chat == target { showLatest() }
             if drafts[target] == contents { drafts[target] = beforeEdit.removeValue(forKey: target) }
         } catch {
             guard identity == generation else { return }
