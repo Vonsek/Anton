@@ -556,7 +556,7 @@ function needCard(n) {
 }
 const urgent = () => S.needs.filter(n => n.kind !== 'reply');
 
-const selection = new Map(), posting = new Set(), uploads = new Map();
+const selection = new Map(), posting = new Map(), uploads = new Map();
 function cancelMessage(id) {
   const prior = selection.get(id);
   if (prior?.edit) drafts[id] = prior.saved;
@@ -622,12 +622,15 @@ async function send(id, textOverride) {
   const paths = sel?.edit ? [] : (attached[id] || []).map(f => f.path);
   if (!text && !paths.length) { toast(word('Type a message or attach a file'), true); return; }
   const original = drafts[id], page = historyPage;
-  posting.add(id);
+  // The next draft can have the same words as the one Windows is accepting.
+  const submission = {edited:false};
+  const unchanged = () => !submission.edited && drafts[id] === original;
+  posting.set(id, submission);
   try {
     render();
     if (sel?.edit) {
       await api('/api/edit',{team:id,id:sel.m.id,expected:sel.m.text,text});
-      if (drafts[id] === original) cancelMessage(id);
+      if (unchanged()) cancelMessage(id);
       else {
         // Keep typing against the revision Windows just accepted. The next
         // save still checks for competing edits on the other devices.
@@ -640,7 +643,7 @@ async function send(id, textOverride) {
       const payload = {text:body,...(id==='jarvis'?{}:{team:id,to:'lead'}),...(paths.length?{files:paths}:{})};
       await api('/api/say', payload, postKey(id, payload));
       unconfirmed.delete(id);
-      if (drafts[id] === original) drafts[id] = '';
+      if (unchanged()) drafts[id] = '';
       attached[id] = (attached[id] || []).filter(f=>!paths.includes(f.path));
       cancelMessage(id);
       if (page && historyPage === page && teamId === id) showLatest();
@@ -1039,7 +1042,12 @@ function setSearch(value) {
 
 document.addEventListener('input', e => {
   const t = e.target;
-  if (t.tagName === 'TEXTAREA' && t.dataset.box) { drafts[t.dataset.box] = t.value; grow(t); }
+  if (t.tagName === 'TEXTAREA' && t.dataset.box) {
+    const submission = posting.get(t.dataset.box);
+    if (submission) submission.edited = true;
+    drafts[t.dataset.box] = t.value;
+    grow(t);
+  }
   else if (t.id === 'search') {
     setSearch(t.value);
     render();

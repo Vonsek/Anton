@@ -461,6 +461,51 @@ async function interruptedHistory(browser) {
   await page.close();
 }
 
+async function identicalDraftAfterReplacement(browser) {
+  const {page, state, errors} = await phone(browser, 'en');
+  const sent = id => ({id, from:'user', to:'lead', text:'Continue', at:55});
+  state.jarvis = [sent('old'), ...state.jarvis.slice(1,40)];
+  await page.evaluate(() => poll());
+  const attempts = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/say', async route => {
+    attempts.push(await route.request().headerValue('Idempotency-Key'));
+    assert.deepEqual(route.request().postDataJSON(), {text:'Continue'});
+    if (attempts.length === 1) await gate;
+    return route.fulfill({json:{ok:true}});
+  });
+  await page.click('.start[data-team="jarvis"]');
+  const editor = page.locator('#in-jarvis');
+  const send = page.locator('.send');
+  const old = page.locator('#thread .msg[data-id="old"]');
+  const replacement = page.locator('#thread .msg[data-id="replacement"]');
+  assert.equal(await old.count(), 1);
+  await editor.fill('Continue');
+  const started = page.waitForRequest('**/api/say');
+  await send.click();
+  await started;
+  try {
+    await editor.fill('');
+    await editor.fill('Continue');
+    state.jarvis = [...state.jarvis.slice(1), sent('replacement')];
+    await page.evaluate(() => poll());
+    assert.equal(await old.count(), 0);
+    assert.equal(await replacement.count(), 1);
+    assert.equal(await send.isDisabled(), true);
+    assert.equal(await editor.inputValue(), 'Continue');
+  } finally { release(); }
+  await page.waitForFunction(() => !document.querySelector('.send').disabled, null, {timeout:3000});
+  assert.equal(await editor.inputValue(), 'Continue', 'acknowledgement cleared a newly typed identical draft');
+  await send.click();
+  await page.waitForFunction(() => document.querySelector('#in-jarvis').value === '', null, {timeout:3000});
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts.every(Boolean));
+  assert.notEqual(attempts[0], attempts[1], 'identical new send reused an accepted ticket');
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function pageThroughHistory(browser) {
   const {page, state, errors, receipts} = await phone(browser, 'en');
   const all = Array.from({length:159}, (_, i) => ({
@@ -683,6 +728,8 @@ async function main() {
     try {
       await interruptedHistory(browser);
       console.log(engine.name(), 'unavailable history preserved reading position and unseen replies');
+      await identicalDraftAfterReplacement(browser);
+      console.log(engine.name(), 'identical drafts stayed separate across a rolling message window');
       await pageThroughHistory(browser);
       console.log(engine.name(), 'earlier pages preserved the draft and read position');
       await retryDisplayedFailure(browser);
