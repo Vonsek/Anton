@@ -602,17 +602,43 @@ async function sendText(id, raw) {
   else { await act('say', {text, team: id, to: 'lead'}, word('Sent') + ' · ' + word('Lead')); await pollTeam(); }
 }
 
-// Remember only the most recent unconfirmed draft in each conversation.
-// A manual retry uses the same ID. An edited or newly accepted send does not.
-const unconfirmed = new Map();
-function postKey(chat, payload) {
+// A manual retry in this tab must keep its delivery ID across a reload.
+// Never persist the draft, attachment paths, or the pairing key.
+const unconfirmed = new Map(), sentRows = new Map();
+const retrySlot = chat => 'anton.pending.' + chat;
+const hexBytes = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+async function retryDigest(key, serialized) {
+  const bytes = new TextEncoder().encode(key + serialized);
+  return hexBytes(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
+}
+async function postKey(chat, payload) {
   const serialized = JSON.stringify(payload);
   const previous = unconfirmed.get(chat);
   if (previous?.serialized === serialized) return previous.key;
-  const key = crypto.randomUUID?.() ??
-    Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+  let key = crypto.randomUUID?.().replace(/-/g, '') ?? hexBytes(crypto.getRandomValues(new Uint8Array(16)));
+  try {
+    const storage = window.sessionStorage;
+    if (storage && crypto.subtle) {
+      const slot = retrySlot(chat);
+      const saved = /^([0-9a-f]{32}):([0-9a-f]{64})$/.exec(storage.getItem(slot) || '');
+      if (saved && await retryDigest(saved[1], serialized) === saved[2]) key = saved[1];
+      else storage.setItem(slot, key + ':' + await retryDigest(key, serialized));
+    }
+  } catch (error) {
+    // Private browsing can deny storage. Same-page retries still work.
+    console.warn('Cannot retain the delivery ID across reloads', error.name);
+  }
   unconfirmed.set(chat, {serialized, key});
   return key;
+}
+
+function acknowledge(chat, receipt) {
+  unconfirmed.delete(chat);
+  try { window.sessionStorage?.removeItem(retrySlot(chat)); }
+  catch (error) { console.warn('Cannot remove the delivery ID', error.name); }
+  // An older host can still confirm a delivery without returning a row ID.
+  if (typeof receipt.message_id === 'string' && receipt.message_id) sentRows.set(chat, receipt.message_id);
+  else sentRows.delete(chat);
 }
 
 async function send(id, textOverride) {
@@ -643,8 +669,8 @@ async function send(id, textOverride) {
     } else {
       const body = sel ? '> '+sel.quote+'\n\n'+text : text;
       const payload = {text:body,...(id==='jarvis'?{}:{team:id,to:'lead'}),...(paths.length?{files:paths}:{})};
-      await api('/api/say', payload, postKey(id, payload));
-      unconfirmed.delete(id);
+      const receipt = await api('/api/say', payload, await postKey(id, payload));
+      acknowledge(id, receipt);
       if (unchanged()) drafts[id] = '';
       attached[id] = (attached[id] || []).filter(f=>!paths.includes(f.path));
       cancelMessage(id);
@@ -681,7 +707,8 @@ function bubbles(list) {
     const body = isQuick ? m.text.slice(2) : m.text;
     const who = m.from === 'user' ? label('You') : m.from === 'lead' ? (teamId === 'jarvis' ? 'Anton' : word('Lead')) : m.from === 'jarvis' ? 'Anton' : m.from === 'discord' ? 'Discord' : esc(m.from);
     const control = m.id ? `<button ${attr({a:'message',id:m.id})}>${label(m.from==='user'?'Edit':'Reply')}</button>` : '';
-    return `<div data-id="${esc(m.id || String(m.at))}" data-at="${Number(m.at)}" class="msg ${m.from === 'user' ? 'me' : ''}"><small>${who==='Anton'?I.mark:''}${who} · ${ago(m.at)}${control}</small>${m.from === 'user' ? esc(body) : answerHtml(body)}</div>`;
+    const sent = m.from === 'user' && m.id && m.id === sentRows.get(teamId) ? ' · ' + label('Sent') : '';
+    return `<div data-id="${esc(m.id || String(m.at))}" data-at="${Number(m.at)}" class="msg ${m.from === 'user' ? 'me' : ''}"><small>${who==='Anton'?I.mark:''}${who}${sent} · ${ago(m.at)}${control}</small>${m.from === 'user' ? esc(body) : answerHtml(body)}</div>`;
   }).join('');
 }
 const initials = n => esc(String(n || '?').replace(/[^\p{L}\p{N}]/gu, '').slice(0, 2).toUpperCase() || '?');

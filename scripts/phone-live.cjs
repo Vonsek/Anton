@@ -700,6 +700,74 @@ async function interruptedRecording(browser) {
   }
 }
 
+async function retryAfterReload(browser) {
+  const {page, state, errors} = await phone(browser,'en');
+  const text = 'Prepare my private outline';
+  const line = id => ({id, from:'user', to:'Anton', text, at:55});
+  const deliveries = new Map(), attempts = [];
+  await page.route('**/api/say', async route => {
+    const ticket = await route.request().headerValue('Idempotency-Key');
+    attempts.push(ticket);
+    const body = route.request().postDataJSON();
+    if (!deliveries.has(ticket)) {
+      const row = {...line('owner-' + deliveries.size), text:body.text};
+      deliveries.set(ticket, row);
+      state.jarvis.push(row);
+    }
+    if ([1, 4, 6].includes(attempts.length)) return route.abort('failed');
+    return route.fulfill({json:{ok:true,message_id:deliveries.get(ticket).id}});
+  });
+  const open = () => page.click('.start[data-team="jarvis"]');
+  const editor = page.locator('#in-jarvis');
+  const send = async value => {
+    await editor.fill(value);
+    await page.locator('.send').click();
+    await page.waitForFunction(() => !document.querySelector('.send').disabled, null, {timeout:3000});
+  };
+  await open();
+  await send(text);
+  assert.equal(await editor.inputValue(), text);
+  assert.ok(attempts[0]);
+  const stored = await page.evaluate(() => JSON.stringify([window.localStorage, window.sessionStorage]));
+  assert.ok(!stored.includes(text) && !stored.includes('{{KEY}}'), 'retry cache exposed private content');
+  // Another device sends the same words before the original tab reopens.
+  state.jarvis.push(line('other-device'));
+  await page.reload();
+  await open();
+  assert.equal(attempts.length, 1, 'reloading must not resubmit a pending action');
+  await send(text);
+  assert.equal(deliveries.size, 1, 'a lost response followed by reload woke a second owner task');
+  assert.equal(attempts[0], attempts[1]);
+  assert.equal(await page.evaluate(() => JSON.stringify(window.sessionStorage).includes('anton.pending.')), false);
+  assert.equal(await editor.inputValue(), '');
+  const own = page.locator('#thread .msg[data-id="owner-0"]');
+  const other = page.locator('#thread .msg[data-id="other-device"]');
+  assert.match(await own.locator('small').textContent(), /Sent/);
+  assert.doesNotMatch(await other.locator('small').textContent(), /Sent/);
+  await page.reload();
+  await open();
+  await send(text);
+  assert.notEqual(attempts[2], attempts[1], 'an accepted ticket survived the next reload');
+  await send('Old draft');
+  await page.reload();
+  await open();
+  await send('Adjusted draft');
+  assert.notEqual(attempts[3], attempts[4], 'a changed draft inherited a pending ticket');
+  assert.equal(deliveries.size, 4);
+  // Storage is optional. A denied read or removal must not break same-page
+  // retries or turn an accepted message into a sendable duplicate.
+  await page.evaluate(() => {
+    Object.defineProperty(window, 'sessionStorage', {get() { throw new DOMException('Denied', 'SecurityError'); }});
+  });
+  await send('Without storage');
+  await send('Without storage');
+  assert.equal(attempts[5], attempts[6]);
+  assert.equal(deliveries.size, 5);
+  assert.equal(await editor.inputValue(), '');
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function pageThroughHistory(browser) {
   const {page, state, errors, receipts} = await phone(browser, 'en');
   const all = Array.from({length:159}, (_, i) => ({
@@ -930,6 +998,8 @@ async function main() {
       console.log(engine.name(), 'offline and suspended uploads released the draft and preserved accepted files');
       await interruptedRecording(browser);
       console.log(engine.name(), 'offline and suspended microphones discarded old audio and sent only the next recording');
+      await retryAfterReload(browser);
+      console.log(engine.name(), 'a deliberate retry after reload used the exact delivery receipt');
       await pageThroughHistory(browser);
       console.log(engine.name(), 'earlier pages preserved the draft and read position');
       await retryDisplayedFailure(browser);
