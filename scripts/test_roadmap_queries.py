@@ -1,0 +1,98 @@
+"""Run the scheduler's actual watched-goal query on a disposable board."""
+
+import sqlite3
+import statistics
+import time
+import unittest
+from pathlib import Path
+
+if __package__:
+    from .test_snapshot_queries import fixture
+else:
+    from test_snapshot_queries import fixture
+
+
+CORE = Path(__file__).resolve().parents[1] / "crates/jarvis-core/src"
+WATCH = (CORE / "roadmap/candidates.sql").read_text(encoding="utf-8")
+
+
+class WatchedGoalQuery(unittest.TestCase):
+    def board(self, teams: int, per_goal: int, total: int) -> sqlite3.Connection:
+        db = fixture(1, teams)
+        self.addCleanup(db.close)
+        db.execute("PRAGMA temp_store=MEMORY")
+        for path in ["review_proof/current.sql", "roadmap/links.sql"]:
+            db.executescript((CORE / path).read_text(encoding="utf-8"))
+        db.execute("""WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<?-1)
+            INSERT INTO tasks(id,team_id,number,title,description,status,assignee,created_by,created_at,updated_at)
+            SELECT 'task-'||i, i%?,i/?+1,'title','text','done','dev','lead',0,0 FROM n""",
+                   (total, teams, teams))
+        for team in range(teams):
+            db.execute("INSERT INTO org_goals(id,owner,level,position,title) VALUES(?,?,0,0,'root')",
+                       (f"r{team}", str(team)))
+            db.execute("""INSERT INTO org_goals(id,owner,parent_id,level,position,title)
+                VALUES(?,?,?,1,0,'milestone')""", (f"g{team}", str(team), f"r{team}"))
+            db.executemany("INSERT INTO org_goal_tasks(goal_id,task_id,team_id,number,position) VALUES(?,?,?,?,?)",
+                           [(f"g{team}", f"task-{n * teams + team}", str(team), n + 1, n)
+                            for n in range(per_goal)])
+        db.execute("""INSERT INTO org_verified_results(
+                id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+            SELECT task_id,team_id,task_id,'test',?,'main','pass','test','reviewer',1,'runner'
+            FROM org_goal_tasks""", ("a" * 40,))
+        db.commit()
+        return db
+
+    def test_idle_tick_does_not_repeat_the_whole_goal_for_every_link(self) -> None:
+        db = self.board(20, 200, 80_000)
+        for watched in (1, 20):
+            with self.subTest(watched=watched):
+                db.execute("INSERT OR IGNORE INTO org_goal_watch SELECT id FROM org_goals WHERE level=0 LIMIT ?",
+                           (watched,))
+                self.assertEqual(len(db.execute("SELECT * FROM org_goal_watch").fetchall()), watched)
+                self.assertEqual(db.execute(WATCH).fetchall(), [])
+                samples = []
+                for _ in range(7):
+                    start = time.perf_counter_ns()
+                    self.assertEqual(db.execute(WATCH).fetchall(), [])
+                    samples.append((time.perf_counter_ns() - start) / 1e6)
+                calls = 0
+
+                def count_steps() -> int:
+                    nonlocal calls
+                    calls += 1
+                    return 0
+
+                db.set_progress_handler(count_steps, 1000)
+                self.assertEqual(db.execute(WATCH).fetchall(), [])
+                db.set_progress_handler(None, 0)
+                print(f"SQLite {sqlite3.sqlite_version}, 20 projects with 80000 tasks, "
+                      f"{watched} watched goals with 200 links each, median of 7 "
+                      f"{statistics.median(samples):.3f} ms, one query <{(calls + 1) * 1000} steps")
+                # Bound SQLite work, independent of host speed or concurrent builds.
+                self.assertLess(calls * 1000, 300_000 + watched * 200 * 500)
+
+    def test_shared_task_waits_for_each_goal_and_keeps_each_review_marker(self) -> None:
+        db = self.board(3, 3, 9)
+        for owner in ("0", "1"):
+            db.execute("INSERT INTO org_goal_watch VALUES(?)", ("r" + owner,))
+            db.execute("INSERT INTO org_goal_tasks VALUES(?, 'task-2','2',1,3)", ("g" + owner,))
+        db.execute("UPDATE org_verified_results SET status='fail' WHERE task_id='task-2'")
+        first = ("r0", "0", "2", "task-2", 1)
+        second = ("r1", "1", "2", "task-2", 1)
+        self.assertEqual(db.execute(WATCH).fetchall(), [first, second])
+        db.execute("UPDATE tasks SET status='in_progress' WHERE id='task-0'")
+        self.assertEqual(db.execute(WATCH).fetchall(), [second])
+        db.execute("""INSERT INTO org_blockers(id,team_id,task_id,title,severity,status,created_at)
+                    VALUES('wait','0','task-0','Owner','high','open',1)""")
+        self.assertEqual(db.execute(WATCH).fetchall(), [first, second])
+        db.execute("INSERT INTO org_goal_reviews VALUES('r1','task-2')")
+        self.assertEqual(db.execute(WATCH).fetchall(), [first])
+        db.execute("UPDATE tasks SET checkout_by='reviewer' WHERE id='task-2'")
+        self.assertEqual(db.execute(WATCH).fetchall(), [])
+        db.execute("UPDATE tasks SET checkout_by=NULL WHERE id='task-2'")
+        db.execute("DELETE FROM tasks WHERE id='task-3'")
+        self.assertEqual(db.execute(WATCH).fetchall(), [], "a missing link must block goal readiness")
+
+
+if __name__ == "__main__":
+    unittest.main()

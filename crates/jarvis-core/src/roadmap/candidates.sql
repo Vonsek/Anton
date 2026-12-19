@@ -1,8 +1,10 @@
 -- A missing task is not terminal. A blocked task may let the rest of the
 -- goal progress, but remains untouched until its own blocker is resolved.
-WITH ready AS (
+-- Start with watched goals and resolve readiness once per goal. Flattening
+-- this CTE repeats the whole readiness check for every linked task.
+WITH ready AS MATERIALIZED (
     SELECT w.goal_id,g.owner
-    FROM org_goal_watch w JOIN org_goals g ON g.id=w.goal_id
+    FROM org_goal_watch w CROSS JOIN org_goals g ON g.id=w.goal_id
     WHERE g.level=0 AND NOT EXISTS (
         SELECT 1 FROM org_goal_members link
         LEFT JOIN tasks t ON t.id=link.task_id AND t.team_id=link.team_id AND t.number=link.number
