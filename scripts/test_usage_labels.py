@@ -95,3 +95,40 @@ class UsageLabels(unittest.TestCase):
         self.assertIn(hint, labels)
         for text in self.messages[hint]:
             self.assertEqual(text.count("OPENCODE_API_KEY"), 1)
+
+    def test_provider_help_preserves_service_names_and_model_selection(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        providers = source.split("fn providers(", 1)[1].split("fn accounts(", 1)[0]
+        self.assertNotIn("Hydrogen", providers)
+        self.assertNotIn("sandlåda", providers)
+        labels = self.labels(providers)
+        for key in ("Check again", "Sign in…", "Checking"):
+            self.assertIn(key, labels)
+        for provider, names in [
+            ("Claude", ["Claude"]),
+            ("Codex", ["Codex", "ChatGPT"]),
+            ("OpenCode", ["OpenCode", "DeepSeek Flash", "OpenRouter"]),
+            ("Antigravity", ["Antigravity", "Gemini 4 Neon"]),
+        ]:
+            with self.subTest(provider=provider):
+                self.assertIn(f"Provider::{provider} => words.text(", providers)
+                explanation = [label for label in labels if names[0] in label]
+                self.assertEqual(len(explanation), 1)
+                for text in self.messages[explanation[0]]:
+                    self.assertNotIn("Hydrogen", text)
+                    for name in names:
+                        self.assertIn(name, text)
+
+    def test_provider_readiness_and_retry_are_localized(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        login = source.split("fn login_line(", 1)[1].split("fn usage(", 1)[0]
+        labels = self.labels(login)
+        for key in ("Not responding", "Try again", "Checking", "Ready", "Not installed",
+                    "Signed in", "Signed out", "Sign-in status unknown", "Install"):
+            self.assertIn(key, labels)
+        hint = "Install Google Antigravity, run {install}, then open {app} to sign in."
+        self.assertIn(hint, labels)
+        for template in self.messages[hint]:
+            rendered = template.format(install="agy install", app="agy")
+            self.assertIn("Google Antigravity", rendered)
+            self.assertEqual(rendered.count("agy install"), 1)

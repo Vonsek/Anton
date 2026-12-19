@@ -82,8 +82,8 @@ pub fn settings(app: &mut JarvisApp, ui: &mut egui::Ui, tab: SettingsTab) {
                 ui.label(RichText::new(words.text(title)).font(semibold(28.0)).color(pal().ink));
                 ui.add_space(S4);
                 match tab {
-                    SettingsTab::Providers => providers(app, ui),
-                    SettingsTab::Accounts => accounts(app, ui),
+                    SettingsTab::Providers => providers(app, ui, words),
+                    SettingsTab::Accounts => accounts(app, ui, words),
                     SettingsTab::Keys => keys(app, ui),
                     SettingsTab::Migrate => migrate(app, ui),
                     SettingsTab::Templates => templates(app, ui),
@@ -135,41 +135,70 @@ fn nav_item(ui: &mut egui::Ui, on: bool, tab: SettingsTab, label: &str) -> egui:
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn login_line(ui: &mut egui::Ui, r: Option<&jarvis_core::readiness::Readiness>, waited: f32) -> bool {
+fn login_line(
+    ui: &mut egui::Ui,
+    r: Option<&jarvis_core::readiness::Readiness>,
+    waited: f32,
+    words: crate::language::Words,
+) -> bool {
     let mut retry = false;
     match r {
         None if waited > 12.0 => {
             // A check that hangs must not look like one that is working.
-            ui.horizontal(|ui| {
-                pill(ui, pal().ochre, "Svarar inte");
-                ui.label(small("Programmet svarade inte på 12 sekunder. Det kan vara upptaget med en uppdatering eller en inloggning."));
-                retry = ui.add(secondary("\u{E036} Försök igen")).clicked();
+            ui.horizontal_wrapped(|ui| {
+                pill(ui, pal().ochre, words.text("Not responding"));
+                ui.label(small(words.text("No response after 12 seconds. The app may be updating or waiting for sign-in.")));
+                retry = ui.add(secondary(&format!("\u{E036} {}", words.text("Try again")))).clicked();
             });
         }
         None => {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0).color(pal().accent_ink));
-                ui.label(RichText::new("Kontrollerar…").size(14.0).color(pal().ink2));
+                ui.label(RichText::new(words.text("Checking")).size(14.0).color(pal().ink2));
             });
         }
         Some(r) if !r.installed => {
-            pill(ui, pal().red, "Inte installerat");
-            ui.label(RichText::new(jarvis_core::readiness::install_hint(r.provider)).monospace().size(12.0).color(pal().ink2));
+            pill(ui, pal().red, words.text("Not installed"));
+            let hint = jarvis_core::readiness::install_hint(r.provider);
+            if r.provider == Provider::Antigravity {
+                ui.label(small(words.text("Install Google Antigravity, run {install}, then open {app} to sign in.")
+                    .replace("{install}", "agy install")
+                    .replace("{app}", "agy")));
+            } else if let Some(command) = hint.strip_prefix("Installera: ") {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(small(words.text("Install")));
+                    ui.label(RichText::new(command).monospace().size(12.0).color(pal().ink2));
+                });
+            } else {
+                ui.label(small(hint));
+            }
         }
         Some(r) => {
             ui.horizontal_wrapped(|ui| {
                 match &r.login {
                     Login::SignedIn(who) => {
-                        pill(ui, pal().green, "Redo");
-                        ui.label(small(format!("Inloggad: {}", jarvis_core::supervisor::one_line(who, 60))));
+                        pill(ui, pal().green, words.text("Ready"));
+                        let signed_in = words.text("Signed in");
+                        if who.is_empty() || who == "inloggad" {
+                            ui.label(small(signed_in));
+                        } else {
+                            ui.label(small(format!("{signed_in} · {}", jarvis_core::supervisor::one_line(who, 60))));
+                        }
                     }
                     Login::SignedOut(why) => {
-                        pill(ui, pal().ochre, "Inte inloggad");
-                        ui.label(small(jarvis_core::supervisor::one_line(why, 80)));
+                        pill(ui, pal().ochre, words.text("Signed out"));
+                        if !why.is_empty() && why != "Inte inloggad" {
+                            ui.label(small(jarvis_core::supervisor::one_line(why, 80)));
+                        }
                     }
                     Login::Unknown(why) => {
-                        pill(ui, pal().gray, "Okänd inloggning");
-                        ui.label(small(jarvis_core::supervisor::one_line(why, 80)));
+                        pill(ui, pal().gray, words.text("Sign-in status unknown"));
+                        let message = match why.as_str() {
+                            "Kunde inte läsa inloggningen" => words.text("Could not read sign-in status."),
+                            "Svarade inte i tid" => words.text("Not responding"),
+                            other => other,
+                        };
+                        ui.label(small(jarvis_core::supervisor::one_line(message, 80)));
                     }
                 }
                 if let Some(v) = &r.version {
@@ -390,26 +419,22 @@ fn quota_bar(ui: &mut egui::Ui, w: &jarvis_core::quota::QuotaWindow, now: i64, w
     ui.add_space(6.0);
 }
 
-fn providers(app: &mut JarvisApp, ui: &mut egui::Ui) {
+fn providers(app: &mut JarvisApp, ui: &mut egui::Ui, words: crate::language::Words) {
     // Readable line length: cards do not stretch across a 4K screen.
 
     if app.readiness.lock().unwrap().is_empty() && !*app.checking.lock().unwrap() {
         app.check_providers();
     }
-    ui.horizontal(|ui| {
-        intro(ui, "Anton hittar Claude Code, Codex, OpenCode och Antigravity själv. Här ser du om de är redo att användas.");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let busy = *app.checking.lock().unwrap();
-            if busy {
-                ui.horizontal(|ui| {
-                    ui.add(egui::Spinner::new().size(16.0).color(pal().accent_ink));
-                    ui.label(RichText::new("Kontrollerar…").size(14.0).color(pal().ink2));
-                });
-            } else if ui.add(secondary("\u{E036} Kontrollera igen")).clicked() {
-                app.readiness.lock().unwrap().clear();
-                app.check_providers();
-            }
-        });
+    ui.horizontal_wrapped(|ui| {
+        intro(ui, words.text("Anton checks which AI services are installed and signed in."));
+        let busy = *app.checking.lock().unwrap();
+        if busy {
+            ui.add(egui::Spinner::new().size(16.0).color(pal().accent_ink));
+            ui.label(RichText::new(words.text("Checking")).size(14.0).color(pal().ink2));
+        } else if ui.add(secondary(&format!("\u{E036} {}", words.text("Check again")))).clicked() {
+            app.readiness.lock().unwrap().clear();
+            app.check_providers();
+        }
     });
     ui.add_space(8.0);
     for p in Provider::ALL {
@@ -420,20 +445,20 @@ fn providers(app: &mut JarvisApp, ui: &mut egui::Ui) {
                 ui.label(RichText::new("●").color(provider_color(p)));
                 ui.label(theme::title(p.label()));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if r.as_ref().map(|r| r.installed).unwrap_or(false) && ui.add(secondary("Logga in…")).clicked() {
+                    if r.as_ref().map(|r| r.installed).unwrap_or(false) && ui.add(secondary(words.text("Sign in…"))).clicked() {
                         app.login(p, None);
                     }
                 });
             });
-            if login_line(ui, r.as_ref(), app.check_started.elapsed().as_secs_f32()) { app.readiness.lock().unwrap().clear(); *app.checking.lock().unwrap() = false; app.check_providers(); }
+            if login_line(ui, r.as_ref(), app.check_started.elapsed().as_secs_f32(), words) { app.readiness.lock().unwrap().clear(); *app.checking.lock().unwrap() = false; app.check_providers(); }
             if let Some(path) = r.as_ref().and_then(|r| r.path.clone()) {
                 ui.label(RichText::new(path).monospace().size(12.0).color(pal().ink3));
             }
             let note = match p {
-                Provider::Claude => "Använder ditt Claude-abonnemang. Noggrannhet, modell och behörighetsfrågor stöds fullt.",
-                Provider::Codex => "Använder ditt ChatGPT/Codex-konto. Kan inte fråga om lov i bakgrunden, så den kör i en sandlåda.",
-                Provider::OpenCode => "DeepSeek, OpenRouter och gratismodeller. Logga in via OpenCode eller lägg in en nyckel under API-nycklar.",
-                Provider::Antigravity => "Google Antigravity: Gemini 4 Neon för att planera och bygga, Hydrogen för snabba småjobb. Logga in första gången du startar det.",
+                Provider::Claude => words.text("Use your Claude subscription for planning and review."),
+                Provider::Codex => words.text("Codex uses your ChatGPT account. Access depends on the agent’s permissions."),
+                Provider::OpenCode => words.text("OpenCode supports DeepSeek Flash and OpenRouter. Sign in or add a key under API keys."),
+                Provider::Antigravity => words.text("When you select Antigravity, Gemini 4 Neon plans and reviews tasks for coding teams."),
             };
             ui.label(RichText::new(note).size(14.0).color(pal().ink2));
         });
@@ -441,7 +466,7 @@ fn providers(app: &mut JarvisApp, ui: &mut egui::Ui) {
     }
 }
 
-fn accounts(app: &mut JarvisApp, ui: &mut egui::Ui) {
+fn accounts(app: &mut JarvisApp, ui: &mut egui::Ui, words: crate::language::Words) {
     ui.horizontal(|ui| {
         intro(ui, "Lägg till flera konton per tjänst (t.ex. tre Claude och två Codex) och välj konto per agent. Slår ett konto i taket byter Anton själv till nästa konto och fortsätter.");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -488,7 +513,7 @@ fn accounts(app: &mut JarvisApp, ui: &mut egui::Ui) {
                     }
                 });
             });
-            if login_line(ui, r.as_ref(), app.check_started.elapsed().as_secs_f32()) { app.readiness.lock().unwrap().clear(); *app.checking.lock().unwrap() = false; app.check_providers(); }
+            if login_line(ui, r.as_ref(), app.check_started.elapsed().as_secs_f32(), words) { app.readiness.lock().unwrap().clear(); *app.checking.lock().unwrap() = false; app.check_providers(); }
             ui.label(RichText::new(&a.config_dir).monospace().size(12.0).color(pal().ink3));
         });
         ui.add_space(6.0);
