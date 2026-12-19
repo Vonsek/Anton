@@ -2086,6 +2086,46 @@ fn computer_settings_show_resource_queue_controls_and_missing_temp() {
 
 
 #[test]
+fn desktop_search_opens_a_past_message_without_clearing_newer_replies() {
+    for direct in [true, false] {
+        let env = seed();
+        let mut s = store(&env);
+        let id = if direct {
+            jarvis_core::assistant::ensure(&mut s, &env.dir).unwrap().id
+        } else {
+            env.team_id.clone()
+        };
+        let reply = if direct { jarvis_core::assistant::NAME } else { "lead" };
+        s.post_display_message(&id, reply, USER, "Unique history marker").unwrap();
+        s.post_display_message(&id, reply, EVERYONE, "Hidden history marker").unwrap();
+        for n in 0..55 {
+            s.post_display_message(&id, reply, USER, &format!("Next reply {n}")).unwrap();
+        }
+        let mut h = harness(&env);
+        h.input_mut().focused = true;
+        h.state_mut().go(Route::Settings(SettingsTab::General));
+        h.state_mut().idea = "A draft to keep".into();
+        h.state_mut().search = "history marker".into();
+        if !direct { h.state_mut().ui_for(&id).conversation = EVERYONE.into(); }
+        h.run_steps(25);
+        assert!(h.query_by_label_contains("Hidden history marker").is_none());
+        h.get_by_label_contains("Unique history marker").click();
+        h.run_steps(40);
+        let hit = h.query_by_label("Unique history marker");
+        assert!(hit.is_some(), "the selected message is missing for direct={direct}");
+        let rect = hit.unwrap().rect();
+        assert!(rect.top() >= 0. && rect.bottom() < 920.);
+        assert!(h.query_by_label("Next reply 54").is_none());
+        assert!(!h.state().unread_for_user(&id).is_empty());
+        h.get_by_label("Senaste meddelandet").click();
+        h.run_steps(40);
+        assert!(h.get_by_label("Next reply 54").rect().bottom() < 920.);
+        assert!(h.state().unread_for_user(&id).is_empty());
+        assert_eq!(h.state().idea, "A draft to keep");
+    }
+}
+
+#[test]
 fn text_fields_have_a_swedish_right_click_menu() {
     use egui::accesskit::Role;
     let env = seed();
