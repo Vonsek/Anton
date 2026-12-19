@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use chrono::TimeZone;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
+pub mod owner;
 pub mod private;
 
 const LEGACY_KEY: &str = "memory";
