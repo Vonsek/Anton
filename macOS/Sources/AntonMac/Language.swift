@@ -1,0 +1,98 @@
+import SwiftUI
+
+struct LanguageCatalog: Decodable {
+    struct Choice: Decodable, Identifiable {
+        let id: String
+        let name: String
+        let rtl: Bool
+    }
+    let languages: [Choice]
+    let messages: [String: [String]]
+    static let shared: LanguageCatalog = {
+        do {
+            let resource = try Assets.file("translations.json")
+            let catalog = try JSONDecoder().decode(Self.self, from: Data(contentsOf: resource))
+            guard catalog.languages.first?.id == "en",
+                  catalog.messages.values.allSatisfy({ $0.count == catalog.languages.count }) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            return catalog
+        } catch {
+            NSLog("Anton could not load its bundled language catalog. Using English.")
+            return Self(languages: [Choice(id: "en", name: "English", rtl: false)], messages: [:])
+        }
+    }()
+}
+
+enum Assets {
+    static func file(_ name: String) throws -> URL {
+        if let bundled = Bundle.main.url(forResource: name, withExtension: nil) { return bundled }
+        #if DEBUG
+        let source = URL(fileURLWithPath: #filePath)
+        let root = source.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        return root.appendingPathComponent(name.hasSuffix(".json") ? "locales" : "assets")
+            .appendingPathComponent(name)
+        #else
+        throw CocoaError(.fileNoSuchFile)
+        #endif
+    }
+}
+
+struct Words {
+    private let catalog: LanguageCatalog
+    private let index: Int
+    var choice: LanguageCatalog.Choice { catalog.languages[index] }
+
+    init(_ code: String, catalog: LanguageCatalog = .shared) {
+        self.catalog = catalog
+        index = catalog.languages.firstIndex(where: { $0.id == code }) ?? 0
+    }
+
+    func callAsFunction(_ key: String) -> String {
+        guard let row = catalog.messages[key], row.indices.contains(index), !row[index].isEmpty
+        else { return key }
+        return row[index]
+    }
+
+    func status(_ value: String?) -> String {
+        switch value {
+        case "off": return self("Stopped")
+        case "error", "failed": return self("Error")
+        case "working", "in_progress": return self("Working")
+        case "paused": return self("Paused")
+        case "waiting", "blocked": return self("Waiting")
+        case "offline": return self("Offline")
+        case "review": return self("In review")
+        case "done": return self("Done")
+        case "todo", "pending", "planned": return self("Planned")
+        case "idle": return self("Ready")
+        default: return value ?? ""
+        }
+    }
+}
+
+private enum WordsKey: EnvironmentKey {
+    static let defaultValue = Words("en")
+}
+
+extension EnvironmentValues {
+    var words: Words {
+        get { self[WordsKey.self] }
+        set { self[WordsKey.self] = newValue }
+    }
+}
+
+struct LanguagePicker: View {
+    @AppStorage("language") private var language = "en"
+    @Environment(\.words) private var words
+    var body: some View {
+        Picker(words("Language"), selection: $language) {
+            ForEach(LanguageCatalog.shared.languages) { item in
+                Text(verbatim: item.name).tag(item.id)
+            }
+        }
+        .fixedSize()
+        .accessibilityLabel(words("Language"))
+    }
+}
