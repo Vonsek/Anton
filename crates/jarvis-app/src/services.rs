@@ -215,7 +215,7 @@ pub fn notify(app: &mut JarvisApp, ctx: &egui::Context) {
         return;
     }
     let mut items = crate::home::push_items(app);
-    items.extend(app.snap.teams.iter().flat_map(|team| &team.tasks)
+    items.extend(app.snap.teams.iter().flat_map(|team| team.tasks.iter())
         .filter(|task| task.status == TaskStatus::Done)
         .map(|task| crate::home::PushItem {
             key: format!("completed:{}",task.id),

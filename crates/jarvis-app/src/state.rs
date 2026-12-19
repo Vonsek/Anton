@@ -10,7 +10,7 @@ pub struct TeamView {
     pub chat_name: String,
     pub members: Vec<Member>,
     pub runtime: HashMap<String, MemberRuntime>,
-    pub tasks: Vec<Task>,
+    pub tasks: std::sync::Arc<Vec<Task>>,
     pub messages: std::sync::Arc<Vec<Message>>,
     pub seen_user: jarvis_core::receipts::Receipt,
     pub logs: std::sync::Arc<Vec<LogEntry>>,
@@ -188,7 +188,7 @@ impl Snapshot {
             let runtime = members.iter().map(|m| (m.id.clone(), store.runtime(&m.id))).collect();
             let view = TeamView {
                 chat_name: jarvis_core::assistant::chat_name(store, &team).to_owned(),
-                tasks: store.tasks(&team.id)?,
+                tasks: store.tasks(&team.id)?.into(),
                 messages: store.conversation_window(&team.id, 400)?.into(),
                 seen_user: jarvis_core::receipts::Receipt::load(store, &team.id)?,
                 logs: store.recent_logs(&team.id, 600)?.into(),

@@ -321,6 +321,44 @@ fn desktop_welcome_mesh_budget() {
 }
 
 #[test]
+fn desktop_large_history_does_not_duplicate_the_board_on_every_frame() {
+    let env = seed();
+    let db = rusqlite::Connection::open(env.dir.join("jarvis.db")).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<4000)
+         INSERT INTO tasks(id,team_id,number,title,description,status,assignee,created_by,created_at,updated_at)
+         SELECT 'past-'||i,?1,100+i,'Reviewed item '||i,hex(zeroblob(128)),'done','engine','lead',i,i FROM n",
+        [&env.team_id],
+    ).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<8000)
+         INSERT INTO messages(id,team_id,sender,recipient,text,created_at)
+         SELECT 'log-'||i,?1,'lead','user','Completed item '||i,i FROM n",
+        [&env.team_id],
+    ).unwrap();
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Team(env.team_id.clone()));
+    h.state_mut().layout.tab = TeamTab::Conversation;
+    settle(&mut h);
+    let mut times = Vec::new();
+    for _ in 0..100 {
+        let start = std::time::Instant::now();
+        h.step();
+        times.push(start.elapsed().as_micros());
+    }
+    times.sort_unstable();
+    let view = h.state().snap.team(&env.team_id).unwrap();
+    eprintln!(
+        "Desktop project, {} tasks, {} recent messages, frame us median={} p95={} max={}",
+        view.tasks.len(),view.messages.len(),times[49],times[94],times[99]
+    );
+    assert_eq!(view.tasks.len(), 4007);
+    assert!(view.messages.len() >= 400);
+    let next = view.clone();
+    assert_eq!(view.tasks.as_ptr(), next.tasks.as_ptr(), "the team frame duplicated the whole board");
+}
+
+#[test]
 fn desktop_frame_sample() {
     let env = seed();
     let mut h = harness(&env);
