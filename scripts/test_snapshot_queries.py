@@ -132,12 +132,12 @@ class DesktopQueryCost(unittest.TestCase):
         checkouts = re.search(r'"(SELECT t.id, m.id FROM tasks t JOIN members m[^"]+)"', monitor)
         self.assertIsNotNone(checkouts)
         recovery = (src / "monitor/stuck.rs").read_text(encoding="utf-8")
-        due = re.search(r'"(SELECT id FROM tasks WHERE team_id=[^"]+)"', recovery)
+        due = re.search(r'"(SELECT id, updated_at FROM tasks WHERE team_id=[^"]+)"', recovery)
         self.assertIsNotNone(due)
         for label, sql, args in [
             ("checkout", checkouts[1], lambda i: (str(i), 90_000)),
             ("comments", statement("comments"), lambda i: (str(i),)),
-            ("quiet", due[1], lambda i: (str(i), 90_000)),
+            ("quiet", due[1], lambda i: (str(i), 90_000, -(2**63), "")),
         ]:
             with self.subTest(query=label):
                 if label == "quiet":

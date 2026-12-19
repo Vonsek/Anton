@@ -126,6 +126,36 @@ impl Drop for QuietProject {
 }
 
 #[test]
+fn quiet_work_checks_later_tasks_when_the_first_page_has_recent_comments() {
+    let q = QuietProject::new();
+    let db = q.s.conn();
+    let old = now_ms() - 6 * monitor::HOUR_MS;
+    db.execute("UPDATE tasks SET updated_at=?1", [old]).unwrap();
+    // Work imported in one batch can share a timestamp. Every early task
+    // has a recent comment, so none may be moved just to advance the page.
+    for i in 0..32 {
+        let id = format!("!early-{i:02}");
+        db.execute(
+            "INSERT INTO tasks(id,team_id,number,title,description,status,assignee,created_by,created_at,updated_at)
+             VALUES(?1,?2,?3,'active','','in_progress','developer','lead',?4,?4)",
+            params![id,q.task.team_id,100+i,old],
+        ).unwrap();
+        db.execute("INSERT INTO task_comments VALUES(?1,?1,'lead','progress',?2)", params![id,now_ms()]).unwrap();
+    }
+    q.sup.tick().unwrap();
+    assert_eq!(q.assigned(), "developer");
+    q.sup.inner.lock().unwrap().quiet_checked.remove(&q.task.team_id);
+    q.sup.tick().unwrap();
+    assert_eq!(q.assigned(), "spare", "the first 32 tasks starved a quiet task");
+    assert_eq!(q.messages(&q.spare).len(), 1);
+    let unchanged: i64 = db.query_row(
+        "SELECT COUNT(*) FROM tasks WHERE id LIKE '!early-%' AND assignee='developer'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(unchanged, 32);
+}
+
+#[test]
 fn quiet_work_goes_to_an_idle_implementer_with_a_single_lead_notice() {
     let q = QuietProject::new();
     q.sup.tick().unwrap();

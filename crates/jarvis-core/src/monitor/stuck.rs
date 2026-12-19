@@ -12,28 +12,47 @@ fn managed(s: &Store, team: &str) -> Result<bool> {
         && delegation::can_auto_start(s, team)?)
 }
 
+/// Keep the key from the bounded query, even when a task changes while it is inspected.
+pub(crate) struct Cursor {
+    at: i64,
+    id: String,
+}
+
 pub(crate) fn check_team(
     s: &Store,
     team: &Team,
     now: i64,
+    cursor: &mut Option<Cursor>,
     busy: impl Fn(&str) -> bool,
 ) -> Result<()> {
+    let previous = cursor.take();
     if !managed(s, &team.id)? {
         return Ok(());
     }
     let cfg = MonitorConfig::at(now);
     let cutoff = now.saturating_sub(cfg.stuck_task_ms);
     let due = {
+        let (at, id) = previous.as_ref().map_or((i64::MIN, ""), |c| (c.at, c.id.as_str()));
         let mut stmt = s.conn().prepare(
-            "SELECT id FROM tasks WHERE team_id=?1 AND status='in_progress'
+            "SELECT id, updated_at FROM tasks WHERE team_id=?1 AND status='in_progress'
              AND checkout_by IS NULL AND updated_at<?2 AND assignee IS NOT NULL
-             ORDER BY updated_at,id LIMIT 32",
+             AND (updated_at,id)>(?3,?4) ORDER BY updated_at,id LIMIT 32",
         )?;
-        let ids = stmt.query_map(params![team.id, cutoff], |r| r.get::<_, String>(0))?;
-        ids.collect::<rusqlite::Result<Vec<_>>>()?
+        let rows = stmt.query_map(params![team.id, cutoff, at, id], |r| {
+            Ok(Cursor { id: r.get(0)?, at: r.get(1)? })
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for id in due {
-        let task = s.task(&id)?;
+    let count = due.len();
+    for (index, row) in due.into_iter().enumerate() {
+        let task = s.task(&row.id)?;
+        // Advance over recent comments and busy members as well as successful
+        // handoffs. A short last page wraps on the next scheduled check.
+        if index + 1 < count || count == 32 {
+            *cursor = Some(row);
+        } else {
+            *cursor = None;
+        }
         if task.team_id != team.id
             || task.status != TaskStatus::InProgress
             || task.updated_at >= cutoff

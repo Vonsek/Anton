@@ -131,6 +131,7 @@ struct Inner {
     capability_busy: bool,
     lab_busy: bool,
     quiet_checked: HashMap<String, Instant>,
+    quiet_cursor: HashMap<String, crate::monitor::stuck::Cursor>,
     /// Account switches in a row per member after limit errors (reset on success).
     rotations: HashMap<String, usize>,
     /// Consecutive retries per member after an unsupported-model error (reset on success).
@@ -1878,6 +1879,8 @@ impl Supervisor {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.launched.remove(team_id);
+            inner.quiet_checked.remove(team_id);
+            inner.quiet_cursor.remove(team_id);
             inner.quick_handled.remove(team_id);
             if let Some(qr) = inner.quick_running.remove(team_id) {
                 qr.cancelled.store(true, Ordering::SeqCst);
@@ -2131,7 +2134,10 @@ impl Supervisor {
             let team = match s.team(&team_id) {
                 Ok(t) => t,
                 Err(_) => {
-                    self.inner.lock().unwrap().launched.remove(&team_id);
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.launched.remove(&team_id);
+                    inner.quiet_checked.remove(&team_id);
+                    inner.quiet_cursor.remove(&team_id);
                     continue;
                 }
             };
@@ -2263,21 +2269,24 @@ impl Supervisor {
                     }
                 }
             }
-            let check_due = {
-                let mut inner=self.inner.lock().unwrap();
-                if inner.quiet_checked.get(&team_id).is_some_and(|at|at.elapsed()<Duration::from_secs(60)) {
-                    false
-                } else {
-                    inner.quiet_checked.insert(team_id.clone(), Instant::now());
-                    true
+            let mut cursor = {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.quiet_checked.get(&team_id).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+                    continue;
                 }
+                inner.quiet_checked.insert(team_id.clone(), Instant::now());
+                inner.quiet_cursor.remove(&team_id)
             };
-            if check_due {
-                if let Err(e) = crate::monitor::stuck::check_team(&s, &team, now_ms(), |id| {
-                    let inner=self.inner.lock().unwrap();
-                    !inner.launched.contains(&team_id) || inner.running.contains_key(id)
-                }) {
-                    eprintln!("Task recovery {team_id}: {e:#}");
+            if let Err(e) = crate::monitor::stuck::check_team(&s, &team, now_ms(), &mut cursor, |id| {
+                let inner = self.inner.lock().unwrap();
+                !inner.launched.contains(&team_id) || inner.running.contains_key(id)
+            }) {
+                eprintln!("Task recovery {team_id}: {e:#}");
+            }
+            if let Some(cursor) = cursor {
+                let mut inner = self.inner.lock().unwrap();
+                if inner.launched.contains(&team_id) {
+                    inner.quiet_cursor.insert(team_id, cursor);
                 }
             }
         }
