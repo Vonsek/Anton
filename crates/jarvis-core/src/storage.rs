@@ -550,7 +550,7 @@ fn worktree_facts(worktree: &Path, main_ref: &str) -> Result<WorktreeFacts> {
     Ok(WorktreeFacts { branch, merged, clean })
 }
 
-fn git_text(cwd: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git_text(cwd: &Path, args: &[&str]) -> Result<String> {
     let mut c = std::process::Command::new("git");
     c.arg("--no-optional-locks").args(args).current_dir(cwd);
     crate::providers::hide_window(&mut c);
@@ -702,7 +702,7 @@ fn is_link_path(path: &Path) -> bool {
     std::fs::symlink_metadata(path).map(|m| is_link_like(&m)).unwrap_or(false)
 }
 
-fn is_link_like(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_link_like(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }

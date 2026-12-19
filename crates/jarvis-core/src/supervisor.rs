@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod workspace;
+
 /// Teams to start again when the new build opens.
 const RELAUNCH_KEY: &str = "relaunch_after_update";
 
@@ -1672,6 +1674,7 @@ impl Supervisor {
     /// same member can never overlap after a restart.
     pub fn recover(&self) -> Result<usize> {
         let s = self.store()?;
+        workspace::recover(&s, &self.data_dir)?;
         for team in s.workspaces()? {
             for m in s.members(&team.id).unwrap_or_default() {
                 if !self.is_running(&m.id) {
@@ -1686,34 +1689,17 @@ impl Supervisor {
     }
 
     fn worktree_for(&self, team: &Team, m: &Member) -> Result<PathBuf> {
-        let project = Path::new(&team.project_path);
-        if !project.join(".git").exists() {
-            bail!("{}: projektmappen är inte ett git-repo, så egen worktree går inte. Kör i projektmappen.", m.name);
-        }
-        let dir = self.data_dir.join("worktrees").join(&team.id).join(&m.name);
-        if dir.join(".git").exists() {
-            return Ok(dir);
-        }
-        std::fs::create_dir_all(dir.parent().unwrap())?;
-        let branch = format!("jarvis/{}/{}", sanitize(&team.name), m.name);
-        let mut c = std::process::Command::new("git");
-        c.arg("-C").arg(project).args(["worktree", "add", "-B", &branch]).arg(&dir);
-        providers::hide_window(&mut c);
-        let out = c.output().context("git hittades inte")?;
-        if !out.status.success() {
-            bail!("{}: git worktree misslyckades: {}", m.name, String::from_utf8_lossy(&out.stderr).trim());
-        }
+        let (dir, _lock) = workspace::acquire(&self.store()?, &self.data_dir, team, m)?;
         Ok(dir)
     }
 
-    fn member_cwd(&self, team: &Team, m: &Member) -> PathBuf {
+    fn member_cwd(&self, s: &Store, team: &Team, m: &Member) -> Result<(PathBuf, Option<std::fs::File>)> {
         if m.worktree {
-            let dir = self.data_dir.join("worktrees").join(&team.id).join(&m.name);
-            if dir.exists() {
-                return dir;
-            }
+            let (dir, lock) = workspace::acquire(s, &self.data_dir, team, m)?;
+            Ok((dir, Some(lock)))
+        } else {
+            Ok((PathBuf::from(&team.project_path), None))
         }
-        PathBuf::from(&team.project_path)
     }
 
     /// Checks that a team can start. Returns problems in plain words.
@@ -1777,15 +1763,14 @@ impl Supervisor {
             bail!("{}", problems.join("\n"));
         }
         let team = s.team(team_id)?;
+        let roster = s.members(team_id)?;
+        for member in roster.iter().filter(|m| m.worktree) {
+            self.worktree_for(&team, member)?;
+        }
         if team_id != crate::assistant::ID {
             s.touch_project(&team.project_path)?;
         }
-        for m in s.members(team_id)? {
-            if m.worktree {
-                if let Err(e) = self.worktree_for(&team, &m) {
-                    report.warnings.push(format!("{e:#}"));
-                }
-            }
+        for m in roster {
             // Terminate any lingering process tracked in memory or persisted from a prior run
             // before clearing runtime.pid so a newly launched turn can never overlap with it.
             let stale_run = self.inner.lock().unwrap().running.remove(&m.id);
@@ -2684,7 +2669,7 @@ impl Supervisor {
                 bail!("Tidigare process (PID {old_pid}) lever fortfarande; startar ingen ny session");
             }
         }
-        let cwd = self.member_cwd(team, m);
+        let (cwd, _checkout_lock) = self.member_cwd(s, team, m)?;
         let account_dir = match &m.account_id {
             Some(id) => s.accounts()?.into_iter().find(|a| &a.id == id).map(|a| a.config_dir),
             None => None,
@@ -2860,7 +2845,7 @@ impl Supervisor {
                     .find(|t| t.checkout_by.as_deref().map(|h| h.eq_ignore_ascii_case(&m.name)).unwrap_or(false))
                     .map(|t| t.id)
             });
-        let head_before = crate::org::read_git_head_readonly(Path::new(&team.project_path));
+        let head_before = crate::org::read_git_head_readonly(&cwd);
         // Reserve the single `running` ledger slot BEFORE spawning or consuming the inbox,
         // persisting this supervisor's exact process identity atomically so a concurrent
         // startup sweep cannot misclassify a pre-PID reservation as orphaned.
@@ -3013,7 +2998,7 @@ impl Supervisor {
         let sup = self.clone();
         let member = m.clone();
         let team_id = team.id.clone();
-        let project_path = team.project_path.clone();
+        let project_path = cwd.clone();
         let routed_model = model;
         let routed_effort = effort;
         let usage_mode = prefs.usage_mode;
@@ -3374,7 +3359,7 @@ impl Supervisor {
         guard.lease_id = Some(lease.id.clone());
         let cli = (self.resolver)(lead.provider)
             .ok_or_else(|| anyhow!("{} är inte installerat", lead.provider.label()))?;
-        let cwd = self.member_cwd(team, lead);
+        let (cwd, _checkout_lock) = self.member_cwd(s, team, lead)?;
         let account_dir = match &lead.account_id {
             Some(id) => s.accounts()?.into_iter().find(|a| &a.id == id).map(|a| a.config_dir),
             None => None,
@@ -3775,6 +3760,9 @@ pub fn one_line(t: &str, n: usize) -> String {
 fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
 }
+
+#[cfg(test)]
+mod workspace_tests;
 
 #[cfg(test)]
 mod tests {

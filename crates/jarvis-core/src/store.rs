@@ -150,6 +150,13 @@ CREATE TABLE IF NOT EXISTS org_routed_requests (
   idempotency_key TEXT PRIMARY KEY, team_id TEXT NOT NULL,
   message_id TEXT, payload_hash TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS org_workspaces (
+  team_id TEXT NOT NULL, member_id TEXT NOT NULL, task_id TEXT,
+  path TEXT NOT NULL COLLATE NOCASE UNIQUE, branch TEXT NOT NULL, base_commit TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('accepted','ready','indeterminate','archived')),
+  archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(team_id,member_id));
 CREATE TABLE IF NOT EXISTS org_runs (
   id TEXT PRIMARY KEY,
   team_id TEXT NOT NULL,
