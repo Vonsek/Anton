@@ -683,10 +683,17 @@ pub(crate) fn push_items(app: &JarvisApp) -> Vec<PushItem> {
         .map(|t| {
             let actions = match &t.kind {
                 Kind::Approve { perm_id } => vec![("Tillåt".to_string(), format!("allow:{perm_id}")), ("Neka".to_string(), format!("deny:{perm_id}"))],
-                Kind::Fix { member_id, .. } => vec![("Försök igen".to_string(), format!("retry:{member_id}"))],
+                Kind::Fix { member_id, paused } => vec![(
+                    "Försök igen".to_string(),
+                    jarvis_core::connect::PhoneRetry::button(member_id, *paused, t.at),
+                )],
                 _ => vec![],
             };
-            PushItem { key: t.key.clone(), title: t.title.clone(), detail: t.detail.clone(), actions }
+            let key = match &t.kind {
+                Kind::Fix { paused, .. } => format!("{}:{paused}:{}", t.key, t.at),
+                _ => t.key.clone(),
+            };
+            PushItem { key, title: t.title, detail: t.detail, actions }
         })
         .collect()
 }

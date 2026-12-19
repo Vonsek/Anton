@@ -70,48 +70,10 @@ pub fn phone_push(topic: &str, title: &str, text: &str, actions: &[PhoneAction])
     Ok(())
 }
 
-/// Replies the owner sent from the phone since `since` (unix seconds): (time, text).
-pub fn phone_replies(topic: &str, since: i64) -> Result<Vec<(i64, String)>> {
-    if topic.trim().is_empty() {
-        return Ok(vec![]);
-    }
-    let url = format!("{NTFY}/{topic}-svar/json?poll=1&since={since}");
-    let text = agent().get(&url).call().map_err(|e| anyhow!("ntfy: {e}"))?.into_string()?;
-    Ok(parse_ntfy(&text))
-}
-
-fn parse_ntfy(text: &str) -> Vec<(i64, String)> {
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["event"] == "message")
-        .filter_map(|v| Some((v["time"].as_i64()?, v["message"].as_str()?.trim().to_string())))
-        .filter(|(_, m)| !m.is_empty())
-        .collect()
-}
-
-/// What a reply from the phone means.
-#[derive(Debug, PartialEq)]
-pub enum PhoneReply {
-    Allow(String),
-    Deny(String),
-    Retry(String),
-    /// Anything else is a message to Anton.
-    Say(String),
-}
-
-pub fn parse_reply(text: &str) -> PhoneReply {
-    let t = text.trim();
-    let arg = |p: &str| t[p.len()..].trim().to_string();
-    if t.starts_with("allow:") {
-        PhoneReply::Allow(arg("allow:"))
-    } else if t.starts_with("deny:") {
-        PhoneReply::Deny(arg("deny:"))
-    } else if t.starts_with("retry:") {
-        PhoneReply::Retry(arg("retry:"))
-    } else {
-        PhoneReply::Say(t.to_string())
-    }
-}
+mod replies;
+pub use replies::{parse_reply, phone_replies, PhonePoll, PhoneReply, PhoneReplyCursor, PhoneRetry, PhoneSince};
+#[cfg(test)]
+use replies::parse_ntfy;
 
 // ---------- Discord ----------
 

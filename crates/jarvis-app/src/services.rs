@@ -25,10 +25,11 @@ pub struct Services {
     /// Ask for a fresh snapshot soon (the Dator page is open).
     pub sys_fast: bool,
     warned: HashMap<String, Instant>,
-    phone_rx: Arc<Mutex<Vec<(i64, String)>>>,
-    phone_busy: Arc<AtomicBool>,
+    phone_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<connect::PhonePoll>>>,
     phone_at: Instant,
-    phone_since: i64,
+    phone_cursor: connect::PhoneReplyCursor,
+    phone_topic: String,
+    phone_warned: bool,
     seen: Option<SeenNotices>,
     pub scan_pending: bool,
     pub desktop: crate::desktop::Notifications,
@@ -58,10 +59,11 @@ impl Default for Services {
             observations_error: Default::default(),
             sys_fast: false,
             warned: HashMap::new(),
-            phone_rx: Arc::default(),
-            phone_busy: Arc::default(),
+            phone_rx: None,
             phone_at: Instant::now(),
-            phone_since: chrono::Utc::now().timestamp(),
+            phone_cursor: connect::PhoneReplyCursor::new(chrono::Utc::now().timestamp()),
+            phone_topic: String::new(),
+            phone_warned: false,
             seen: None,
             scan_pending: true,
             desktop: Default::default(),
@@ -95,7 +97,6 @@ pub fn tick(app: &mut JarvisApp, ctx: &egui::Context) {
     }
     computer(app);
     notify(app, ctx);
-    phone_answers(app);
     voice(app, ctx);
     speak_replies(app);
     auto_update(app, ctx);
@@ -291,6 +292,8 @@ impl SeenNotices {
 }
 
 pub fn notify(app: &mut JarvisApp, ctx: &egui::Context) {
+    // This entry point also runs during minimized frames without a UI pass.
+    phone_answers(app);
     if let Some(error) = app.services.desktop.error() {
         app.toast_err(error);
     }
@@ -331,33 +334,72 @@ pub fn notify(app: &mut JarvisApp, ctx: &egui::Context) {
     }
 }
 
-/// Answers from the phone: buttons on a notification, or anything typed to the reply topic.
+/// A pending response belongs only to the channel that requested it.
 fn phone_answers(app: &mut JarvisApp) {
-    if !app.prefs.phone_push || app.prefs.phone_topic.is_empty() {
+    use std::sync::mpsc::{channel, TryRecvError};
+    let topic = if app.prefs.phone_push { app.prefs.phone_topic.trim() } else { "" };
+    let s = &mut app.services;
+    if s.phone_topic != topic {
+        s.phone_topic = topic.to_owned();
+        s.phone_rx = None;
+        s.phone_at = Instant::now();
+        s.phone_warned = false;
+        s.phone_cursor = connect::PhoneReplyCursor::new(chrono::Utc::now().timestamp());
         return;
     }
-    let s = &mut app.services;
-    if s.phone_at.elapsed() > Duration::from_secs(5) && !s.phone_busy.swap(true, Ordering::SeqCst) {
-        s.phone_at = Instant::now();
-        let (topic, since, out, busy) = (app.prefs.phone_topic.clone(), s.phone_since, s.phone_rx.clone(), s.phone_busy.clone());
-        std::thread::spawn(move || {
-            if let Ok(r) = connect::phone_replies(&topic, since) {
-                out.lock().unwrap().extend(r);
-            }
-            busy.store(false, Ordering::SeqCst);
-        });
+    if topic.is_empty() {
+        return;
     }
-    let got: Vec<(i64, String)> = std::mem::take(&mut *app.services.phone_rx.lock().unwrap());
-    for (t, text) in got {
-        if t < app.services.phone_since {
-            continue;
+    let Some(receiver) = &s.phone_rx else {
+        if s.phone_at.elapsed() >= Duration::from_secs(5) {
+            let topic = s.phone_topic.clone();
+            let since = s.phone_cursor.since();
+            let (sender, receiver) = channel();
+            s.phone_rx = Some(receiver);
+            s.phone_at = Instant::now();
+            std::thread::spawn(move || {
+                if sender.send(connect::phone_replies(&topic, since)).is_err() {
+                    // The owner changed channels, disabled replies or closed the app.
+                    return;
+                }
+            });
         }
-        app.services.phone_since = t + 1;
-        match connect::parse_reply(&text) {
+        return;
+    };
+    let result = match receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("The phone reply worker stopped.")),
+    };
+    s.phone_rx = None;
+    let poll = match result {
+        Ok(poll) => poll,
+        Err(error) => {
+            if !s.phone_warned {
+                s.phone_warned = true;
+                app.toast_err(error.to_string());
+            }
+            return;
+        }
+    };
+    s.phone_warned = false;
+    for reply in s.phone_cursor.accept(poll) {
+        match reply {
             PhoneReply::Allow(id) => app.decide(&id, true),
             PhoneReply::Deny(id) => app.decide(&id, false),
-            PhoneReply::Retry(member) => {
-                app.resume_member(&member);
+            PhoneReply::Retry(ticket) => {
+                let shown = app.snap.chats()
+                    .find(|t| t.members.iter().any(|member| member.id == ticket.member))
+                    .map(|t| t.rt(&ticket.member));
+                // resume_member also checks this version under the database writer lock.
+                if shown.is_some_and(|rt| (rt.status, rt.updated_at) == (ticket.status, ticket.updated_at)) {
+                    app.resume_member(&ticket.member);
+                } else {
+                    app.toast_err("The notification has expired. Check the current interruption.");
+                }
+            }
+            PhoneReply::ExpiredRetry => {
+                app.toast_err("The notification has expired. Check the current interruption.");
             }
             PhoneReply::Say(msg) => {
                 if app.build_idea(&msg) {
@@ -588,6 +630,56 @@ fn notification_scan_does_not_rebuild_nine_thousand_old_completions() {
         notify(&mut app, &ctx);
         assert_eq!(COMPLETION_NOTICES.with(|count| count.replace(0)), expected);
     }
+}
+
+#[test]
+fn phone_notifications_discard_old_channels_and_retry_once_without_a_visible_frame() {
+    use jarvis_core::supervisor::Supervisor;
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let sup = Supervisor::new(dir.path().join("jarvis.db"), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+    let mut app = JarvisApp::headless(&ctx, dir.path().into(), sup).unwrap();
+    let team = Team {
+        id: new_id(), name: "Batch".into(), description: String::new(), project_path: String::new(),
+        permission_mode: PermissionMode::Ask, isolate_plugins: false, created_at: now_ms(),
+    };
+    let member = Member::new(&team.id, "lead", true);
+    app.store.create_team(&team, std::slice::from_ref(&member)).unwrap();
+    let at = app.store.update_runtime(&member.id, |rt| rt.status = RunStatus::Error).unwrap().updated_at;
+    app.refresh();
+    app.prefs.phone_push = true;
+    app.prefs.phone_topic = "fixture-one".into();
+    app.services.scan_pending = false;
+    notify(&mut app, &ctx);
+    let inject = |app: &mut JarvisApp, id: &str, paused: bool, timestamp: i64| {
+        let row = serde_json::json!({
+            "event": "message", "id": id, "time": chrono::Utc::now().timestamp() + 60,
+            "message": connect::PhoneRetry::button(&member.id, paused, timestamp),
+        });
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.services.phone_rx = Some(receiver);
+        assert!(sender.send(Ok(connect::PhonePoll::parse(&row.to_string()))).is_ok());
+    };
+    inject(&mut app, "one", false, at);
+    app.prefs.phone_topic = "fixture-two".into();
+    notify(&mut app, &ctx);
+    assert!(app.services.phone_rx.is_none());
+    assert_eq!(app.store.runtime(&member.id).status, RunStatus::Error);
+    inject(&mut app, "two", false, at);
+    app.prefs.phone_push = false;
+    notify(&mut app, &ctx);
+    assert!(app.services.phone_rx.is_none());
+    assert_eq!(app.store.runtime(&member.id).status, RunStatus::Error);
+    app.prefs.phone_push = true;
+    notify(&mut app, &ctx);
+    for (id, paused, version) in [("three", true, at), ("four", false, at - 1)] {
+        inject(&mut app, id, paused, version);
+        notify(&mut app, &ctx);
+        assert_eq!(app.store.runtime(&member.id).status, RunStatus::Error);
+    }
+    inject(&mut app, "five", false, at);
+    notify(&mut app, &ctx);
+    assert_eq!(app.store.runtime(&member.id).status, RunStatus::Idle);
 }
 
 #[test]
