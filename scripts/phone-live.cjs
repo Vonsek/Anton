@@ -64,6 +64,43 @@ async function phone(browser, language = 'sv') {
   return {page, state, errors, receipts};
 }
 
+async function slowUpload(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  let acknowledge;
+  const waiting = new Promise(resolve => { acknowledge = resolve; });
+  const requests = [];
+  await page.route('**/api/upload?*', async route => {
+    await waiting;
+    await route.fulfill({json:{ok:true, path:'store/blue.txt', name:'blue.txt'}});
+  });
+  await page.route('**/api/say', async route => {
+    requests.push(route.request().postDataJSON());
+    await route.fulfill({json:{ok:true}});
+  });
+  await page.click('.start[data-team="jarvis"]');
+  const box = page.locator('#in-jarvis');
+  await box.fill('Read the file');
+  const chooser = page.waitForEvent('filechooser');
+  await page.locator('.att').click();
+  const upload = page.waitForRequest('**/api/upload?*');
+  await (await chooser).setFiles({name:'blue.txt', mimeType:'text/plain', buffer:Buffer.from('fixture')});
+  await upload;
+  const send = page.locator('.send');
+  try {
+    assert.equal(await send.isDisabled(), true, 'the send button allowed an incomplete upload');
+    assert.equal(await page.getByRole('status').filter({hasText:'Uploading'}).count(), 1);
+    await box.fill('Read the full file');
+    assert.equal(requests.length, 0);
+  } finally { acknowledge(); }
+  await page.locator('.chip').getByText('blue.txt').waitFor({timeout:4000});
+  assert.equal(await box.inputValue(), 'Read the full file');
+  await send.click();
+  await page.waitForFunction(() => document.getElementById('in-jarvis').value === '', undefined, {timeout:4000});
+  assert.deepEqual(requests,[{text:'Read the full file', files:['store/blue.txt']}]);
+  assert.deepEqual(errors,[]);
+  await page.close();
+}
+
 async function liveDraft(browser) {
   const {page, state, errors, receipts} = await phone(browser);
   await page.click('.start[data-team="jarvis"]');
@@ -256,6 +293,8 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await slowUpload(browser);
+      console.log(engine.name(), 'partial sends blocked and typing preserved during uploads');
       await customTeamLead(browser);
       await historyFromSearch(browser);
       await searchOrder(browser);

@@ -500,6 +500,42 @@ for (const json of [async () => { throw new SyntaxError('HTML'); },
   assert.equal(phone.attached.jarvis.length, 1, 'invalid upload was attached');
   assert.ok(doc.querySelector('#toast').className.includes('err'));
 }
+// An upload must belong to this conversation and finish before a typed send.
+// Two independent file pickers can resolve in either order on a slow link.
+{
+  const {phone, doc, tap, replyOnce, requests} = makeEnv();
+  await settle();
+  await phone.openChat('jarvis');
+  phone.drafts.jarvis = 'Read both';
+  const upload = (name, ack) => {
+    tap({a:'attach', box:'jarvis'});
+    replyOnce('/api/upload?team=jarvis&name='+name, ack);
+    return doc.querySelector('#filepick').onchange({target:{files:[{name}]}});
+  };
+  let confirm;
+  const first = upload('first.txt', () => new Promise(resolve => {confirm=resolve;}));
+  await settle();
+  await upload('second.txt', async () => ({ok:true,path:'b'}));
+  await phone.send('jarvis', 'Read both');
+  assert.equal(requests.filter(r=>r.url==='/api/say').length,0,'sent a partial message during upload');
+  assert.equal(phone.drafts.jarvis,'Read both');
+  await phone.openChat('A');
+  await phone.send('A','Independent project');
+  assert.equal(requests.filter(r=>r.url==='/api/say').length,1,'upload blocked an unrelated project');
+  confirm({ok:true,path:'a'});
+  await first;
+  assert.equal(phone.attached.A?.length || 0,0,'an upload crossed conversations');
+  await phone.openChat('jarvis');
+  await phone.send('jarvis','Read both');
+  const sent=requests.filter(r=>r.url==='/api/say').map(r=>JSON.parse(r.opts.body));
+  assert.equal(sent.length,2);
+  assert.deepEqual(sent[1].files.sort(),['a','b']);
+  assert.equal(phone.attached.jarvis.length,0);
+  await upload('oops.txt',async ()=>({ok:false}));
+  await phone.send('jarvis','Try again after the error');
+  assert.equal(requests.filter(r=>r.url==='/api/say').length,3,'failed upload left the composer locked');
+}
+
 // A slow save must not overwrite edits typed while waiting for Windows.
 {
   const {phone, requests, replyOnce, doc} = makeEnv();

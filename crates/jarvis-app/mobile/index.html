@@ -140,6 +140,8 @@ button:active{transform:scale(.97)}
 .mic.rec{background:var(--red);border-color:var(--red);color:#fff}
 .mic.busy{color:var(--ink3)}
 .send{background:var(--accent);color:var(--on-accent)}
+.send:disabled{opacity:.42;cursor:progress}
+.upload-state{font-size:.875rem;color:var(--ink2);margin:.125rem .75rem .45rem}
 .chatview{display:flex;flex-direction:column;height:100vh;height:100dvh;margin:0 calc(-1rem - var(--right)) 0 calc(-1rem - var(--left))}
 .chathead{display:flex;align-items:center;gap:.6rem;padding:calc(var(--top) + .5rem) calc(.75rem + var(--right)) .6rem calc(.5rem + var(--left));border-bottom:1px solid var(--rule)}
 .chathead .t{min-width:0;flex:1}
@@ -487,7 +489,7 @@ function needCard(n) {
 }
 const urgent = () => S.needs.filter(n => n.kind !== 'reply');
 
-const selection = new Map(), posting = new Set();
+const selection = new Map(), posting = new Set(), uploads = new Map();
 function cancelMessage(id) {
   const prior = selection.get(id);
   if (prior?.edit) drafts[id] = prior.saved;
@@ -513,9 +515,11 @@ function compose(id, placeholder) {
   const chips = list.length ? `<div class="chips">` + list.map((f, i) =>
     `<span class="chip"><span>${esc(f.name)}</span><button aria-label="${label('Remove attachment')}" ${attr({a:'rm-file', box:id, idx:String(i)})}>${I.close}</button></span>`
   ).join('') + `</div>` : '';
-  return `${prompt}${sel?.edit?"":chips}<div class="compose${sel?.edit?" editing":""}"><button class="att" aria-label="${label('Attach file')}" ${attr({a:'attach', box:id})}>${I.clip}</button><textarea id="in-${esc(id)}" data-box="${esc(id)}" rows="1" aria-label="${esc(placeholder)}" placeholder="${esc(placeholder)}">${esc(drafts[id] || '')}</textarea>
+  const uploading = !sel?.edit && uploads.has(id);
+  const progress = uploading ? `<div class="upload-state" role="status">${label('Uploading…')}</div>` : '';
+  return `${prompt}${sel?.edit?"":chips}${progress}<div class="compose${sel?.edit?" editing":""}"><button class="att" aria-label="${label('Attach file')}" ${attr({a:'attach', box:id})}>${I.clip}</button><textarea id="in-${esc(id)}" data-box="${esc(id)}" rows="1" aria-label="${esc(placeholder)}" placeholder="${esc(placeholder)}">${esc(drafts[id] || '')}</textarea>
     <button class="mic" id="mic-${esc(id)}" data-box="${esc(id)}" aria-label="${label('Hold to talk')}">${I.mic}</button>
-    <button class="send" aria-label="${label(sel?.edit?'Save':'Send')}" ${attr({a:'send', box:id})}>${sel?.edit?label('Save'):I.send}</button></div>`;
+    <button class="send" ${uploading?'disabled aria-busy="true"':''} aria-label="${label(sel?.edit?'Save':'Send')}" ${attr({a:'send', box:id})}>${sel?.edit?label('Save'):I.send}</button></div>`;
 }
 function grow(t) { const max = parseFloat(getComputedStyle(t).maxHeight) || 140; t.style.height = 'auto'; t.style.height = Math.min(max, t.scrollHeight) + 'px'; t.style.overflowY = t.scrollHeight > max ? 'auto' : 'hidden'; }
 
@@ -533,6 +537,7 @@ async function send(id, textOverride) {
   const text = (textOverride ?? box?.value ?? '').trim();
   if (posting.has(id)) return;
   const sel = selection.get(id);
+  if (!sel?.edit && uploads.has(id)) { toast(word('Uploading…')); return; }
   const paths = sel?.edit ? [] : (attached[id] || []).map(f => f.path);
   if (!text && !paths.length) { toast(word('Type a message or attach a file'), true); return; }
   const original = drafts[id], page = historyPage;
@@ -882,17 +887,26 @@ $('#filepick').onchange = async e => {
   const picked = [...(e.target.files || [])]; e.target.value = '';
   const box = attachTarget; attachTarget = null;
   if (!picked.length || !box) return;
-  for (const f of picked) {
-    try {
-      toast(word('Attach file') + ' · ' + f.name + '…');
-      const r = await fetch('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f});
-      const j = await readReply(r);
-      if (j.ok !== true || typeof j.path !== 'string' || !j.path.trim()) {
-        throw new Error(j.error || word('The server returned an unexpected response.'));
-      }
-      (attached[box] = attached[box] || []).push({path: j.path, name: j.name || f.name});
-      toast(word('Done') + ' · ' + (j.name || f.name)); render();
-    } catch (err) { toast(err.message, true); }
+  uploads.set(box, (uploads.get(box) || 0) + 1);
+  try {
+    render();
+    for (const f of picked) {
+      try {
+        toast(word('Attach file') + ' · ' + f.name + '…');
+        const r = await fetch('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f});
+        const j = await readReply(r);
+        if (j.ok !== true || typeof j.path !== 'string' || !j.path.trim()) {
+          throw new Error(j.error || word('The server returned an unexpected response.'));
+        }
+        (attached[box] = attached[box] || []).push({path: j.path, name: j.name || f.name});
+        toast(word('Done') + ' · ' + (j.name || f.name)); render();
+      } catch (err) { toast(err.message, true); }
+    }
+  } finally {
+    const left = uploads.get(box) - 1;
+    if (left) uploads.set(box, left);
+    else uploads.delete(box);
+    render();
   }
 };
 function setSearch(value) {
