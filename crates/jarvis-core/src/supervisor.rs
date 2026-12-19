@@ -3330,8 +3330,9 @@ impl Supervisor {
                     latest_session.as_deref(),
                     &one_line(&why, 160),
                 );
-                let safe_retry = !used_tool && !messaged_user && reply.is_none() && prev_retries == 0
+                let may_repeat = !used_tool && !messaged_user && reply.is_none()
                     && sup.is_launched(&team_id) && !cancelled.load(Ordering::SeqCst);
+                let safe_retry = may_repeat && prev_retries == 0;
                 // Unsupported model for this account: retry once with the account's default model (omit -m).
                 if safe_retry && member.provider == Provider::Codex
                     && (is_unsupported_model_error(&why) || tail.iter().any(|l| is_unsupported_model_error(l)))
@@ -3354,8 +3355,11 @@ impl Supervisor {
                         return;
                     }
                 }
-                // Limit hit: switch to the next signed-in account for this provider and go on.
-                if is_limit_error(&why) && sup.rotate_account(&st, &team_id, &member.id, &ids, &why) {
+                // Account rotation also runs the request again. Only retry
+                // pre-work refusals, even when another account has quota.
+                if may_repeat && is_limit_error(&why)
+                    && sup.rotate_account(&st, &team_id, &member.id, &ids, &why)
+                {
                     drop(guard);
                     write_turn("retried", Some("rate_limit"), prev_retries);
                     return;

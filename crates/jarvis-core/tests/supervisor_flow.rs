@@ -257,6 +257,47 @@ fn anton_releases_only_abandoned_managed_checkouts() {
 }
 
 #[test]
+fn quota_rotation_retries_only_before_an_action_or_answer() {
+    for model in ["quota-before-work", "quota-after-tool", "quota-after-reply"] {
+        let env = setup(model, &[]);
+        let s = Store::open(&env.db).unwrap();
+        let lead = s.lead(&env.team).unwrap();
+        let backup = Account {
+            id: new_id(),
+            name: "test account".into(),
+            provider: lead.provider,
+            config_dir: String::new(),
+            created_at: now_ms(),
+        };
+        s.add_account(&backup).unwrap();
+        env.sup.use_single_voice();
+        env.sup.launch(&env.team, LaunchOptions {
+            brief: Some("Test the calendar once".into()),
+            ..Default::default()
+        }).unwrap();
+        let ledger = || jarvis_core::org::list_runs_for_team(&s, &env.team, 8).unwrap();
+        wait_for(&env, "quota stop", |s| {
+            s.runtime(&lead.id).status == RunStatus::Error && !env.sup.is_running(&lead.id)
+        });
+        let attempted = ledger().len();
+        let safe = model == "quota-before-work";
+        eprintln!("{model} attempts {attempted}");
+        assert_eq!(attempted, if safe { 2 } else { 1 }, "replayed partial work for {model}");
+        let after = s.member(&lead.id).unwrap();
+        assert_eq!(after.account_id, safe.then_some(backup.id));
+        let rt = s.runtime(&lead.id);
+        assert!(rt.last_error.unwrap().contains("usage limit"));
+        let inbox = s.pending_inbox(&lead.id).unwrap();
+        if safe {
+            assert_eq!(inbox.len(), 1);
+            assert!(inbox[0].text.contains("Test the calendar once"));
+        }
+        env.sup.tick().unwrap();
+        assert_eq!(ledger().len(), attempted);
+    }
+}
+
+#[test]
 fn anton_project_retries_overload_once_and_respects_the_pause() {
     let env=setup("fail",&[]);
     let s=Store::open(&env.db).unwrap();

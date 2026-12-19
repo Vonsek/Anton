@@ -51,6 +51,18 @@ fn main() {
             println!(r#"{{"type":"result","is_error":true,"result":"prompt is too long","usage":{{}}}}"#);
             std::process::exit(1);
         }
+        "quota-before-work" | "quota-after-tool" | "quota-after-reply" => {
+            if model != "quota-before-work" {
+                let content = if model == "quota-after-tool" {
+                    serde_json::json!({"type":"tool_use","name":"Write","input":{"file_path":"calendar"}})
+                } else {
+                    serde_json::json!({"type":"text","text":"I changed the calendar."})
+                };
+                println!("{}", serde_json::json!({"type":"assistant","message":{"content":[content]}}));
+            }
+            println!("{}", serde_json::json!({"type":"result","is_error":true,"result":"usage limit reached"}));
+            std::process::exit(1);
+        }
         "fail" => {
             println!(r#"{{"type":"result","is_error":true,"result":"model overloaded","usage":{{}}}}"#);
             std::process::exit(1);
