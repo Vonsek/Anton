@@ -43,7 +43,8 @@ fn projects(app: &JarvisApp, ui: &mut egui::Ui, words: Words) -> anyhow::Result<
     };
     ui.label(title(words.text("Project memory")));
     ui.label(small(words.text("Notes for the selected team. Save a blank field to clear them.")));
-    ui.add(egui::TextEdit::multiline(&mut text).id(notes_id.with("editor")).char_limit(2000).desired_rows(2).desired_width(f32::INFINITY));
+    let field = ui.add(egui::TextEdit::multiline(&mut text).id(notes_id.with("editor")).char_limit(2000).desired_rows(2).desired_width(f32::INFINITY));
+    crate::text_menu::attach(field, &mut text);
     ui.data_mut(|d| d.insert_temp(notes_id, text.clone()));
     let feedback = notes_id.with("saved");
     if ui.add(secondary(words.text("Save project memory"))).clicked() {
@@ -65,7 +66,8 @@ fn projects(app: &JarvisApp, ui: &mut egui::Ui, words: Words) -> anyhow::Result<
     } else {
         let key = notes_id.with("night");
         let mut job = ui.data_mut(|d| d.get_temp::<String>(key)).unwrap_or_default();
-        ui.add(egui::TextEdit::multiline(&mut job).id(key.with("editor")).char_limit(4000).desired_rows(2).hint_text(words.text("What should the team do tonight?")));
+        let field = ui.add(egui::TextEdit::multiline(&mut job).id(key.with("editor")).char_limit(4000).desired_rows(2).hint_text(words.text("What should the team do tonight?")));
+        crate::text_menu::attach(field, &mut job);
         ui.data_mut(|d| d.insert_temp(key, job.clone()));
         if ui.add_enabled(!job.trim().is_empty(),secondary(words.text("Queue night task"))).clicked() {
             workday::queue(&app.store, team, &job, workday::next_night(chrono::Local::now())?.timestamp_millis())?;
