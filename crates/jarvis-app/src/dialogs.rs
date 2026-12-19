@@ -1,6 +1,7 @@
-//! Every dialog. Each one has a clear primary action and a way out (Avbryt / Esc).
+//! Every dialog has a primary action and a way out (Cancel / Esc).
 
 use crate::app::{ConfirmAction, Dialog, JarvisApp, Route};
+use crate::language::Words;
 use crate::theme::{self, *};
 use egui::{RichText, Stroke};
 use jarvis_core::model::*;
@@ -304,7 +305,7 @@ fn modal<R>(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut egu
     (resp.inner, close)
 }
 
-fn footer_danger(ui: &mut egui::Ui, danger_label: &str, enabled: bool) -> (bool, bool) {
+fn footer_danger(ui: &mut egui::Ui, words: Words, danger_label: &str, enabled: bool) -> (bool, bool) {
     let mut ok = false;
     let mut cancel = false;
     ui.add_space(10.0);
@@ -321,12 +322,12 @@ fn footer_danger(ui: &mut egui::Ui, danger_label: &str, enabled: bool) -> (bool,
                     .stroke(Stroke::new(1.0, pal().rule))
                     .corner_radius(egui::CornerRadius::same(R_SM))
                     .min_size(egui::vec2(0.0, 34.0));
-                ui.add_enabled(false, b).on_disabled_hover_text("Rätta felen i listan först");
+                ui.add_enabled(false, b).on_disabled_hover_text(words.text("Fix the errors in the list first."));
             }
             if !enabled {
-                ui.label(small("Rätta felen i listan först"));
+                ui.label(small(words.text("Fix the errors in the list first.")));
             }
-            if ui.add(secondary("Avbryt")).clicked() {
+            if ui.add(secondary(words.text("Cancel"))).clicked() {
                 cancel = true;
             }
         });
@@ -334,18 +335,18 @@ fn footer_danger(ui: &mut egui::Ui, danger_label: &str, enabled: bool) -> (bool,
     (ok, cancel)
 }
 
-fn footer(ui: &mut egui::Ui, primary_label: &str, enabled: bool) -> (bool, bool) {
-    footer_why(ui, primary_label, enabled, "Fyll i det som saknas ovanför")
+fn footer(ui: &mut egui::Ui, words: Words, primary_label: &str, enabled: bool) -> (bool, bool) {
+    footer_why(ui, words, primary_label, enabled, words.text("Complete the missing fields above."))
 }
 
-fn footer_why(ui: &mut egui::Ui, primary_label: &str, enabled: bool, reason: &str) -> (bool, bool) {
-    footer_with_why(ui, primary_label, enabled, reason, |_| {})
+fn footer_why(ui: &mut egui::Ui, words: Words, primary_label: &str, enabled: bool, reason: &str) -> (bool, bool) {
+    footer_with_why(ui, words, primary_label, enabled, reason, |_| {})
 }
 
 /// Footer with something extra at the far left, such as a delete button, kept well away
 /// from Spara so it is never hit by mistake. When the primary button is disabled, the
 /// reason is shown inline next to it so the user never has to guess.
-fn footer_with_why(ui: &mut egui::Ui, primary_label: &str, enabled: bool, reason: &str, left: impl FnOnce(&mut egui::Ui)) -> (bool, bool) {
+fn footer_with_why(ui: &mut egui::Ui, words: Words, primary_label: &str, enabled: bool, reason: &str, left: impl FnOnce(&mut egui::Ui)) -> (bool, bool) {
     let mut ok = false;
     let mut cancel = false;
     ui.add_space(10.0);
@@ -356,7 +357,7 @@ fn footer_with_why(ui: &mut egui::Ui, primary_label: &str, enabled: bool, reason
             if primary_when(ui, enabled, primary_label, reason).clicked() {
                 ok = true;
             }
-            if ui.add(secondary("Avbryt")).clicked() {
+            if ui.add(secondary(words.text("Cancel"))).clicked() {
                 cancel = true;
             }
             if !enabled && !reason.is_empty() {
@@ -476,6 +477,7 @@ fn apply_source(app: &JarvisApp, st: &mut NewTeamState) {
 }
 
 fn new_team(app: &mut JarvisApp, ctx: &egui::Context, mut st: NewTeamState) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let mut reapply = false;
     let mut create = false;
     let mut cancel = false;
@@ -686,17 +688,17 @@ fn new_team(app: &mut JarvisApp, ctx: &egui::Context, mut st: NewTeamState) -> O
             }
         });
         let valid = !st.name.trim().is_empty() && st.error.is_none();
-        let why = if st.name.trim().is_empty() { "Ange ett namn för teamet" } else { "Rätta felet ovan först" };
+        let why = if st.name.trim().is_empty() { words.text("Enter a team name.") } else { words.text("Fix the error above first.") };
         if st.step == 0 {
-            let (ok, c) = footer_why(ui, "Nästa \u{E06C}", valid, why);
+            let (ok, c) = footer_why(ui, words, &format!("{} \u{E06C}", words.text("Next")), valid, why);
             if ok {
                 st.step = 1;
             }
             cancel = c;
         } else {
             let mut back = false;
-            let (ok, c) = footer_with_why(ui, "Skapa team", valid, why, |ui| {
-                back = ui.add(secondary("\u{E138} Tillbaka")).clicked();
+            let (ok, c) = footer_with_why(ui, words, words.text("Create team"), valid, why, |ui| {
+                back = ui.add(secondary(&format!("\u{E138} {}", words.text("Back")))).clicked();
             });
             if back {
                 st.step = 0;
@@ -767,6 +769,7 @@ fn create_team_from(app: &mut JarvisApp, st: &NewTeamState) -> anyhow::Result<St
 // ---------------- launch / relaunch ----------------
 
 fn launch(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut brief: String, problems: Vec<String>) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let name = app.snap.team(&team_id).map(|t| t.team().name.clone()).unwrap_or_default();
     let mut go = false;
     let mut cancel = false;
@@ -776,15 +779,15 @@ fn launch(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut brief: 
         if !problems.is_empty() {
             ui.add_space(6.0);
             egui::Frame::new().fill(theme::mix(pal().raised, pal().red, 0.08)).stroke(Stroke::new(1.0, theme::alpha(pal().red, 0.4))).corner_radius(egui::CornerRadius::same(theme::R_SM)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
-                ui.label(RichText::new("Det här måste fixas först:").strong().color(pal().red));
+                ui.label(RichText::new(words.text("Fix these issues before starting.")).strong().color(pal().red));
                 for p in &problems {
                     ui.label(format!("• {p}"));
                 }
                 ui.horizontal(|ui| {
-                    if ui.add(secondary("Öppna teaminställningar")).clicked() {
+                    if ui.add(secondary(words.text("Open team settings"))).clicked() {
                         fix_team = true;
                     }
-                    if ui.add(secondary("Öppna Motorer")).clicked() {
+                    if ui.add(secondary(words.text("Open providers"))).clicked() {
                         app.go(Route::Settings(crate::app::SettingsTab::Providers));
                         cancel = true;
                     }
@@ -794,7 +797,7 @@ fn launch(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut brief: 
         field(ui, "Uppdrag till leaden (valfritt, du kan också skriva i chatten sen)");
         let resp = ui.add(egui::TextEdit::multiline(&mut brief).desired_rows(5).desired_width(f32::INFINITY).hint_text("Vad ska teamet åstadkomma? Vem ska prata med vem? Vad vill du bli tillfrågad om?"));
         crate::text_menu::attach(resp, &mut brief);
-        let (ok, c) = footer(ui, "\u{E3D0}  Starta teamet", problems.is_empty());
+        let (ok, c) = footer_why(ui, words, &format!("\u{E3D0}  {}", words.text("Start team")), problems.is_empty(), words.text("Fix these issues before starting."));
         go = ok;
         cancel |= c;
     });
@@ -819,6 +822,7 @@ fn launch(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut brief: 
 }
 
 fn relaunch(app: &mut JarvisApp, ctx: &egui::Context, mut st: RelaunchState) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let accounts = app.snap.accounts.clone();
     let mut go = false;
     let mut cancel = false;
@@ -839,9 +843,14 @@ fn relaunch(app: &mut JarvisApp, ctx: &egui::Context, mut st: RelaunchState) -> 
         field(ui, "Konto");
         account_picker(ui, "rl", &accounts, p, &mut st.account);
         ui.add_space(6.0);
-        ui.checkbox(&mut st.fresh, "Börja om från noll (nya konversationer för alla agenter)");
-        ui.label(small("Annars fortsätter agenterna där de var. Byter du leadens motor eller modell får leaden en ny konversation."));
-        let (ok, c) = footer_why(ui, if st.was_launched { "\u{E036}  Starta om" } else { "\u{E3D0}  Starta" }, !st.model.trim().is_empty(), "Välj en modell först");
+        ui.checkbox(&mut st.fresh, words.text("Start new conversations for all agents"));
+        ui.label(small(words.text("Otherwise, agents resume their conversations. Changing the lead’s provider or model starts a new conversation for the lead.")));
+        let action = if st.was_launched {
+            format!("\u{E036}  {}", words.text("Restart"))
+        } else {
+            format!("\u{E3D0}  {}", words.text("Start"))
+        };
+        let (ok, c) = footer_why(ui, words, &action, !st.model.trim().is_empty(), words.text("Select a model first."));
         go = ok;
         cancel = c;
     });
@@ -879,6 +888,7 @@ fn relaunch(app: &mut JarvisApp, ctx: &egui::Context, mut st: RelaunchState) -> 
 // ---------------- members ----------------
 
 fn edit_member(app: &mut JarvisApp, ctx: &egui::Context, mut d: MemberDraft) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let direct = d.member.team_id == jarvis_core::assistant::ID;
     let accounts = app.snap.accounts.clone();
     let launched = app.sup.is_launched(&d.member.team_id);
@@ -930,9 +940,9 @@ fn edit_member(app: &mut JarvisApp, ctx: &egui::Context, mut d: MemberDraft) -> 
         let resp = ui.add(egui::TextEdit::multiline(&mut d.member.prompt).desired_rows(9).desired_width(f32::INFINITY).hint_text(hint));
         crate::text_menu::attach(resp, &mut d.member.prompt);
         let can_save = !d.member.name.trim().is_empty() && !d.member.model.trim().is_empty();
-        let why = if d.member.name.trim().is_empty() { "Ange ett namn" } else { "Välj en modell" };
-        let (ok, c) = footer_with_why(ui, if d.is_new { "Lägg till" } else { "Spara" }, can_save, why, |ui| {
-            if !direct && !d.is_new && !d.member.is_lead && ui.add(ghost("\u{E4A6} Ta bort medlemmen")).clicked() {
+        let why = if d.member.name.trim().is_empty() { words.text("Enter a name.") } else { words.text("Select a model first.") };
+        let (ok, c) = footer_with_why(ui, words, if d.is_new { words.text("Add") } else { words.text("Save") }, can_save, why, |ui| {
+            if !direct && !d.is_new && !d.member.is_lead && ui.add(ghost(&format!("\u{E4A6} {}", words.text("Remove member")))).clicked() {
                 delete = true;
             }
         });
@@ -941,8 +951,8 @@ fn edit_member(app: &mut JarvisApp, ctx: &egui::Context, mut d: MemberDraft) -> 
     });
     if delete {
         return Some(Dialog::Confirm {
-            title: format!("Ta bort {}?", d.member.name),
-            body: "Agenten tas bort ur teamet. Dess meddelanden finns kvar i chatten.".into(),
+            title: words.text("Remove {member}?").replace("{member}", &d.member.name),
+            body: words.text("The agent leaves the team. Its messages stay in the chat.").into(),
             action: ConfirmAction::DeleteMember(d.member.id.clone()),
         });
     }
@@ -965,7 +975,7 @@ fn edit_member(app: &mut JarvisApp, ctx: &egui::Context, mut d: MemberDraft) -> 
                     // A new runtime cannot resume the old conversation.
                     let _ = app.store.update_runtime(&d.member.id, |r| r.session_id = None);
                 }
-                app.toast(if d.is_new { "Medlemmen är tillagd" } else { "Sparat" });
+                app.toast(if d.is_new { "Medlemmen är tillagd" } else { words.text("Saved") });
                 app.dirty = true;
                 return None;
             }
@@ -976,13 +986,15 @@ fn edit_member(app: &mut JarvisApp, ctx: &egui::Context, mut d: MemberDraft) -> 
 }
 
 fn members_json(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut text: String, mut error: Option<String>) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let mut apply = false;
     let mut cancel = false;
     let mut copy = false;
     let mut import = false;
     let (_, close) = modal(ctx, "members-json", 720.0, |ui| {
-        ui.label(heading("Medlemmar som JSON"));
-        ui.label(small("Samma format som Agent Teams AI (name, role, workflow, model, effort, providerId). Leaden ändras inte här."));
+        ui.label(heading(words.text("Members as JSON")));
+        ui.label(small(words.text("Agent Teams AI fields include {fields}. Check for private instructions before sharing.")
+            .replace("{fields}", "name, role, workflow, model, effort, providerId")));
         egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.55).show(ui, |ui| {
             let resp = ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_rows(18).desired_width(f32::INFINITY));
             if crate::text_menu::attach(resp, &mut text).changed() {
@@ -992,29 +1004,31 @@ fn members_json(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut t
         if let Some(e) = &error {
             ui.colored_label(pal().red, e);
         } else {
-            ui.colored_label(pal().green, "\u{E182} Giltig JSON");
+            ui.colored_label(pal().green, format!("\u{E182} {}", words.text("Valid JSON")));
         }
-        ui.horizontal(|ui| {
-            if ui.add(secondary("\u{E196} Kopiera")).clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(secondary(&format!("\u{E196} {}", words.text("Copy")))).clicked() {
                 copy = true;
             }
-            if ui.add(secondary("\u{E256} Läs från fil…")).clicked() {
+            if ui.add(secondary(&format!("\u{E256} {}", words.text("Load from file…")))).clicked() {
                 import = true;
             }
-            if ui.add(secondary("\u{E248} Spara till fil…")).clicked() {
+            if ui.add(secondary(&format!("\u{E248} {}", words.text("Save to file…")))).clicked() {
                 if let Some(p) = rfd::FileDialog::new().set_file_name("members.json").save_file() {
-                    let _ = std::fs::write(p, &text);
+                    if let Err(e) = std::fs::write(p, &text) {
+                        app.toast_err(format!("{} {e}", words.text("Could not save the JSON file.")));
+                    }
                 }
             }
         });
-        ui.colored_label(pal().ochre, "Ersätt medlemmar byter ut alla utom leaden mot listan ovan. Det går inte att ångra.");
-        let (ok, c) = footer_danger(ui, "Ersätt medlemmar", error.is_none());
+        ui.colored_label(pal().ochre, words.text("This replaces every member except the lead with the list above. You cannot undo this."));
+        let (ok, c) = footer_danger(ui, words, words.text("Replace members"), error.is_none());
         apply = ok;
         cancel = c;
     });
     if copy {
         ctx.copy_text(text.clone());
-        app.toast("Kopierat");
+        app.toast(words.text("Copied"));
     }
     if import {
         if let Some(p) = rfd::FileDialog::new().add_filter("JSON", &["json"]).pick_file() {
@@ -1023,7 +1037,7 @@ fn members_json(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut t
                     error = portable::parse_members_json(&t).err().map(|e| format!("{e:#}"));
                     text = t;
                 }
-                Err(e) => error = Some(e.to_string()),
+                Err(e) => error = Some(format!("{} {e}", words.text("Could not read the JSON file."))),
             }
         }
     }
@@ -1033,7 +1047,7 @@ fn members_json(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut t
     if apply {
         match portable::parse_members_json(&text).and_then(|m| app.store.replace_members(&team_id, &m)) {
             Ok(w) => {
-                app.toast("Medlemmarna är uppdaterade");
+                app.toast(words.text("Members updated."));
                 for x in w {
                     app.toast_info(x);
                 }
@@ -1049,6 +1063,7 @@ fn members_json(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut t
 // ---------------- team settings ----------------
 
 fn edit_team(app: &mut JarvisApp, ctx: &egui::Context, mut t: Team) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let mut save = false;
     let mut cancel = false;
     let (_, close) = modal(ctx, "edit-team", 600.0, |ui| {
@@ -1116,7 +1131,7 @@ fn edit_team(app: &mut JarvisApp, ctx: &egui::Context, mut t: Team) -> Option<Di
                 app.act(r);
             }
         });
-        let (ok, c) = footer(ui, "Spara", !t.name.trim().is_empty());
+        let (ok, c) = footer(ui, words, words.text("Save"), !t.name.trim().is_empty());
         save = ok;
         cancel = c;
     });
@@ -1127,7 +1142,7 @@ fn edit_team(app: &mut JarvisApp, ctx: &egui::Context, mut t: Team) -> Option<Di
         match app.store.update_team(&t) {
             Ok(()) => {
                 let _ = app.store.touch_project(&t.project_path);
-                app.toast("Sparat");
+                app.toast(words.text("Saved"));
                 app.dirty = true;
                 return None;
             }
@@ -1138,18 +1153,19 @@ fn edit_team(app: &mut JarvisApp, ctx: &egui::Context, mut t: Team) -> Option<Di
 }
 
 fn save_template(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut name: String, mut description: String) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let mut save = false;
     let mut cancel = false;
     let (_, close) = modal(ctx, "save-template", 480.0, |ui| {
-        ui.label(heading("Spara som mall"));
-        ui.label(small("Roller, modeller och instruktioner sparas. Uppgifter och chatt följer inte med."));
-        field(ui, "Namn");
+        ui.label(heading(words.text("Save as template")));
+        ui.label(small(words.text("The template includes roles, models and instructions. Tasks and chat stay with the team.")));
+        field(ui, words.text("Name"));
         let resp = ui.add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY));
         crate::text_menu::attach(resp, &mut name);
-        field(ui, "Beskrivning");
+        field(ui, words.text("Description"));
         let resp = ui.add(egui::TextEdit::singleline(&mut description).desired_width(f32::INFINITY));
         crate::text_menu::attach(resp, &mut description);
-        let (ok, c) = footer_why(ui, "Spara mall", !name.trim().is_empty(), "Ange ett namn för mallen");
+        let (ok, c) = footer_why(ui, words, words.text("Save template"), !name.trim().is_empty(), words.text("Enter a name."));
         save = ok;
         cancel = c;
     });
@@ -1167,7 +1183,7 @@ fn save_template(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut 
                 members: tv.members.iter().filter(|m| !m.is_lead).map(|m| PortableMember::from_member(m, None)).collect(),
             };
             if app.act(app.store.save_template(&t)).is_some() {
-                app.toast("Mallen är sparad");
+                app.toast(words.text("Template saved."));
                 return None;
             }
         }
@@ -1178,6 +1194,7 @@ fn save_template(app: &mut JarvisApp, ctx: &egui::Context, team_id: String, mut 
 // ---------------- tasks ----------------
 
 fn task(app: &mut JarvisApp, ctx: &egui::Context, mut d: TaskDraft) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let members: Vec<String> = app.snap.team(&d.task.team_id).map(|t| t.members.iter().map(|m| m.name.clone()).collect()).unwrap_or_default();
     let comments = if d.is_new { vec![] } else { app.store.comments(&d.task.id).unwrap_or_default() };
     let mut save = false;
@@ -1233,11 +1250,12 @@ fn task(app: &mut JarvisApp, ctx: &egui::Context, mut d: TaskDraft) -> Option<Di
         let is_new = d.is_new;
         let (ok, c) = footer_with_why(
             ui,
-            if is_new { "Skapa" } else { "Spara" },
+            words,
+            if is_new { words.text("Create") } else { words.text("Save") },
             !d.task.title.trim().is_empty(),
-            "Ange en titel först",
+            words.text("Enter a title first."),
             |ui| {
-                if !is_new && ui.add(egui::Button::new(RichText::new("\u{E4A6} Ta bort").color(pal().red)).frame(false)).clicked() {
+                if !is_new && ui.add(egui::Button::new(RichText::new(format!("\u{E4A6} {}", words.text("Delete task"))).color(pal().red)).frame(false)).clicked() {
                     delete = true;
                 }
             },
@@ -1251,7 +1269,11 @@ fn task(app: &mut JarvisApp, ctx: &egui::Context, mut d: TaskDraft) -> Option<Di
         }
     }
     if delete {
-        return Some(Dialog::Confirm { title: format!("Ta bort #{}?", d.task.number), body: "Uppgiften och dess kommentarer tas bort.".into(), action: ConfirmAction::DeleteTask(d.task.id.clone()) });
+        return Some(Dialog::Confirm {
+            title: words.text("Delete task #{number}?").replace("{number}", &d.task.number.to_string()),
+            body: words.text("This deletes the task and all its comments.").into(),
+            action: ConfirmAction::DeleteTask(d.task.id.clone()),
+        });
     }
     if cancel || close {
         return None;
@@ -1269,7 +1291,7 @@ fn task(app: &mut JarvisApp, ctx: &egui::Context, mut d: TaskDraft) -> Option<Di
             return None;
         }
         if app.act(app.store.update_task(&d.task)).is_some() {
-            app.toast("Sparat");
+            app.toast(words.text("Saved"));
             return None;
         }
     }
@@ -1279,6 +1301,16 @@ fn task(app: &mut JarvisApp, ctx: &egui::Context, mut d: TaskDraft) -> Option<Di
 // ---------------- confirm / diagnostics ----------------
 
 fn confirm(app: &mut JarvisApp, ctx: &egui::Context, title: String, body: String, action: ConfirmAction) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
+    let button = match &action {
+        ConfirmAction::DeleteTeam(_) => words.text("Delete team"),
+        ConfirmAction::DeleteMember(_) => words.text("Remove member"),
+        ConfirmAction::DeleteTask(_) => words.text("Delete task"),
+        ConfirmAction::DeleteAccount(_) => words.text("Remove account"),
+        ConfirmAction::DeleteKey(_) => words.text("Remove key"),
+        ConfirmAction::DeleteTemplate(_) => words.text("Delete template"),
+        ConfirmAction::ClearLogs(_) => words.text("Clear log"),
+    };
     let mut yes = false;
     let mut no = false;
     let (_, close) = modal(ctx, "confirm", 440.0, |ui| {
@@ -1287,10 +1319,10 @@ fn confirm(app: &mut JarvisApp, ctx: &egui::Context, title: String, body: String
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(danger("Ja, ta bort")).clicked() {
+                if ui.add(danger(button)).clicked() {
                     yes = true;
                 }
-                if ui.add(secondary("Avbryt")).clicked() {
+                if ui.add(secondary(words.text("Cancel"))).clicked() {
                     no = true;
                 }
             });
@@ -1442,13 +1474,14 @@ fn shortcuts(ctx: &egui::Context) -> Option<Dialog> {
 }
 
 fn diagnostics(app: &mut JarvisApp, ctx: &egui::Context, team_id: String) -> Option<Dialog> {
+    let words = Words::new(&app.prefs.ui_language);
     let text = diagnostics_text(app, &team_id);
     let tv = app.snap.team(&team_id).cloned();
     let mut done = false;
     let mut copy = false;
     let (_, close) = modal(ctx, "diag", 720.0, |ui| {
-        ui.label(heading("Diagnostik"));
-        ui.label(small("Status för teamet och varje agent just nu. Inga nycklar finns med."));
+        ui.label(heading(words.text("Diagnostics")));
+        ui.colored_label(pal().ochre, words.text("Review the report before sharing. It includes local paths, session IDs and recent errors."));
         ui.add_space(S2);
         egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.68).show(ui, |ui| {
             if let Some(tv) = &tv {
@@ -1514,17 +1547,17 @@ fn diagnostics(app: &mut JarvisApp, ctx: &egui::Context, team_id: String) -> Opt
                 }
                 ui.add_space(S2);
             }
-            egui::CollapsingHeader::new(RichText::new("Teknisk rapport för felsökning").size(14.0).color(pal().ink2)).show(ui, |ui| {
+            egui::CollapsingHeader::new(RichText::new(words.text("Technical report")).size(14.0).color(pal().ink2)).show(ui, |ui| {
                 ui.add(egui::Label::new(RichText::new(&text).monospace().size(12.0)).selectable(true));
             });
         });
         ui.add_space(S2);
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(primary("Stäng")).clicked() {
+                if ui.add(primary(words.text("Close"))).clicked() {
                     done = true;
                 }
-                if ui.add(secondary("\u{E196} Kopiera rapport")).clicked() {
+                if ui.add(secondary(&format!("\u{E196} {}", words.text("Copy report")))).clicked() {
                     copy = true;
                 }
             });
@@ -1532,7 +1565,7 @@ fn diagnostics(app: &mut JarvisApp, ctx: &egui::Context, team_id: String) -> Opt
     });
     if copy {
         ctx.copy_text(text);
-        app.toast("Diagnostiken är kopierad");
+        app.toast(words.text("Report copied."));
     }
     if done || close {
         return None;
