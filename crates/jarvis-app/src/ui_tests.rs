@@ -2991,3 +2991,5 @@ fn typing_in_the_kit_folder_does_not_save_on_every_key() {
         _ => panic!("new team dialog closed"),
     }
 }
+
+mod button_audit;
