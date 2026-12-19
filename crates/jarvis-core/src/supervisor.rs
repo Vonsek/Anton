@@ -3004,6 +3004,7 @@ impl Supervisor {
         let quick_replies = s.quick_replies_for(&ids);
         let held = s.held_inputs(&m.id)?;
         let interrupted = held.iter().any(|id| ids.contains(id));
+        let note_sources = if interrupted { &[][..] } else { inbox.as_slice() };
         let base_prompt = if interrupted {
             let prior = turn_context(m, &inbox, &quick_replies, true);
             format!(
@@ -3131,7 +3132,10 @@ impl Supervisor {
             run_id.clone(),
             Some(self.inner.clone()),
         );
-        cmd.env(crate::mcp::SESSION_ENV, crate::mcp::issue_session(s, &run_id, &m)?);
+        cmd.env(
+            crate::mcp::SESSION_ENV,
+            crate::mcp::private_notes::issue_session_for_turn(s, &run_id, m, note_sources)?,
+        );
         // Open the watcher's SQLite connection BEFORE spawning any child process so an open
         // error fails cleanly with zero child launched and the reservation closed immediately.
         let watcher_store = match Store::open(&self.db) {
@@ -3914,6 +3918,8 @@ impl Supervisor {
                 })?;
             }
             AgentEvent::Tool { name, detail } => {
+                // The input can contain an entire private note. Never mirror it into activity or logs.
+                let detail = if name.ends_with("anton_note") { "[private]" } else { detail.as_str() };
                 // The summary of a send_message call is its `to` field.
                 if name.contains("send_message")
                     && (detail.eq_ignore_ascii_case(USER) || detail.eq_ignore_ascii_case(EVERYONE))

@@ -10,8 +10,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-#[cfg(test)]
-mod private_notes;
+pub(crate) mod private_notes;
 
 pub struct McpContext {
     pub db: PathBuf,
@@ -225,6 +224,9 @@ fn tools_for(ctx: &McpContext, store: &Store) -> Value {
     if let Some(tools) = list.as_array_mut() {
         if let Ok(caller) = verified_member(store, &ctx.team_id, &ctx.member) {
             tools.extend(crate::control::schemas(ctx.team_id == crate::assistant::ID, caller.is_lead));
+            if crate::memory::private::direct(&caller) {
+                tools.push(private_notes::schema());
+            }
             if crate::review_proof::automatic::selected(store, &caller).unwrap_or(false) {
                 tools.push(crate::review_proof::automatic::schema());
             }
@@ -279,6 +281,7 @@ where
         };
         match name {
             "request_capability" if direct => crate::capability::request(store, args),
+            "anton_note" if direct => private_notes::write(store, &caller, args),
             "request_review_tests" if !direct => crate::review_proof::automatic::request(store, &caller, args),
             "open_destination" if direct => crate::destinations::open(store, &str_arg("target").unwrap_or_default()),
             "service_status" if direct => crate::service_status::status(store, &str_arg("service").unwrap_or_default()),

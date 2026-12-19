@@ -1,3 +1,123 @@
+//! Only the personal assistant can save an owner's words as a private note.
+//! The provider receives message IDs. SQLite retains just the current run's
+//! IDs and content digests here, never a second copy of the conversation.
+
+use crate::assistant;
+use crate::memory::private;
+use crate::model::{Member, Message, USER};
+use crate::store::Store;
+use anyhow::{anyhow, ensure, Result};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+const SCOPE_KEY: &str = "anton_note:current_turn";
+
+#[derive(Serialize, Deserialize)]
+struct Scope {
+    run: String,
+    origins: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    message_id: String,
+    text: String,
+}
+
+pub(super) fn schema() -> Value {
+    json!({
+        "name": "anton_note",
+        "description": "Save a private note only at the owner's explicit request in this turn. Never save a conversation, status report, secret or inferred preference.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+                "message_id": {"type": "string", "minLength": 1, "description": "Current direct owner message ID."},
+                "text": {"type": "string", "minLength": 1, "maxLength": private::MAX_NOTE_CHARS,
+                         "description": "One short exact passage from an unquoted line of that message."}
+            },
+            "required": ["message_id", "text"]
+        }
+    })
+}
+
+fn owner_messages(inbox: &[Message]) -> impl Iterator<Item = &Message> {
+    inbox.iter().filter(|m| m.team_id == assistant::ID && m.from == USER && m.to == assistant::NAME)
+}
+
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn transaction<T>(store: &Store, apply: impl Fn() -> Result<T>) -> Result<T> {
+    store.retry_write(|| {
+        let tx = Transaction::new_unchecked(store.conn(), TransactionBehavior::Immediate)?;
+        let result = apply()?;
+        tx.commit()?;
+        Ok(result)
+    })
+}
+
+/// Bind the exact inbox used to build the prompt to the same run as its MCP session.
+/// A later arrival, edit or redelivery cannot authorize a different request.
+pub(crate) fn issue_session_for_turn(
+    store: &Store,
+    run: &str,
+    member: &Member,
+    inbox: &[Message],
+) -> Result<String> {
+    if !private::direct(member) {
+        return super::issue_session(store, run, member);
+    }
+    let scope = serde_json::to_string(&Scope {
+        run: run.into(),
+        origins: owner_messages(inbox).map(|m| (m.id.clone(), digest(&m.text))).collect(),
+    })?;
+    transaction(store, || {
+        let secret = super::issue_session(store, run, member)?;
+        store.set_meta(SCOPE_KEY, &scope)?;
+        Ok(secret)
+    })
+}
+
+fn normalized(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn write(store: &Store, member: &Member, args: &Value) -> Result<String> {
+    ensure!(private::direct(member), "Private notes require the direct conversation.");
+    let request: Request = serde_json::from_value(args.clone())
+        .map_err(|_| anyhow!("Provide only message_id and text for a private note."))?;
+    let text = normalized(&request.text);
+    ensure!(!text.is_empty() && request.text.chars().count() <= private::MAX_NOTE_CHARS,
+            "Use one short passage from the owner's message.");
+
+    transaction(store, || {
+        let raw = store.get_meta(SCOPE_KEY).ok_or_else(|| anyhow!("No current private note request."))?;
+        let scope: Scope = serde_json::from_str(&raw)?;
+        let expected = scope.origins.get(&request.message_id)
+            .ok_or_else(|| anyhow!("Choose an owner message from this turn."))?;
+        let source: String = store.conn().query_row(
+            "SELECT m.text FROM messages m JOIN inbox i ON i.message_id=m.id
+             JOIN org_runs r ON r.team_id=m.team_id AND r.member=m.recipient
+             WHERE r.id=?1 AND r.status='running' AND m.id=?2
+               AND i.member_id=?3 AND i.delivered_at IS NOT NULL",
+            params![scope.run, request.message_id, member.id],
+            |row| row.get::<_, String>(0),
+        ).optional()?.ok_or_else(|| anyhow!("The owner message is unavailable for this turn."))?;
+        ensure!(*expected == digest(&source), "The owner changed the request.");
+        // Replies and attached file names can appear inside an owner-authored envelope.
+        ensure!(source.lines().map(str::trim_start).any(|line|
+            !line.starts_with('>') && !line.starts_with("Bifogad fil:") && normalized(line).contains(&text)
+        ), "Choose an exact passage from the owner's own words.");
+        private::add_from_anton(store, member, &text, &request.message_id)?;
+        Ok("Saved a private note for Anton.".into())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use crate::assistant::{self, ID, NAME};
@@ -46,6 +166,20 @@ mod tests {
     }
 
     #[test]
+    fn private_notes_do_not_look_like_shared_memory_operations() {
+        let (_dir, store, mut ctx, _anton, other) = fixture();
+        for team in [ID, other.team_id.as_str()] {
+            ctx.team_id = team.into();
+            let list = tools_for(&ctx, &store);
+            for name in ["remember", "forget"] {
+                let schema = list.as_array().unwrap().iter().find(|t| t["name"] == name).unwrap();
+                let description = schema["description"].as_str().unwrap().to_lowercase();
+                assert!(description.contains("shared"), "{name} does not say it affects shared memory");
+            }
+        }
+    }
+
+    #[test]
     fn private_notes_require_the_direct_member_for_listing_and_writes() {
         let (_dir, mut store, mut ctx, _anton, other) = fixture();
         let visible = |ctx: &McpContext, db: &Store| tools_for(ctx, db)
@@ -70,7 +204,8 @@ mod tests {
             team_id: ID.into(), member: NAME.into(), task_id: None, provider: "test".into(),
             provider_session_id: None, reason: "turn".into(), head_before: None, owner_identity: None,
         }).unwrap();
-        let token = crate::mcp::issue_session(store, &run.id, member).unwrap();
+        let inbox = store.pending_inbox(&member.id).unwrap();
+        let token = super::issue_session_for_turn(store, &run.id, member, &inbox).unwrap();
         crate::mcp::authenticate(store, ctx, &token).unwrap();
         run.id
     }
