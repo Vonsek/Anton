@@ -36,6 +36,13 @@ fn busy_timeout_of(conn: &Connection) -> Duration {
     Duration::from_millis(ms.max(1) as u64)
 }
 
+// Old profiles gain checkout columns in migrate, so these indexes must run after SCHEMA.
+const TASK_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS tasks_by_checkout ON tasks(team_id,checkout_at,updated_at,checkout_by)
+    WHERE checkout_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS comments_by_task_time ON task_comments(task_id,created_at);
+"#;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts (
@@ -606,6 +613,7 @@ impl Store {
             if !self.has_column("tasks", "checkout_at")? {
                 tx.execute("ALTER TABLE tasks ADD COLUMN checkout_at INTEGER", [])?;
             }
+            tx.execute_batch(TASK_INDEXES)?;
             if !self.has_column("turn_usage", "run_id")? {
                 tx.execute("ALTER TABLE turn_usage ADD COLUMN run_id TEXT", [])?;
             }

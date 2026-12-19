@@ -25,6 +25,7 @@ def fixture(count: int, teams: int = 20) -> sqlite3.Connection:
     db = sqlite3.connect(":memory:")
     db.execute("PRAGMA foreign_keys=ON")
     db.executescript(SCHEMA)
+    db.executescript(SOURCE.split('const TASK_INDEXES: &str = r#"', 1)[1].split('"#;', 1)[0])
     for n in range(teams):
         k = str(n)
         db.execute("INSERT INTO teams VALUES(?,?,'','','ask',1,0)", (k, k))
@@ -114,6 +115,48 @@ class DesktopQueryCost(unittest.TestCase):
                 print(f"{name}, 20 teams, 80000 historical rows, median of 7 "
                       f"{statistics.median(samples):.3f} ms, one query <{(calls + 1) * 100} steps")
                 self.assertLess(calls, 30, "reading one team should not visit already closed work")
+
+
+    def test_completed_work_does_not_drive_automatic_checkout_checks(self) -> None:
+        db = fixture(80_000)
+        self.addCleanup(db.close)
+        db.execute("""INSERT INTO tasks(id,team_id,number,title,description,status,assignee,created_by,created_at,updated_at)
+                   SELECT id,team_id,created_at,'work','','done','lead','lead',created_at,created_at FROM messages""")
+        db.execute("INSERT INTO task_comments SELECT id,id,'lead','finished',created_at FROM tasks")
+        db.execute("INSERT INTO runtime SELECT id,'idle',NULL,NULL,'',NULL,0,0,0,0,0 FROM members")
+        db.execute("UPDATE inbox SET delivered_at=1")
+        db.execute("""UPDATE tasks SET status='in_progress',checkout_by='lead',checkout_at=3
+                    WHERE created_at=0""")
+        src = Path(__file__).resolve().parents[1] / "crates/jarvis-core/src"
+        monitor = (src / "monitor.rs").read_text(encoding="utf-8")
+        checkouts = re.search(r'"(SELECT t.id, m.id FROM tasks t JOIN members m[^"]+)"', monitor)
+        self.assertIsNotNone(checkouts)
+        for label, sql, args in [
+            ("checkout", checkouts[1], lambda i: (str(i), 90_000)),
+            ("comments", statement("comments"), lambda i: (str(i),)),
+        ]:
+            with self.subTest(query=label):
+                samples = []
+                for _ in range(7):
+                    start = time.perf_counter_ns()
+                    rows = [db.execute(sql, args(i)).fetchall() for i in range(20)]
+                    samples.append((time.perf_counter_ns() - start) / 1e6)
+                for i, batch in enumerate(rows):
+                    self.assertEqual(len(batch), 1)
+                    self.assertEqual(batch[0][0], str(i))
+                calls = 0
+
+                def count_steps() -> int:
+                    nonlocal calls
+                    calls += 1
+                    return 0
+
+                db.set_progress_handler(count_steps, 100)
+                db.execute(sql, args(7)).fetchall()
+                db.set_progress_handler(None, 0)
+                print(f"{label}, 20 projects with 80000 completed tasks, median of 7 "
+                      f"{statistics.median(samples):.3f} ms, one query <{(calls + 1) * 100} steps")
+                self.assertLess(calls, 30)
 
 
 if __name__ == "__main__":
