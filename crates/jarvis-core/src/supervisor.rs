@@ -1751,13 +1751,13 @@ impl Supervisor {
     }
 
     pub fn launch(&self, team_id: &str, opts: LaunchOptions) -> Result<LaunchReport> {
-        self.launch_checked(team_id, opts, false)
+        self.launch_checked(team_id, opts, false, None)
     }
 
     /// Opening a window, replaying an update or routing a request is not an
     /// owner command to override a stop. A blocked start leaves the inbox intact.
     pub fn launch_automatically(&self, team_id: &str) -> Result<LaunchReport> {
-        self.launch_checked(team_id, LaunchOptions::default(), true)
+        self.launch_checked(team_id, LaunchOptions::default(), true, None)
     }
 
     fn team_transition(&self, team_id: &str) -> Arc<Mutex<()>> {
@@ -1771,12 +1771,38 @@ impl Supervisor {
         lock
     }
 
-    fn launch_checked(&self, team_id: &str, opts: LaunchOptions, automatic: bool) -> Result<LaunchReport> {
+    /// Preserve the composer connection and its stop flag all the way through
+    /// provider discovery and the inbox transaction, including a cold start.
+    pub(crate) fn deliver_personal(&self, store: &mut Store, text: String) -> Result<()> {
+        if store.path() != self.db {
+            bail!("The conversation belongs to a different profile.");
+        }
+        let opts = LaunchOptions { brief: Some(text), ..Default::default() };
+        self.launch_checked(crate::assistant::ID, opts, false, Some(store))?;
+        Ok(())
+    }
+
+    fn launch_checked(
+        &self, team_id: &str, opts: LaunchOptions, automatic: bool, delivery: Option<&mut Store>,
+    ) -> Result<LaunchReport> {
         let transition = self.team_transition(team_id);
         let _launch = transition.try_lock().map_err(|_| anyhow!("Teamet håller på att starta eller stanna."))?;
-        let mut s = self.store()?;
+        let mut opened;
+        let personal = delivery.is_some();
+        let s = match delivery {
+            Some(store) => store,
+            None => {
+                opened = self.store()?;
+                &mut opened
+            }
+        };
+        s.check_delivery()?;
         let mut report = LaunchReport::default();
-        if automatic && (self.is_launched(team_id) || !crate::delegation::can_auto_start(&s, team_id)?) {
+        if personal && self.is_launched(team_id) {
+            s.send_owner_message(team_id, crate::assistant::NAME, opts.brief.as_deref().unwrap_or_default())?;
+            return Ok(report);
+        }
+        if automatic && (self.is_launched(team_id) || !crate::delegation::can_auto_start(s, team_id)?) {
             return Ok(report);
         }
         if let Some(lo) = &opts.lead {
@@ -1797,7 +1823,8 @@ impl Supervisor {
         if !problems.is_empty() {
             bail!("{}", problems.join("\n"));
         }
-        if automatic && !crate::delegation::can_auto_start(&s, team_id)? {
+        s.check_delivery()?;
+        if automatic && !crate::delegation::can_auto_start(s, team_id)? {
             return Ok(report);
         }
         let team = s.team(team_id)?;
@@ -1819,7 +1846,7 @@ impl Supervisor {
                 }
             }
             if let Some(old_pid) = s.runtime(&m.id).pid {
-                let _ = terminate_persisted_pid(&s, team_id, &m.id, &m.name, old_pid, None);
+                let _ = terminate_persisted_pid(s, team_id, &m.id, &m.name, old_pid, None);
             }
             s.update_runtime(&m.id, |rt| {
                 rt.status = RunStatus::Idle;
@@ -1831,12 +1858,13 @@ impl Supervisor {
                 }
             })?;
         }
+        s.check_delivery()?;
         if automatic {
-            if !crate::delegation::can_auto_start(&s, team_id)? {
+            if !crate::delegation::can_auto_start(s, team_id)? {
                 return Ok(report);
             }
         } else {
-            crate::delegation::set_owner_stopped(&s, team_id, false)?;
+            crate::delegation::set_owner_stopped(s, team_id, false)?;
         }
         s.add_log(team_id, "jarvis", LogKind::System, "Teamet startades")?;
         {
@@ -1853,7 +1881,11 @@ impl Supervisor {
         }
         if let Some(b) = opts.brief.as_deref().filter(|b| !b.trim().is_empty()) {
             let recipient = if team_id == crate::assistant::ID { crate::assistant::NAME } else { "lead" };
-            s.send_message(team_id, USER, recipient, b)?;
+            if personal {
+                s.send_owner_message(team_id, recipient, b)?;
+            } else {
+                s.send_message(team_id, USER, recipient, b)?;
+            }
         }
         Ok(report)
     }

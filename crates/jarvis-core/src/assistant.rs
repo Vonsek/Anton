@@ -2,7 +2,7 @@
 //! permission checks, with its own address, working directory and provider session.
 use crate::model::*;
 use crate::store::Store;
-use crate::supervisor::{LaunchOptions, Supervisor};
+use crate::supervisor::Supervisor;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -187,11 +187,38 @@ pub fn send(
         }
     }
     let brief = crate::uploads::with_attachments(text, files);
-    if sup.is_launched(ID) {
-        store.send_owner_message(ID, NAME, &brief)?;
-    } else {
-        sup.launch(ID, LaunchOptions { brief: Some(brief), ..Default::default() })?;
-    }
+    sup.deliver_personal(store, brief)?;
     sup.signal_work();
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn cancelled_personal_delivery_during_provider_lookup_never_resumes_a_stopped_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let mut profile = Store::open(&db).unwrap();
+        ensure(&mut profile, dir.path()).unwrap();
+        crate::delegation::set_owner_stopped(&profile, ID, true).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(), Arc::new(move |_| {
+            flag.store(true, Ordering::Release);
+            Some(crate::providers::CliCommand::plain("fake-cli"))
+        }));
+        let mut delivery = Store::open_delivery(&db, cancelled.clone()).unwrap();
+        let result = send(&mut delivery, &sup, dir.path(), "Review the draft", &[]);
+        assert!(cancelled.load(Ordering::Acquire), "fixture never reached preflight");
+        assert!(result.is_err(), "delivery passed a stop during lookup");
+        assert!(profile.messages(ID, 5).unwrap().is_empty());
+        assert!(!sup.is_launched(ID));
+        assert!(crate::delegation::is_owner_stopped(&profile, ID));
+    }
 }
