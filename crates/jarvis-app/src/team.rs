@@ -1,6 +1,7 @@
 //! One team's page: a header with the controls, a row of views, and the chosen view.
 
 use crate::app::{ConfirmAction, Dialog, JarvisApp, TeamTab};
+use crate::language::Words;
 use crate::theme::{self, *};
 use egui::{vec2, CornerRadius, Margin, RichText, Sense, Stroke};
 use jarvis_core::model::*;
@@ -80,7 +81,7 @@ pub fn workspace(app: &mut JarvisApp, ui: &mut egui::Ui, id: &str) {
                     avoid.push(legend_rect(rect));
                 }
                 let controls = zoom_controls_rect(rect, &avoid, card);
-                legend(ui, rect, &tv, controls, &avoid, card);
+                legend(ui, Words::new(&app.prefs.ui_language), rect, &tv, controls, &avoid, card);
                 zoom_controls(app, ui, id, controls);
                 if let (Some(name), Some(_)) = (sel.as_deref(), card) {
                     crate::focus::show(app, ui, &tv, rect, name);
@@ -97,62 +98,123 @@ fn tabs(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView) {
     egui::Panel::top(("team-tabs", tv.id()))
         .frame(egui::Frame::new().fill(pal().page).inner_margin(Margin { left: 32, right: 32, top: 0, bottom: 0 }))
         .show(ui, |ui| {
-            let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
-            ui.painter().hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0, pal().rule));
-            let mut x = row.left() + 10.0;
-            for (i, tab) in TeamTab::ALL.into_iter().enumerate() {
-                let count = match tab {
-                    TeamTab::Tasks if open > 0 => Some(open.to_string()),
-                    TeamTab::Agents if pending > 0 => Some(format!("{pending} väntar")),
-                    _ => None,
-                };
-                let on = app.layout.tab == tab;
-                let font = if on { medium(14.0) } else { egui::FontId::proportional(14.0) };
-                use egui_phosphor::regular as icon;
-                let glyph = match tab {
-                    TeamTab::Conversation => icon::CHAT_CIRCLE,
-                    TeamTab::Tasks => icon::LIST_CHECKS,
-                    TeamTab::Agents => icon::USERS,
-                    TeamTab::Map => icon::GRAPH,
-                    TeamTab::Log => icon::TERMINAL,
-                };
-                let title = if row.width() > 600. { format!("{glyph}  {}",tab.label()) } else { tab.label().to_owned() };
-                let g = ui.painter().layout_no_wrap(title, font, egui::Color32::PLACEHOLDER);
-                let cg = count.as_ref().map(|c| ui.painter().layout_no_wrap(c.clone(), egui::FontId::proportional(12.0), pal().ink3));
-                let w = g.size().x + cg.as_ref().map(|c| c.size().x + 6.0).unwrap_or(0.0);
-                let r = egui::Rect::from_min_max(egui::pos2(x, row.top()), egui::pos2(x + w, row.bottom()));
-                let resp = ui.interact(r.expand2(vec2(10.0, 0.0)), egui::Id::unique(("team-tab", i)), Sense::click());
-                let name = match &count {
-                    Some(c) => format!("{}, {c}", tab.label()),
-                    None => tab.label().to_string(),
-                };
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, &name));
-                if resp.has_focus() {
-                    ui.painter().rect_stroke(r.expand2(vec2(11.0, -3.0)), CornerRadius::same(R_SM), Stroke::new(2.0, pal().blue), egui::StrokeKind::Outside);
-                }
-                let h = crate::motion::hover(ui.ctx(), resp.id, resp.hovered());
-                let active = crate::motion::hover(ui.ctx(), resp.id.with("active"), on);
-                let tint = theme::mix(pal().page, pal().accent_ink, 0.11);
-                let fill = theme::mix(theme::mix(pal().page, pal().sunken, h), tint, active);
-                ui.painter().rect_filled(r.expand2(vec2(10.0, -7.0)), CornerRadius::same(R_MD), fill);
-                let ink = theme::mix(theme::mix(pal().ink2, pal().ink, h), pal().accent_ink, active);
-                if active > 0.01 {
-                    let half = (r.width()*0.5+3.)*active;
-                    ui.painter().hline(r.center().x-half..=r.center().x+half,row.bottom()-1.,Stroke::new(2.,pal().accent));
-                }
-                let y = row.center().y;
-                ui.painter().galley(egui::pos2(r.left(), y - g.size().y / 2.0), g.clone(), ink);
-                if let Some(cg) = cg {
-                    let c = if tab == TeamTab::Agents { pal().red } else { pal().ink3 };
-                    ui.painter().galley(egui::pos2(r.left() + g.size().x + 6.0, y - cg.size().y / 2.0), cg, c);
-                }
-                let resp = resp.on_hover_text(format!("{}  (Alt+{})", tab.label(), i + 1)).on_hover_cursor(egui::CursorIcon::PointingHand);
-                if resp.clicked() {
-                    app.layout.tab = tab;
-                }
-                x = r.right() + S4;
-            }
+            let words = Words::new(&app.prefs.ui_language);
+            tab_row(ui, words, &mut app.layout.tab, open, pending);
         });
+}
+
+fn tab_row(ui: &mut egui::Ui, words: Words, selected: &mut TeamTab, open: usize, pending: usize) {
+    use egui_phosphor::regular as icon;
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.0), Sense::hover());
+    ui.painter().hline(row.x_range(), row.bottom() - 0.5, Stroke::new(1.0, pal().rule));
+
+    // Measure real translated labels and counts before committing to a layout.
+    let items = TeamTab::ALL.map(|tab| {
+        let caption = words.text(tab.label());
+        let count = match tab {
+            TeamTab::Tasks if open > 0 => Some(open.to_string()),
+            TeamTab::Agents if pending > 0 => Some(words.text("{count} waiting").replace("{count}", &pending.to_string())),
+            _ => None,
+        };
+        let name = match &count {
+            Some(c) => format!("{caption}, {c}"),
+            None => caption.to_owned(),
+        };
+        let glyph = match tab {
+            TeamTab::Conversation => icon::CHAT_CIRCLE,
+            TeamTab::Tasks => icon::LIST_CHECKS,
+            TeamTab::Agents => icon::USERS,
+            TeamTab::Map => icon::GRAPH,
+            TeamTab::Log => icon::TERMINAL,
+        };
+        let font = if *selected == tab { medium(14.0) } else { egui::FontId::proportional(14.0) };
+        let title = if row.width() > 600.0 { format!("{glyph}  {caption}") } else { caption.to_owned() };
+        let label = ui.painter().layout_no_wrap(title, font, egui::Color32::PLACEHOLDER);
+        let badge = count.map(|c| ui.painter().layout_no_wrap(c, egui::FontId::proportional(12.0), pal().ink3));
+        let width = label.size().x + badge.as_ref().map_or(0.0, |g| g.size().x + 6.0);
+        (tab, glyph, name, label, badge, width)
+    });
+    let total = items.iter().map(|item| item.5).sum::<f32>() + S4 * (items.len() - 1) as f32 + 20.0;
+    let compact = total > row.width();
+    let cell_width = row.width() / items.len() as f32;
+    let mut x = row.left() + 10.0;
+    for (i, (tab, glyph, name, mut label, badge, width)) in items.into_iter().enumerate() {
+        let on = *selected == tab;
+        let (r, hit) = if compact {
+            // Equal targets keep all five tabs reachable. Counts stay in the
+            // tooltip and accessible name even when only a dot fits.
+            let center = egui::pos2(row.left() + (i as f32 + 0.5) * cell_width, row.center().y);
+            let hit = egui::Rect::from_center_size(center, vec2(cell_width, row.height()));
+            label = ui.painter().layout_no_wrap(glyph.to_string(), egui::FontId::proportional(18.0), egui::Color32::PLACEHOLDER);
+            (egui::Rect::from_center_size(center, vec2(label.size().x, row.height())), hit)
+        } else {
+            let r = egui::Rect::from_min_size(egui::pos2(x, row.top()), vec2(width, row.height()));
+            x = r.right() + S4;
+            (r, r.expand2(vec2(10.0, 0.0)))
+        };
+        let resp = ui.interact(hit, egui::Id::unique(("team-tab", i)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, on, &name));
+        let face = hit.shrink2(vec2(0.0, 7.0));
+        if resp.has_focus() {
+            ui.painter().rect_stroke(face.expand(1.0), CornerRadius::same(R_SM), Stroke::new(2.0, pal().blue), egui::StrokeKind::Outside);
+        }
+        let h = crate::motion::hover(ui.ctx(), resp.id, resp.hovered());
+        let active = crate::motion::hover(ui.ctx(), resp.id.with("active"), on);
+        let tint = theme::mix(pal().page, pal().accent_ink, 0.11);
+        let fill = theme::mix(theme::mix(pal().page, pal().sunken, h), tint, active);
+        ui.painter().rect_filled(face, CornerRadius::same(R_MD), fill);
+        let ink = theme::mix(theme::mix(pal().ink2, pal().ink, h), pal().accent_ink, active);
+        if active > 0.01 {
+            let half = (r.width() * 0.5 + 3.0) * active;
+            ui.painter().hline(r.center().x-half..=r.center().x+half,row.bottom()-1.,Stroke::new(2.,pal().accent));
+        }
+        let y = row.center().y;
+        ui.painter().galley(egui::pos2(r.left(), y - label.size().y / 2.0), label.clone(), ink);
+        if let Some(badge) = badge {
+            let color = if tab == TeamTab::Agents { pal().red } else { pal().ink3 };
+            if compact {
+                ui.painter().circle_filled(egui::pos2(r.right(), y - 9.0), 3.0, color);
+            } else {
+                ui.painter().galley(egui::pos2(r.left() + label.size().x + 6.0, y - badge.size().y / 2.0), badge, color);
+            }
+        }
+        if resp.on_hover_text(format!("{name}  (Alt+{})", i + 1)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *selected = tab;
+        }
+    }
+}
+
+#[test]
+fn narrow_tabs_keep_all_localized_targets_clickable() {
+    use egui_kittest::{kittest::Queryable, Harness};
+    let mut h = Harness::builder()
+        .with_size(vec2(280.0, 88.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(
+            |ui, state: &mut (TeamTab, &'static str)| tab_row(ui, Words::new(state.1), &mut state.0, 5, 1),
+            (TeamTab::Conversation, "sv"),
+        );
+    for language in ["sv", "en", "ar", "zh-Hans", "ja", "ko"] {
+        h.state_mut().1 = language;
+        h.run_steps(3);
+        let words = Words::new(language);
+        let mut previous_right = 0.0;
+        for tab in TeamTab::ALL {
+            let caption = words.text(tab.label());
+            let name = match tab {
+                TeamTab::Tasks => format!("{caption}, 5"),
+                TeamTab::Agents => format!("{caption}, {}", words.text("{count} waiting").replace("{count}", "1")),
+                _ => caption.to_owned(),
+            };
+            let rect = h.get_by_label(name.as_str()).rect();
+            assert!(rect.left() + 0.1 >= previous_right && rect.right() <= 280.1, "{language} {name} {rect:?}");
+            assert!(rect.width() >= 32.0, "{language} {name} {rect:?}");
+            previous_right = rect.right();
+            h.get_by_label(name.as_str()).click();
+            h.run_steps(3);
+            assert_eq!(h.state().0, tab, "{language} {name}");
+        }
+    }
 }
 
 const ZOOM_BAR_W: f32 = 132.0;
@@ -200,17 +262,18 @@ pub(crate) fn zoom_controls_rect(rect: egui::Rect, avoid: &[egui::Rect], card: O
 
 /// Zoom buttons: −, the current zoom (press to reset), +.
 fn zoom_controls(app: &mut JarvisApp, ui: &mut egui::Ui, id: &str, r: egui::Rect) {
+    let words = Words::new(&app.prefs.ui_language);
     ui.scope_builder(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 3.0;
-        if ui.add(theme::secondary("+").min_size(vec2(28.0, 28.0))).on_hover_text("Zooma in").clicked() {
+        if ui.add(theme::secondary("+").min_size(vec2(28.0, 28.0))).on_hover_text(words.text("Zoom in")).clicked() {
             let z = (app.ui_for(id).zoom() + 0.25).min(crate::app::TeamUi::ZOOM_MAX);
             app.ui_for(id).set_zoom(z);
         }
         let pct = format!("{:.0} %", app.ui_for(id).zoom() * 100.0);
-        if ui.add(theme::secondary(&pct).min_size(vec2(0.0, 28.0))).on_hover_text("Återställ zoom").clicked() {
+        if ui.add(theme::secondary(&pct).min_size(vec2(0.0, 28.0))).on_hover_text(words.text("Reset zoom")).clicked() {
             app.ui_for(id).reset_zoom();
         }
-        if ui.add(theme::secondary("−").min_size(vec2(28.0, 28.0))).on_hover_text("Zooma ut").clicked() {
+        if ui.add(theme::secondary("−").min_size(vec2(28.0, 28.0))).on_hover_text(words.text("Zoom out")).clicked() {
             let z = (app.ui_for(id).zoom() - 0.25).max(crate::app::TeamUi::ZOOM_MIN);
             app.ui_for(id).set_zoom(z);
         }
@@ -258,7 +321,7 @@ pub(crate) fn legend_hint_rect(rect: egui::Rect, controls: egui::Rect, avoid: &[
     if bw >= 70.0 && score(&bottom) <= score(&top) { bottom } else { top }
 }
 
-fn legend(ui: &mut egui::Ui, rect: egui::Rect, tv: &crate::state::TeamView, controls: egui::Rect, avoid: &[egui::Rect], card: Option<egui::Rect>) {
+fn legend(ui: &mut egui::Ui, words: Words, rect: egui::Rect, tv: &crate::state::TeamView, controls: egui::Rect, avoid: &[egui::Rect], card: Option<egui::Rect>) {
     // Small graph: the nodes need every pixel, the legend is in the tooltips anyway.
     if rect.height() < 420.0 || rect.width() < 560.0 {
         return;
@@ -266,21 +329,29 @@ fn legend(ui: &mut egui::Ui, rect: egui::Rect, tv: &crate::state::TeamView, cont
     // A quiet key in the top right corner, where the map never puts a node.
     let p = ui.painter_at(rect);
     let font = egui::FontId::proportional(12.0);
-    let keys = [RunStatus::Working, RunStatus::NeedsApproval, RunStatus::Idle, RunStatus::Error, RunStatus::Offline];
-    let w = keys.iter().map(|s| p.layout_no_wrap(s.label().to_string(), font.clone(), pal().ink2).size().x).fold(0.0, f32::max) + 14.0;
+    let keys = [
+        (RunStatus::Working, words.text("Working")),
+        (RunStatus::NeedsApproval, words.text("Waiting for approval")),
+        (RunStatus::Idle, words.text("Ready")),
+        (RunStatus::Error, words.text("Error")),
+        (RunStatus::Offline, words.text("Offline")),
+    ];
+    let w = keys.iter().map(|(_, label)| p.layout_no_wrap(label.to_string(), font.clone(), pal().ink2).size().x).fold(0.0, f32::max) + 14.0;
     let mut y = rect.top() + 20.0;
-    for s in keys {
+    for (s, label) in keys {
         let pos = egui::pos2(rect.right() - 24.0 - w, y);
         p.circle_filled(pos, 4.0, status_color(s));
-        p.text(pos + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, s.label(), font.clone(), pal().ink2);
+        p.text(pos + vec2(10.0, 0.0), egui::Align2::LEFT_CENTER, label, font.clone(), pal().ink2);
         y += 18.0;
     }
+    let message;
     let tip = if !tv.launched {
-        "Teamet är avstängt. Tryck Starta uppe till höger."
+        words.text("The team is stopped. Select Start to run it.")
     } else if tv.members.iter().all(|m| !tv.rt(&m.id).status.is_busy()) && tv.messages.is_empty() {
-        "Skriv ett meddelande till leaden under Samtal."
+        message = words.text("Message the lead in {tab}.").replace("{tab}", words.text(TeamTab::Conversation.label()));
+        message.as_str()
     } else {
-        "Linjerna visar vem som pratar med vem · Skrolla = zooma · Klicka på en agent = se vad den gör"
+        words.text("Lines show conversations. Scroll to zoom. Select an agent to see its work.")
     };
     let f = egui::FontId::proportional(12.0);
     let full_w = p.layout_no_wrap(tip.to_string(), f.clone(), pal().ink2).size().x;
@@ -294,16 +365,25 @@ fn legend(ui: &mut egui::Ui, rect: egui::Rect, tv: &crate::state::TeamView, cont
 }
 
 fn header(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView) {
+    let words = Words::new(&app.prefs.ui_language);
     let team = tv.team().clone();
     let (status, headline) = tv.headline();
     egui::Panel::top(("team-header", &team.id))
         .frame(egui::Frame::new().fill(pal().page).inner_margin(Margin { left: 32, right: 32, top: 24, bottom: 12 }))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
+                let permissions = match team.permission_mode {
+                    PermissionMode::Auto => words.text("Anton decides"),
+                    PermissionMode::Ask => words.text("Ask me"),
+                    PermissionMode::AcceptEdits => words.text("Allow edits"),
+                    PermissionMode::Full => words.text("Allow everything"),
+                };
                 let details = format!(
-                    "Projektmapp: {}\nBehörighet: {}\n{} tokens",
-                    if team.project_path.is_empty() { "ingen vald" } else { &team.project_path },
-                    team.permission_mode.label(),
+                    "{} · {}\n{} · {permissions}\n{} · {}",
+                    words.text("Project"),
+                    if team.project_path.is_empty() { words.text("No folder selected") } else { &team.project_path },
+                    words.text("Permissions"),
+                    words.text("Tokens"),
                     theme::tokens(tv.tokens()),
                 );
                 ui.vertical(|ui| {
@@ -316,66 +396,74 @@ fn header(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView) {
                         let (r, _) = ui.allocate_exact_size(vec2(8.0, 16.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 3.5, c);
                         ui.label(RichText::new(&headline).size(14.0).color(pal().ink2));
-                        if team.project_path.is_empty() && ui.add(egui::Label::new(RichText::new("Välj projektmapp").size(14.0).color(pal().ochre).underline()).sense(Sense::click())).clicked() {
+                        if team.project_path.is_empty() && ui.add(egui::Label::new(RichText::new(words.text("Choose project folder")).size(14.0).color(pal().ochre).underline()).sense(Sense::click())).clicked() {
                             app.dialog = Some(Dialog::EditTeam(team.clone()));
                         }
                     });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = S2;
-                    let more = ui.menu_button(RichText::new("Mer \u{E136}").size(14.0).color(pal().ink2), |ui| {
+                    let more = ui.menu_button(RichText::new(format!("{} \u{E136}", words.text("More"))).size(14.0).color(pal().ink2), |ui| {
                         ui.set_min_width(240.0);
-                        if tv.launched && ui.button("\u{E3FE}  Släpp en ny version").on_hover_text("Leaden bygger, testar, skriver patch notes och publicerar").clicked() {
+                        if tv.launched && ui.button(format!("\u{E3FE}  {}", words.text("Publish a new version"))).on_hover_text(words.text("The lead builds, tests, writes release notes and publishes.")).clicked() {
                             if app.send(&team.id, "lead", RELEASE) {
-                                app.toast("Leaden gör en ny release");
+                                app.toast(words.text("Release request sent to the lead."));
                             }
                             ui.close();
                         }
-                        if ui.button("\u{E036}  Starta om eller byt lead…").clicked() {
+                        if ui.button(format!("\u{E036}  {}", words.text("Restart or change lead…"))).clicked() {
                             crate::dialogs::open_relaunch(app, &team.id);
                             ui.close();
                         }
-                        if !team.project_path.is_empty() && ui.button("\u{E256}  Öppna projektmappen").clicked() {
+                        if !team.project_path.is_empty() && ui.button(format!("\u{E256}  {}", words.text("Open project folder"))).clicked() {
                             app.open_folder(&team.project_path);
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("\u{E3B4}  Teaminställningar").clicked() {
+                        if ui.button(format!("\u{E3B4}  {}", words.text("Team settings"))).clicked() {
                             app.dialog = Some(Dialog::EditTeam(team.clone()));
                             ui.close();
                         }
-                        if ui.button("{ }  Medlemmar som JSON").clicked() {
+                        if ui.button(format!("{{ }}  {}", words.text("Members as JSON"))).clicked() {
                             open_members_json(app, &team.id);
                             ui.close();
                         }
-                        if ui.button("\u{E6A2}  Spara som mall").clicked() {
+                        if ui.button(format!("\u{E6A2}  {}", words.text("Save as template"))).clicked() {
                             app.dialog = Some(Dialog::SaveTemplate { team_id: team.id.clone(), name: team.name.clone(), description: team.description.clone() });
                             ui.close();
                         }
-                        if ui.button("\u{E20C}  Exportera till fil").clicked() {
+                        if ui.button(format!("\u{E20C}  {}", words.text("Export to file"))).clicked() {
                             export_team(app, &team.id);
                             ui.close();
                         }
-                        if ui.button("\u{E7EA}  Diagnostik").clicked() {
+                        if ui.button(format!("\u{E7EA}  {}", words.text("Diagnostics"))).clicked() {
                             app.dialog = Some(Dialog::Diagnostics { team_id: team.id.clone() });
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button(RichText::new("\u{E4A6}  Ta bort teamet").color(pal().red)).clicked() {
+                        if ui.button(RichText::new(format!("\u{E4A6}  {}", words.text("Delete team"))).color(pal().red)).clicked() {
+                            // Conversation snapshots contain only a window of recent messages.
+                            let mut body = words.text("This deletes all team tasks, messages and log entries from Anton. Currently loaded · {tasks} tasks · {messages} messages.")
+                                .replace("{tasks}", &tv.tasks.len().to_string())
+                                .replace("{messages}", &tv.messages.len().to_string());
+                            if !team.project_path.is_empty() {
+                                body.push('\n');
+                                body.push_str(&words.text("The project folder {path} stays on disk.").replace("{path}", &team.project_path));
+                            }
                             app.dialog = Some(Dialog::Confirm {
-                                title: format!("Ta bort {}?", team.name),
-                                body: format!("Tar bort {} uppgifter, {} meddelanden och loggarna i Anton. Projektmappen {} rörs inte.", tv.tasks.len(), tv.messages.len(), team.project_path),
+                                title: words.text("Delete {team}?").replace("{team}", &team.name),
+                                body,
                                 action: ConfirmAction::DeleteTeam(team.id.clone()),
                             });
                             ui.close();
                         }
                     });
-                    more.response.on_hover_text("Fler val för teamet");
+                    more.response.on_hover_text(words.text("More team options"));
                     if tv.launched {
-                        if ui.add(secondary("\u{E46C}  Stoppa")).on_hover_text("Stoppar alla agenter och stänger av teamet").clicked() {
+                        if ui.add(secondary(&format!("\u{E46C}  {}", words.text("Stop")))).on_hover_text(words.text("Stops all agents and shuts down the team.")).clicked() {
                             app.stop(&team.id);
                         }
-                    } else if ui.add(primary("\u{E3D0}  Starta")).clicked() {
+                    } else if ui.add(primary(&format!("\u{E3D0}  {}", words.text("Start")))).clicked() {
                         app.open_launch(&team.id);
                     }
                 });
@@ -527,6 +615,7 @@ pub fn open_members_json(app: &mut JarvisApp, team_id: &str) {
 }
 
 fn export_team(app: &mut JarvisApp, team_id: &str) {
+    let words = Words::new(&app.prefs.ui_language);
     let Some(tv) = app.snap.team(team_id).cloned() else { return };
     let acc = |m: &Member| app.snap.account(&m.account_id).map(|a| a.name.clone());
     let file = jarvis_core::portable::PortableTeam {
@@ -539,7 +628,7 @@ fn export_team(app: &mut JarvisApp, team_id: &str) {
     if let Some(path) = rfd::FileDialog::new().set_file_name(format!("{}.jarvis-team.json", tv.team().name)).add_filter("JSON", &["json"]).save_file() {
         let r = std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap_or_default());
         if app.act(r.map_err(anyhow::Error::from)).is_some() {
-            app.toast(format!("Sparad: {}", path.display()));
+            app.toast(words.text("Saved to {path}").replace("{path}", &path.display().to_string()));
         }
     }
 }

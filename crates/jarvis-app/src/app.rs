@@ -61,11 +61,11 @@ impl TeamTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            TeamTab::Conversation => "Samtal",
-            TeamTab::Tasks => "Uppgifter",
-            TeamTab::Agents => "Agenter",
-            TeamTab::Map => "Karta",
-            TeamTab::Log => "Logg",
+            TeamTab::Conversation => "Conversations",
+            TeamTab::Tasks => "Tasks",
+            TeamTab::Agents => "Agents",
+            TeamTab::Map => "Map",
+            TeamTab::Log => "Log",
         }
     }
 }
