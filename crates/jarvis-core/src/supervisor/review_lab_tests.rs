@@ -1,0 +1,212 @@
+//! Exercise the real supervisor path with throw-away Cargo projects and no model process.
+use super::*;
+use crate::{
+    mcp::{call_tool, McpContext},
+    templates::NEON_GATE,
+};
+use std::fs;
+
+struct ReviewLab {
+    store: Store,
+    sup: Supervisor,
+    team: Team,
+    reviewer: Member,
+    tasks: Vec<Task>,
+    dir: tempfile::TempDir,
+}
+impl ReviewLab {
+    fn new(test: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let project = dir.path().join("project");
+        fs::create_dir_all(project.join("src")).unwrap();
+        fs::write(project.join("src/lib.rs"), test).unwrap();
+        fs::write(
+            project.join("Cargo.toml"),
+            "[package]\nname='lab_fixture'\nversion='1.0.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        fs::write(
+            project.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"lab_fixture\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        let mut store = Store::open(&db).unwrap();
+        let team = Team {
+            id: new_id(),
+            name: "Review test".into(),
+            project_path: project.display().to_string(),
+            description: String::new(),
+            permission_mode: PermissionMode::Ask,
+            isolate_plugins: true,
+            created_at: now_ms(),
+        };
+        let mut lead = Member::new(&team.id, "lead", true);
+        lead.provider = Provider::Antigravity;
+        lead.prompt = NEON_GATE.into();
+        let mut reviewer = Member::new(&team.id, "reviewer", false);
+        reviewer.provider = lead.provider;
+        let dev = Member::new(&team.id, "developer", false);
+        store
+            .create_team(&team, &[lead, dev, reviewer.clone()])
+            .unwrap();
+        let mut tasks = Vec::new();
+        for title in ["Requested", "Unrelated"] {
+            let mut t = store
+                .create_task(&team.id, title, "", Some("developer"), "lead")
+                .unwrap();
+            t.status = TaskStatus::Review;
+            store.update_task_checked(&t, "developer", false).unwrap();
+            tasks.push(store.task(&t.id).unwrap());
+        }
+        for m in store.members(&team.id).unwrap() {
+            let ids = store
+                .pending_inbox(&m.id)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.id)
+                .collect::<Vec<_>>();
+            store.mark_delivered(&m.id, &ids).unwrap();
+            store
+                .update_runtime(&m.id, |r| r.status = RunStatus::Idle)
+                .unwrap();
+        }
+        let grant = serde_json::json!({"source":project.canonicalize().unwrap(), "id":new_id()});
+        store
+            .set_meta(&format!("lab:trust:{}", team.id), &grant.to_string())
+            .unwrap();
+        let sup = Supervisor::new(
+            db,
+            dir.path().to_owned(),
+            "unused".into(),
+            Arc::new(|_| None),
+        );
+        sup.inner.lock().unwrap().launched.insert(team.id.clone());
+        sup.use_single_voice();
+        Self {
+            dir,
+            store,
+            sup,
+            team,
+            reviewer,
+            tasks,
+        }
+    }
+    fn request(&mut self, n: i64) -> Value {
+        let ctx = McpContext {
+            db: self.sup.db.clone(),
+            team_id: self.team.id.clone(),
+            member: "reviewer".into(),
+            approval_timeout: Duration::from_secs(1),
+        };
+        call_tool(
+            &ctx,
+            &mut self.store,
+            "request_review_tests",
+            &serde_json::json!({"number":n}),
+        )
+    }
+    fn queued(&self) -> bool {
+        self.store
+            .get_meta(&format!("lab:queued:{}", self.team.id))
+            .is_some()
+    }
+    fn lab_comments(&self, n: usize) -> Vec<TaskComment> {
+        self.store
+            .comments(&self.tasks[n].id)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.author == "[lab]")
+            .collect()
+    }
+    fn tick_and_wait(&self) {
+        self.sup.tick().unwrap();
+        let until = Instant::now() + Duration::from_secs(75);
+        while self.sup.inner.lock().unwrap().workers > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(35));
+        }
+        assert_eq!(self.sup.inner.lock().unwrap().workers, 0);
+        let resources = self.sup.resource_status();
+        assert!(resources.active.is_empty() && resources.queued.is_empty());
+    }
+    fn approve(&self) -> Result<()> {
+        let mut t = self.store.task(&self.tasks[0].id)?;
+        t.status = TaskStatus::Done;
+        self.store.update_task_checked(&t, "reviewer", false)
+    }
+}
+impl Drop for ReviewLab {
+    fn drop(&mut self) {
+        self.sup.stop_all_and_wait(Duration::from_secs(5));
+    }
+}
+
+#[test]
+fn reviewer_request_waits_for_resources_and_only_signs_the_requested_round() {
+    let mut fx = ReviewLab::new("#[test] fn check() { assert_eq!(2 + 2, 4); }");
+    let result = fx.request(1);
+    assert_eq!(result["isError"], false, "{result}");
+    assert_eq!(
+        fx.request(2)["isError"],
+        true,
+        "busy lab must not replace the first request"
+    );
+    fx.sup.pause_heavy();
+    fx.tick_and_wait();
+    assert!(fx.queued());
+    assert!(fx.lab_comments(0).is_empty());
+    fx.sup.resume_heavy();
+    fx.tick_and_wait();
+    assert!(
+        !fx.queued(),
+        "the supervisor ignored the approved test request"
+    );
+    assert_eq!(fx.lab_comments(0).len(), 1);
+    assert!(
+        fx.lab_comments(1).is_empty(),
+        "unrequested work also got evidence"
+    );
+    assert!(
+        fx.approve().is_err(),
+        "an automated test must never approve its own work"
+    );
+    let inbox = fx.store.pending_inbox(&fx.reviewer.id).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert!(inbox[0].text.contains("#1"));
+    assert_eq!(fx.request(1)["isError"], false);
+    assert!(!fx.queued(), "duplicate request ran again after completion");
+    fx.store
+        .add_comment(
+            &fx.tasks[0].id,
+            "reviewer",
+            "TEST PASS: cargo test in a copy plus manual diff review",
+        )
+        .unwrap();
+    fx.approve().unwrap();
+    let db = Store::open(&fx.dir.path().join("jarvis.db")).unwrap();
+    assert_eq!(db.task(&fx.tasks[0].id).unwrap().status, TaskStatus::Done);
+    assert_eq!(db.task(&fx.tasks[1].id).unwrap().status, TaskStatus::Review);
+}
+
+#[test]
+fn reviewer_failure_cannot_be_approved_and_changed_sources_are_not_launched() {
+    for changed in [false, true] {
+        let mut fx = ReviewLab::new("#[test] fn check() { panic!(\"fixture\"); }");
+        assert_eq!(fx.request(1)["isError"], false);
+        if changed {
+            fs::write(
+                fx.dir.path().join("project/src/lib.rs"),
+                "#[test] fn changed() {}",
+            )
+            .unwrap();
+        }
+        fx.tick_and_wait();
+        assert!(!fx.queued());
+        assert_eq!(fx.lab_comments(0).len(), usize::from(!changed));
+        assert_eq!(fx.store.pending_inbox(&fx.reviewer.id).unwrap().len(), 1);
+        fx.store
+            .add_comment(&fx.tasks[0].id, "reviewer", "TEST PASS: unsupported")
+            .unwrap();
+        assert!(fx.approve().is_err());
+    }
+}

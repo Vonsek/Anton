@@ -3828,6 +3828,9 @@ fn sanitize(s: &str) -> String {
 mod workspace_tests;
 
 #[cfg(test)]
+mod review_lab_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
