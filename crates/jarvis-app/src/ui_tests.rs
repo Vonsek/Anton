@@ -1139,6 +1139,27 @@ fn attaching_a_file_copies_it_and_puts_its_path_in_the_message() {
 #[test]
 fn memory_page_shows_sources_and_owner_actions() {
     use egui::accesskit::Role;
+    // The control returns before the worker commits. Wait for this action's
+    // own acknowledgement so the next click targets an enabled control.
+    fn wait_for_memory_write(h: &mut Harness<'static, JarvisApp>, expected: &str) {
+        use crate::app::ToastKind;
+        use std::time::{Duration, Instant};
+
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(8);
+        loop {
+            h.step();
+            for feedback in h.state().toasts.iter().filter(|t| t.born >= started) {
+                assert!(feedback.kind != ToastKind::Error, "Memory write failed: {}", feedback.text);
+                if feedback.kind == ToastKind::Ok && feedback.text == expected {
+                    return;
+                }
+            }
+            assert!(Instant::now() < deadline, "Missing memory acknowledgement: {expected}");
+            std::thread::yield_now();
+        }
+    }
+
     let env = seed();
     let mut s = store(&env);
     let msg = s.send_message(&env.team_id, "lead", "engine", "Vi bygger allt i K: eftersom reglerna säger det.").unwrap();
@@ -1170,7 +1191,7 @@ fn memory_page_shows_sources_and_owner_actions() {
     assert!(h.query_all_by_label_contains(&msg.id).count() == 0, "message UUID must not appear");
 
     h.get_by_label("Fäst").click();
-    settle(&mut h);
+    wait_for_memory_write(&mut h, "Minnet är fäst");
     assert!(jarvis_core::memory::all(&store(&env)).unwrap()[0].pinned, "Fäst pins the fact");
 
     h.get_by_label("Rätta").click();
@@ -1184,13 +1205,13 @@ fn memory_page_shows_sources_and_owner_actions() {
     h.input_mut().events.push(egui::Event::Text("!".into()));
     settle(&mut h);
     h.get_by_label("Spara").click();
-    settle(&mut h);
+    wait_for_memory_write(&mut h, "Minnet är rättat");
     let corrected = jarvis_core::memory::all(&store(&env)).unwrap().remove(0);
     assert!(corrected.text.contains('!'), "Rätta saved the edit: {:?}", corrected.text);
     assert_eq!(corrected.corrected_by.as_deref(), Some("user"));
 
     h.get_by_label("Glöm").click();
-    settle(&mut h);
+    wait_for_memory_write(&mut h, "Minnet är glömt");
     assert!(jarvis_core::memory::all(&store(&env)).unwrap().is_empty(), "Glöm hides the fact");
 }
 

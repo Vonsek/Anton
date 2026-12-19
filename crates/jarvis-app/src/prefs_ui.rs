@@ -263,15 +263,7 @@ fn memory_message_excerpt(msg: &jarvis_core::model::Message) -> String {
     format!("{}: {}", memory_who(&msg.from), jarvis_core::supervisor::one_line(&msg.text, 120))
 }
 
-enum MemAction {
-    Pin(String, bool),
-    Forget(String),
-    Correct(String, String),
-    CancelEdit,
-}
-
 mod private_notes;
-#[cfg(test)]
 mod shared_memory;
 
 pub fn memory(app: &mut JarvisApp, ui: &mut egui::Ui) {
@@ -312,11 +304,16 @@ pub fn memory(app: &mut JarvisApp, ui: &mut egui::Ui) {
     ui.add(egui::Label::new(RichText::new("Det här kommer alla agenter i alla team ihåg om dig, dina projekt och hur du vill ha det. Varje minne visar varifrån det kom. Du kan fråga varför, rätta, fästa eller glömma det.").size(14.0).color(pal().ink2)).wrap());
     ui.add_space(10.0);
 
-    let search_id = egui::Id::unique("memory-search");
+    let scope = ui.scope_id().with(("shared-memory", app.store.path()));
+    let controller = shared_memory::state(ui, scope);
+    let mut shared = controller.lock().unwrap_or_else(|e| e.into_inner());
+    shared.poll(app);
+
+    let search_id = scope.with("search");
     let mut query: String = ui.data_mut(|d| d.get_temp::<String>(search_id)).unwrap_or_default();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Sök i minnet").size(14.0).color(pal().ink2));
-        let resp = ui.add(egui::TextEdit::singleline(&mut query).hint_text("t.ex. svenska eller testning").desired_width(360.0));
+        let resp = ui.add(egui::TextEdit::singleline(&mut query).id(scope.with("search-field")).hint_text("t.ex. svenska eller K:").desired_width(360.0));
         crate::text_menu::attach(resp, &mut query);
     });
     ui.data_mut(|d| d.insert_temp(search_id, query.clone()));
@@ -327,6 +324,7 @@ pub fn memory(app: &mut JarvisApp, ui: &mut egui::Ui) {
     } else {
         jarvis_core::memory::search(&app.store, &query).unwrap_or_default()
     };
+    shared.keep_unlisted_draft(app, ui, &items);
     if items.is_empty() {
         let msg = if query.trim().is_empty() {
             "Inget sparat minne än. Agenterna lägger till saker när de lär sig något om dig eller ditt arbete."
@@ -351,11 +349,8 @@ pub fn memory(app: &mut JarvisApp, ui: &mut egui::Ui) {
         .map(|msg| (msg.id.clone(), memory_message_excerpt(&msg)))
         .collect();
 
-    let edit_key = egui::Id::unique("memory-editing");
-    let (editing, mut draft): (String, String) = ui.data_mut(|d| d.get_temp::<(String, String)>(edit_key)).unwrap_or_default();
-    let why_key = egui::Id::unique("memory-why");
+    let why_key = scope.with("why");
     let expanded: String = ui.data_mut(|d| d.get_temp::<String>(why_key)).unwrap_or_default();
-    let mut pending: Vec<MemAction> = Vec::new();
 
     ui.label(small(format!(
         "{} minnen · fästa och de senaste inom {} tecken följer med till agenterna",
@@ -419,66 +414,15 @@ pub fn memory(app: &mut JarvisApp, ui: &mut egui::Ui) {
                             }
                         });
                     }
-                    if ui.add(secondary("Rätta")).clicked() {
-                        ui.data_mut(|d| d.insert_temp(edit_key, (m.id.clone(), m.text.clone())));
-                    }
-                    if m.pinned {
-                        if ui.add(secondary("Lös upp")).clicked() {
-                            pending.push(MemAction::Pin(m.id.clone(), false));
-                        }
-                    } else if ui.add(secondary("Fäst")).clicked() {
-                        pending.push(MemAction::Pin(m.id.clone(), true));
-                    }
-                    if ui.add(secondary("Glöm")).clicked() {
-                        pending.push(MemAction::Forget(m.id.clone()));
-                    }
+                    shared.buttons(app, ui, m);
                 });
-                if editing == m.id {
-                    let resp = ui.add(egui::TextEdit::singleline(&mut draft).desired_width(ui.available_width()).hint_text("Skriv den rättade texten"));
-                    crate::text_menu::attach(resp, &mut draft);
-                    ui.data_mut(|d| d.insert_temp(edit_key, (editing.clone(), draft.clone())));
-                    ui.horizontal(|ui| {
-                        if ui.add(primary("Spara")).clicked() {
-                            pending.push(MemAction::Correct(m.id.clone(), draft.clone()));
-                        }
-                        if ui.add(secondary("Avbryt")).clicked() {
-                            pending.push(MemAction::CancelEdit);
-                        }
-                    });
+                if shared.editing(&m.id) {
+                    shared.editor(app, ui);
                 }
             });
             ui.add_space(6.0);
         }
     });
-
-    for action in pending {
-        match action {
-            MemAction::Pin(id, on) => {
-                if app.act(jarvis_core::memory::pin(&app.store, &id, on)).is_some() {
-                    app.toast(if on { "Minnet är fäst" } else { "Minnet är lösgjort" });
-                }
-            }
-            MemAction::Forget(id) => {
-                if app.act(jarvis_core::memory::forget_id(&app.store, &id)).is_some() {
-                    app.toast("Minnet är glömt");
-                    ui.data_mut(|d| d.remove_temp::<(String, String)>(edit_key));
-                }
-            }
-            MemAction::Correct(id, text) => {
-                match app.act(jarvis_core::memory::correct(&app.store, &id, &text, "user")) {
-                    Some(true) => {
-                        app.toast("Minnet är rättat");
-                        ui.data_mut(|d| d.remove_temp::<(String, String)>(edit_key));
-                    }
-                    Some(false) => app.toast_err("Minnet finns inte kvar"),
-                    None => {}
-                }
-            }
-            MemAction::CancelEdit => {
-                ui.data_mut(|d| d.remove_temp::<(String, String)>(edit_key));
-            }
-        }
-    }
 }
 
 pub fn voice(app: &mut JarvisApp, ui: &mut egui::Ui) {
