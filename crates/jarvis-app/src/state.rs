@@ -65,10 +65,16 @@ impl TeamView {
         }
     }
 
-    /// The model the member actually runs on now, else the configured one.
+    /// The last matching turn or the model a saved setting currently resolves to.
     pub fn model_of<'a>(&'a self, m: &'a Member) -> &'a str {
         match self.used_models.get(&m.name) {
             Some(last) if last.fits(m) => &last.model,
+            _ if m.provider == Provider::Antigravity => jarvis_core::adaptive::neon_id(&m.model, m.effort),
+            _ if m.provider == Provider::OpenCode => match jarvis_core::adaptive::flash_only(&m.model) {
+                Ok(model) => model,
+                // Keep an unsupported custom ID visible so it can be corrected in settings.
+                Err(_) => &m.model,
+            },
             _ => &m.model,
         }
     }
