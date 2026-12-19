@@ -838,7 +838,7 @@ fn state(ctx: &Ctx) -> Value {
     let res = ctx.sup.resource_status();
     // Only the name explicitly saved in Anton. Do not send a Windows account fallback.
     let first_name = ctx.store.get_meta("user_name").map(|n| crate::welcome::first_name(&n));
-    json!({"first_name": first_name, "teams": teams, "needs": needs, "feed": feed, "jarvis": jarvis_msgs, "jarvis_team": jarvis_id, "resources": res, "now": now_ms()})
+    json!({"supports_read_through": true, "first_name": first_name, "teams": teams, "needs": needs, "feed": feed, "jarvis": jarvis_msgs, "jarvis_team": jarvis_id, "resources": res, "now": now_ms()})
 }
 
 fn search(ctx: &Ctx, raw: &str) -> Value {
@@ -1174,6 +1174,23 @@ mod tests {
         ureq::post(&format!("{}/api/read", e.base)).set("X-Jarvis-Key", &e.token).send_string(&json!({"team": e.team}).to_string()).unwrap();
         let v: Value = ureq::get(&format!("{}/api/state", e.base)).set("X-Jarvis-Key", &e.token).call().unwrap().into_json().unwrap();
         assert_eq!(v["teams"][0]["unread"], 0);
+    }
+
+    #[test]
+    fn host_advertises_precise_receipts_and_rejects_mismatched_message_ids() {
+        let mut e = env();
+        let other = jarvis_core::assistant::ensure(&mut e.store, e._tmp.path()).unwrap();
+        let foreign = e.store.post_display_message(&other.id, "Anton", USER, "Private reply").unwrap();
+        let mine = e.store.post_display_message(&e.team, USER, "lead", "Owner message").unwrap();
+        let state: Value = ureq::get(&format!("{}/api/state", e.base))
+            .set("X-Jarvis-Key", &e.token).call().unwrap().into_json().unwrap();
+        for through in [json!(foreign.id), json!(mine.id), Value::Null, json!(false)] {
+            let input = json!({"team":e.team,"through":through});
+            assert_eq!(code(ureq::post(&format!("{}/api/read", e.base))
+                .set("X-Jarvis-Key", &e.token).send_string(&input.to_string())), 400);
+        }
+        assert!(e.store.get_meta(&format!("seen_user:{}", e.team)).is_none());
+        assert_eq!(state["supports_read_through"], true);
     }
 
     #[test]
