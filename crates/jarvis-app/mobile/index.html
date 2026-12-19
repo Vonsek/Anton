@@ -549,7 +549,7 @@ function needCard(n) {
     <div class="row"><button class="btn" ${attr({a:'decide', id:p.id, allow:'0'})}>${label('Deny')}</button>
     <button class="btn go" ${attr({a:'decide', id:p.id, allow:'1'})}>${label('Allow')}</button></div></div>`; }
   return `<div class="card need fix"><div class="k">${esc(n.team_name)} · ${esc(n.member_name)} · ${label('Stopped')}</div>
-    <div class="title">${esc(n.detail)}</div><div class="row"><button class="btn go" ${attr({a:'retry', member:n.member})}>${label('Try again')}</button></div></div>`;
+    <div class="title">${esc(n.detail)}</div><div class="row"><button class="btn go" ${attr({a:'retry', member:n.member, at:n.at})}>${label('Try again')}</button></div></div>`;
 }
 const urgent = () => S.needs.filter(n => n.kind !== 'reply');
 
@@ -946,7 +946,7 @@ document.addEventListener('click', e => {
   const d = b.dataset;
   switch (d.a) {
     case 'decide': act('decide', {id: d.id, allow: d.allow === '1'}, d.allow === '1' ? word('Allow') : word('Deny')); break;
-    case 'retry': act('retry', {member: d.member}, word('Try again')); break;
+    case 'retry': act('retry', {member: d.member, at: Number(d.at)}, word('Try again')); break;
     case 'open': openChat(d.team, d.anchor); break;
     case 'latest': showLatest(); break;
     case 'message': chooseMessage((historyPage?.messages || (teamId==='jarvis'?S.jarvis:T?.messages))?.find(m=>m.id===d.id)); break;

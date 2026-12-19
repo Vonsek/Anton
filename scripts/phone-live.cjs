@@ -64,6 +64,32 @@ async function phone(browser, language = 'sv') {
   return {page, state, errors, receipts};
 }
 
+async function retryDisplayedFailure(browser) {
+  const {page, state, errors} = await phone(browser);
+  const old = 1776000000123;
+  const sent = [];
+  state.needs.push({kind:'fix', team:'one', team_name:'Project', member:'code', member_name:'Builder', detail:'First failure', at:old});
+  await page.route('**/api/retry', route => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({status:400, json:{error:'Already changed'}});
+  });
+  await page.evaluate(() => poll());
+  const retry = page.locator('[data-a="retry"]');
+  await retry.waitFor({timeout:3000});
+  state.needs[0].at = old + 15;
+  state.needs[0].detail = 'Second failure';
+  await retry.tap();
+  await page.locator('#toast').filter({hasText:'Already changed'}).waitFor({timeout:3000});
+  assert.deepEqual(sent, [{member:'code',at:old}], 'a late retry must identify the displayed error');
+  await page.evaluate(() => poll());
+  await page.getByText('Second failure').waitFor({timeout:3000});
+  const request = page.waitForRequest('**/api/retry');
+  await retry.tap();
+  assert.deepEqual((await request).postDataJSON(), {member:'code',at:old+15});
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function oneApprovalAtATime(browser) {
   const {page, errors} = await phone(browser, 'en');
   const decisions = [];
@@ -536,6 +562,8 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await retryDisplayedFailure(browser);
+      console.log(engine.name(), 'agent retry identified the displayed failure');
       await startOnlyOnce(browser);
       console.log(engine.name(), 'project start stayed locked across refreshes');
       await stopEveryWorkingMember(browser);
