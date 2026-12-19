@@ -15,7 +15,7 @@
 //! No free text from agents or quick replies feeds this module.
 
 use crate::model::{Id, Task, TaskStatus};
-use crate::org::{OrgVerifiedResult, VerificationKind, VerificationStatus};
+use crate::org::VerificationStatus;
 use crate::store::Store;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -157,12 +157,9 @@ where
 
 fn commits_match(a: Option<&str>, b: Option<&str>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
-    let a = a.trim().to_ascii_lowercase();
-    let b = b.trim().to_ascii_lowercase();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    a == b || (a.len().min(b.len()) >= 7 && (a.starts_with(&b) || b.starts_with(&a)))
+    matches!(a.len(), 40 | 64)
+        && a.bytes().all(|c| c.is_ascii_hexdigit())
+        && a.eq_ignore_ascii_case(b)
 }
 
 fn short(commit: &str) -> String {
@@ -363,7 +360,7 @@ pub fn derive_state(
     if impl_commit.is_some() {
         // Active is strictly the running release build being on the current main commit;
         // an older release build never counts as active even when the task is implemented.
-        if main_commit.is_some() && commits_match(release_commit, main_commit) {
+        if tested && commits_match(release_commit, main_commit) {
             return Some(State::Active);
         }
         if tested {
@@ -502,13 +499,14 @@ where
         .map(|(sha, _)| sha.clone());
 
     // Tested = a passing test result for the exact implemented commit.
-    let tested_commit = committed.as_ref().and_then(|impl_sha| {
-        crate::org::all_verified_results(store)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|v| v.origin == "runner" && verified_for_task(v, task.as_ref(), impl_sha))
-            .map(|v| v.commit_sha)
-    });
+    let tested_commit = match (committed.as_deref(), team_for_git.as_ref()) {
+        (Some(sha), Some(team)) => crate::org::latest_runner_test(
+            store, &team.id, task.as_ref().map(|t| t.id.as_str()),
+        )?
+        .filter(|v| v.status == VerificationStatus::Pass && commits_match(Some(&v.commit_sha), Some(sha)))
+        .map(|v| v.commit_sha),
+        _ => None,
+    };
 
     let claimed = task.as_ref().and_then(|t| t.checkout_by.clone());
     let state = derive_state(
@@ -584,22 +582,10 @@ where
     }))
 }
 
-fn verified_for_task(v: &OrgVerifiedResult, task: Option<&Task>, impl_sha: &str) -> bool {
-    if v.kind != VerificationKind::Test || v.status != VerificationStatus::Pass {
-        return false;
-    }
-    if !commits_match(Some(&v.commit_sha), Some(impl_sha)) {
-        return false;
-    }
-    match (task, v.task_id.as_deref()) {
-        (Some(t), Some(id)) => id == t.id,
-        _ => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::org::{OrgVerifiedResult, VerificationKind};
     use crate::model::{new_id, now_ms, Member, PermissionMode, Team};
 
 
@@ -673,6 +659,75 @@ mod tests {
         let text = info.describe().to_lowercase();
         assert!(!text.contains("klart") && !text.contains("klar"), "review must not say klart: {text}");
         assert!(text.contains("in_progress"), "{text}");
+    }
+
+    #[test]
+    fn status_requires_scoped_current_runner_evidence() {
+        let (s, team, task, _tmp) = team_and_task(TaskStatus::Done);
+        let rev = "b".repeat(40);
+        let git = fake_git(&rev, &log(&[(&rev, "Implement #1")]), "main");
+        let state = || {
+            status_of_with_git(&s, Some(&team), "#1", &git)
+                .unwrap()
+                .unwrap()
+                .state
+        };
+        let record = |project: &str, item: Option<&str>, status: &str, source: &str, sha: &str| {
+            s.conn().execute("INSERT INTO org_verified_results(id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+                VALUES(?1,?2,?3,'test',?4,'main',?5,'check','fixture',10,?6)",
+                rusqlite::params![new_id(),project,item,sha,status,source]).unwrap();
+        };
+        record("other", Some(&task.id), "pass", "runner", &rev);
+        assert_eq!(state(), State::Implemented, "other team");
+        record(&team, None, "pass", "runner", &rev);
+        assert_eq!(state(), State::Implemented, "project-wide result");
+        record(&team, Some(&task.id), "pass", "mcp", &rev);
+        assert_eq!(state(), State::Implemented, "model-generated proof");
+        record(&team, Some(&task.id), "pass", "runner", &rev[..7]);
+        assert_eq!(state(), State::Implemented, "a prefix is not an exact revision");
+        record(&team, Some(&task.id), "pass", "runner", &rev);
+        assert_eq!(state(), State::Tested);
+        record(&team, Some(&task.id), "fail", "runner", &rev);
+        assert_eq!(
+            state(),
+            State::Implemented,
+            "later failure overrides earlier pass"
+        );
+    }
+
+    #[test]
+    fn status_does_not_skip_newer_evidence_for_the_same_task() {
+        let (s, team, task, _tmp) = team_and_task(TaskStatus::Done);
+        let rev = "b".repeat(40);
+        let git = fake_git(&rev, &log(&[(&rev, "Implement #1")]), "main");
+        for outcome in ["pass", "fail"] {
+            s.conn().execute("INSERT INTO org_verified_results(id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+              VALUES(?1,?2,?3,'test',?4,'main',?5,'check','fixture',10,'runner')",
+              rusqlite::params![new_id(),team,task.id,rev,outcome]).unwrap();
+        }
+        let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+        assert_eq!(info.state, State::Implemented);
+        assert_eq!(info.tested_commit, None);
+    }
+
+    #[test]
+    fn deployed_without_matching_evidence_is_not_active() {
+        let main = "a".repeat(40);
+        let release = |tested: bool, commit: &str| {
+            derive_state(
+                true,
+                Some(TaskStatus::Done),
+                false,
+                false,
+                Some(&main),
+                tested,
+                Some(commit),
+                Some(&main),
+            )
+        };
+        assert_eq!(release(false, &main), Some(State::Implemented));
+        assert_eq!(release(true, &main[..7]), Some(State::Tested));
+        assert_eq!(release(true, &main), Some(State::Active));
     }
 
     #[test]

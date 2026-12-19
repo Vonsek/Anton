@@ -1231,15 +1231,22 @@ pub fn latest_verified_results(store: &Store) -> Result<Vec<OrgVerifiedResult>> 
     Ok(rows)
 }
 
-/// All recorded verification results, newest first. Used by the verified status source.
-pub fn all_verified_results(store: &Store) -> Result<Vec<OrgVerifiedResult>> {
-    let mut s = store.conn().prepare(&format!(
-        "SELECT {VERIFIED_COLS} FROM org_verified_results ORDER BY verified_at DESC, rowid DESC"
-    ))?;
-    let rows = s
-        .query_map([], verified_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+/// Select the last attempt before inspecting its verdict. A failed rerun must
+/// invalidate a prior pass, even when both were recorded in the same millisecond.
+pub fn latest_runner_test(
+    store: &Store,
+    team: &str,
+    task: Option<&str>,
+) -> Result<Option<OrgVerifiedResult>> {
+    Ok(store.conn().query_row(
+        &format!(
+            "SELECT {VERIFIED_COLS} FROM org_verified_results
+             WHERE team_id=?1 AND task_id IS ?2 AND origin='runner' AND kind='test'
+             ORDER BY verified_at DESC, rowid DESC LIMIT 1"
+        ),
+        params![team, task],
+        verified_from_row,
+    ).optional()?)
 }
 
 /// Reads the full organisation status in a single read transaction (fixed query count, no N+1)
