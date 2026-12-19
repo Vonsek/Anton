@@ -1439,6 +1439,91 @@ mod tests {
         (dir, ctx, app)
     }
 
+    fn active_hands_free(app: &mut crate::app::JarvisApp) {
+        app.prefs.voice_input = false;
+        app.prefs.voice_conversation = true;
+        app.prefs.speak_brief = false;
+        app.prefs.morning_brief = false;
+        app.prefs.reduce_motion = true;
+        app.prefs.ui_language = "sv".into();
+        app.prefs.save(&app.store).unwrap();
+        app.services.voice.conversation = true;
+        app.services.voice.phase = Phase::Listening(Instant::now());
+        app.services.voice.samples.lock().unwrap().extend([0.3; 320]);
+        app.services.voice.results.lock().unwrap().push(Ok("discard".into()));
+    }
+
+    #[test]
+    fn hands_free_exit_button_stops_and_persists_without_sending() {
+        let (_dir, _ctx, mut app) = headless_voice();
+        active_hands_free(&mut app);
+        crate::services::stop_listening(&mut app);
+        assert!(!app.services.voice.is_conversation());
+        assert_eq!(app.services.voice.phase, Phase::Idle);
+        assert!(!app.prefs.voice_conversation);
+        assert!(!Prefs::load(&app.store).voice_conversation);
+        assert!(app.services.voice.samples.lock().unwrap().is_empty());
+        assert!(app.services.voice.take_result().is_none());
+    }
+
+    #[test]
+    fn hands_free_exit_button_keeps_mic_off_when_settings_are_locked() {
+        let (dir, _ctx, mut app) = headless_voice();
+        active_hands_free(&mut app);
+        let writer = rusqlite::Connection::open(dir.path().join("jarvis.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        crate::services::stop_listening(&mut app);
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert!(!app.prefs.voice_conversation, "a failed save must not re-arm the microphone");
+        assert!(!app.services.voice.is_conversation());
+        assert!(Prefs::load(&app.store).voice_conversation, "the write was refused");
+        assert!(!app.toasts.is_empty());
+    }
+
+    #[test]
+    fn hands_free_exit_button_works_with_keyboard_and_reduced_motion() {
+        use egui_kittest::kittest::Queryable;
+        let (_dir, _ctx, mut app) = headless_voice();
+        active_hands_free(&mut app);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(880.0, 200.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(|ui, app: &mut crate::app::JarvisApp| {
+                let mut draft = String::new();
+                let enabled = app.prefs.voice_input;
+                assert!(crate::conv::composer(app, ui, "home", &mut draft, "", None, enabled, None).is_none());
+            }, app);
+        h.run_steps(3);
+        h.get_by_label("Avsluta samtalsläge").focus();
+        h.run_steps(3);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        assert!(!h.state().prefs.voice_conversation);
+        assert!(!h.state().services.voice.is_conversation());
+        assert!(h.query_by_label("Avsluta samtalsläge").is_none());
+    }
+
+    #[test]
+    fn hands_free_exit_button_on_welcome_matches_the_composer() {
+        use egui_kittest::kittest::Queryable;
+        let (_dir, _ctx, mut app) = headless_voice();
+        active_hands_free(&mut app);
+        let mut welcome = crate::welcome::WelcomeState::new(None);
+        welcome.started = Instant::now() - Duration::from_secs(8);
+        app.welcome = Some(welcome);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1500.0, 920.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(|ui, app| crate::welcome::welcome(app, ui, ""), app);
+        h.run_steps(3);
+        assert_eq!(h.query_all_by_label("Avsluta samtalsläge").count(), 2, "orb and composer");
+        h.get_all_by_label("Avsluta samtalsläge").next().unwrap().click();
+        h.run_steps(3);
+        assert!(!h.state().prefs.voice_conversation);
+        assert!(!h.state().services.voice.is_conversation());
+        assert!(h.query_by_label("Avsluta samtalsläge").is_none());
+    }
+
     #[test]
     fn voice_lifecycle_disabling_input_discards_a_live_capture() {
         let (_dir, ctx, mut app) = headless_voice();
