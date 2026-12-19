@@ -121,6 +121,12 @@ CREATE TABLE IF NOT EXISTS org_decisions (
   expires_at INTEGER, payload_hash TEXT NOT NULL DEFAULT '',
   target TEXT NOT NULL DEFAULT '', consumed_at INTEGER);
 CREATE INDEX IF NOT EXISTS org_decisions_status ON org_decisions(status, created_at DESC);
+CREATE TABLE IF NOT EXISTS org_capability_requests (
+  team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+  name_key TEXT NOT NULL, requested_at INTEGER NOT NULL,
+  notified TEXT CHECK(notified IN ('active','blocked')),
+  PRIMARY KEY(team_id,name_key));
 CREATE TABLE IF NOT EXISTS org_blockers (
   id TEXT PRIMARY KEY, project_id TEXT, team_id TEXT, task_id TEXT,
   title TEXT NOT NULL, owner TEXT, severity TEXT NOT NULL, status TEXT NOT NULL,

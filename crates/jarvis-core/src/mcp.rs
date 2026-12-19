@@ -214,7 +214,7 @@ fn tools_for(ctx: &McpContext, store: &Store) -> Value {
         if let Some(tools) = list.as_array_mut() {
             tools.retain(|t| t["name"].as_str().is_some_and(direct_tool));
             tools.extend(crate::roadmap::schemas());
-
+            tools.push(crate::capability::schema());
         }
     } else if let Some(tools) = list.as_array_mut() {
         tools.retain(|t| t["name"] != "start_team" && t["name"] != "service_status" && t["name"] != "open_destination");
@@ -272,6 +272,7 @@ where
                 .ok_or_else(|| anyhow!("`number` is required"))
         };
         match name {
+            "request_capability" if direct => crate::capability::request(store, args),
             "open_destination" if direct => crate::destinations::open(store, &str_arg("target").unwrap_or_default()),
             "service_status" if direct => crate::service_status::status(store, &str_arg("service").unwrap_or_default()),
             "send_message" => {
@@ -1077,6 +1078,63 @@ mod tests {
 
     fn text(v: &Value) -> String {
         v["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn only_anton_can_request_a_missing_capability_once_across_restarts() {
+        let (dir, mut ctx, mut store, other) = setup();
+        let root = dir.path().join("source");
+        std::fs::create_dir_all(root.join("crates/jarvis-app")).unwrap();
+        std::fs::write(root.join("crates/jarvis-app/Cargo.toml"), "").unwrap();
+        let builders = crate::selfbuild::ensure_team(&mut store, &root).unwrap();
+        crate::assistant::ensure(&mut store, dir.path()).unwrap();
+        let tool = "request_capability";
+        let mut args = json!({"capability":"Export calendar", "goal":"Archive dates",
+                              "acceptance":"Round-trip an event with its timezone"});
+        let listed = |ctx: &McpContext, s: &Store| tools_for(ctx, s).as_array().unwrap()
+            .iter().any(|entry| entry["name"] == tool);
+        assert!(!listed(&ctx, &store));
+        assert_eq!(call_tool(&ctx, &mut store, tool, &args)["isError"], true);
+        ctx.team_id = crate::assistant::ID.into();
+        ctx.member = crate::assistant::NAME.into();
+        assert!(listed(&ctx, &store));
+        for field in ["capability", "goal", "acceptance"] {
+            let mut bad = args.clone();
+            bad[field] = json!(" ");
+            assert_eq!(call_tool(&ctx, &mut store, tool, &bad)["isError"], true);
+        }
+        crate::monitor::set_anton_paused(&store, true).unwrap();
+        assert_eq!(call_tool(&ctx, &mut store, tool, &args)["isError"], true);
+        crate::monitor::set_anton_paused(&store, false).unwrap();
+        crate::delegation::set_owner_stopped(&store, &builders.id, true).unwrap();
+        assert_eq!(call_tool(&ctx, &mut store, tool, &args)["isError"], true);
+        crate::delegation::set_owner_stopped(&store, &builders.id, false).unwrap();
+        assert!(store.tasks(&builders.id).unwrap().is_empty());
+        store.conn().execute_batch("CREATE TRIGGER broken_inbox BEFORE INSERT ON inbox
+            BEGIN SELECT RAISE(ABORT,'delivery failed'); END;").unwrap();
+        assert_eq!(call_tool(&ctx, &mut store, tool, &args)["isError"], true);
+        assert!(store.tasks(&builders.id).unwrap().is_empty(), "failed inbox must roll back the board");
+        store.conn().execute_batch("DROP TRIGGER broken_inbox").unwrap();
+        let first = call_tool(&ctx, &mut store, tool, &args);
+        assert_eq!(first["isError"], false, "{first}");
+        assert!(text(&first).contains("#1"));
+        assert_eq!(crate::delegation::requested_starts(&store).unwrap(), [builders.id.clone()]);
+        store.set_meta(&crate::delegation::start_key(&builders.id), "").unwrap();
+        drop(store);
+        let mut s = Store::open(&ctx.db).unwrap();
+        args["capability"] = json!("  EXPORT   Calendar ");
+        let again = call_tool(&ctx, &mut s, tool, &args);
+        assert_eq!(again["isError"], false, "{again}");
+        assert!(text(&again).contains("#1"));
+        assert!(crate::delegation::requested_starts(&s).unwrap().is_empty());
+        let tasks = s.tasks(&builders.id).unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].description.contains("Archive dates"));
+        assert!(tasks[0].description.contains("Round-trip an event with its timezone"));
+        assert_eq!(s.messages(&builders.id, 100).unwrap().len(), 1);
+        assert!(s.tasks(&other).unwrap().is_empty());
+        assert!(s.tasks(crate::assistant::ID).unwrap().is_empty());
+        assert!(s.messages(crate::assistant::ID, 100).unwrap().is_empty());
     }
 
     #[test]

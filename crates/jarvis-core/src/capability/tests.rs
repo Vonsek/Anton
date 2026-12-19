@@ -1,0 +1,122 @@
+use super::request;
+use crate::{
+    assistant, delegation,
+    model::{new_id, TaskStatus, USER},
+    monitor,
+    providers::CliCommand,
+    selfbuild,
+    store::Store,
+    supervisor::{LaunchOptions, Supervisor},
+};
+use serde_json::json;
+use std::{path::Path, process::Command, sync::Arc, time::Duration};
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "Git fixture failed: {args:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn run_once(db: &Path) {
+    let dir = db.parent().unwrap();
+    let sup = Supervisor::new(
+        db.to_owned(),
+        dir.to_owned(),
+        dir.join("fixture"),
+        Arc::new(|_| Some(CliCommand::plain("fake-cli"))),
+    );
+    sup.launch(assistant::ID, LaunchOptions::default()).unwrap();
+    sup.tick().unwrap();
+    sup.stop_all_and_wait(Duration::from_secs(3));
+}
+
+#[test]
+fn supervisor_reports_only_an_active_or_blocked_capability_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("jarvis.db");
+    let source = tmp.path().join("code");
+    let project = source.join("crates/jarvis-app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("Cargo.toml"), "").unwrap();
+    git(&source, &["init", "-b", "main"]);
+    git(
+        &source,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Implement #1 calendar support",
+        ],
+    );
+    let sha = git(&source, &["rev-parse", "HEAD"]);
+    let mut store = Store::open(&db).unwrap();
+    let team = selfbuild::ensure_team(&mut store, &source).unwrap();
+    assistant::ensure(&mut store, tmp.path()).unwrap();
+    for title in ["Export calendar", "Convert notes"] {
+        request(
+            &store,
+            &json!({"capability":title,"goal":"Share with my phone","acceptance":"Open and edit"}),
+        )
+        .unwrap();
+    }
+    // A real start is tested separately. This fixture has no provider.
+    store
+        .set_meta(&delegation::start_key(&team.id), "")
+        .unwrap();
+    let mut task = store.task_by_number(&team.id, 1).unwrap();
+    let other = store.task_by_number(&team.id, 2).unwrap();
+    let visible = || store.messages(assistant::ID, 99).unwrap();
+    task.status = TaskStatus::Done;
+    store.update_task(&task).unwrap();
+    run_once(&db);
+    assert!(visible().is_empty(), "implemented only");
+    store.conn().execute("INSERT INTO org_verified_results(id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+        VALUES(?1,?2,?3,'test',?4,'main','pass','ok','runner',10,'runner')",
+        rusqlite::params![new_id(),team.id,task.id,sha]).unwrap();
+    store.set_meta("release_commit", &sha).unwrap();
+    run_once(&db);
+    assert!(visible().is_empty(), "tested only");
+    store
+        .conn()
+        .execute(
+            "INSERT INTO org_blockers(id,team_id,task_id,title,severity,status,created_at)
+        VALUES('issue',?1,?2,'private details','high','open',10)",
+            rusqlite::params![team.id, other.id],
+        )
+        .unwrap();
+    crate::status::record_running_build(&store, &sha).unwrap();
+    monitor::set_anton_paused(&store, true).unwrap();
+    run_once(&db);
+    assert!(visible().is_empty());
+    monitor::set_anton_paused(&store, false).unwrap();
+    delegation::set_owner_stopped(&store, &team.id, true).unwrap();
+    run_once(&db);
+    assert!(visible().is_empty());
+    delegation::set_owner_stopped(&store, &team.id, false).unwrap();
+    run_once(&db);
+    run_once(&db);
+    let replies = visible();
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(replies
+        .iter()
+        .all(|m| m.from == assistant::NAME && m.to == USER && !m.text.contains("private details")));
+    assert!(replies
+        .iter()
+        .any(|m| m.text.contains("Export calendar") && m.text.contains("aktiv")));
+    assert!(replies
+        .iter()
+        .any(|m| m.text.contains("Convert notes") && m.text.contains("blockerad")));
+    assert!(store.inbox_counts(assistant::ID).unwrap().is_empty());
+}

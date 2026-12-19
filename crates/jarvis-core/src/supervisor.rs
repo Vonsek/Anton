@@ -123,6 +123,8 @@ struct Inner {
     gh_busy: HashSet<String>,
     /// Last look in the handover folder.
     handover_at: Option<Instant>,
+    capability_at: Option<Instant>,
+    capability_busy: bool,
     /// Account switches in a row per member after limit errors (reset on success).
     rotations: HashMap<String, usize>,
     /// Consecutive retries per member after an unsupported-model error (reset on success).
@@ -2032,6 +2034,30 @@ impl Supervisor {
         Ok(())
     }
 
+    fn check_capabilities(&self, s: &Store) -> Result<()> {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.launched.contains(crate::assistant::ID)
+                || inner.capability_busy
+                || inner.capability_at.is_some_and(|last| last.elapsed() < Duration::from_secs(30)) {
+                return Ok(());
+            }
+            inner.capability_at = Some(Instant::now());
+        }
+        if !crate::capability::follow::due(s)? || crate::monitor::anton_paused(s)? {
+            return Ok(());
+        }
+        self.inner.lock().unwrap().capability_busy = true;
+        let sup = self.clone();
+        self.spawn_worker(move || {
+            if let Err(e) = sup.store().and_then(|store| crate::capability::follow::check(&store)) {
+                eprintln!("Kunde inte följa upp utvecklingsuppgifterna: {e:#}");
+            }
+            sup.inner.lock().unwrap().capability_busy = false;
+        });
+        Ok(())
+    }
+
     /// One scheduling pass: start turns for members with new messages.
     pub fn tick(&self) -> Result<()> {
         if self.launched_teams().is_empty() {
@@ -2064,6 +2090,9 @@ impl Supervisor {
         }
         if let Err(err) = crate::roadmap::watch::check(&s, &teams) {
             eprintln!("Kunde inte följa upp bevakade mål: {err:#}");
+        }
+        if let Err(e) = self.check_capabilities(&s) {
+            eprintln!("Kunde inte läsa utvecklingsuppgifterna: {e:#}");
         }
         self.maybe_check_handovers(&s);
         let _ = crate::org::refresh_budget_usage(&s, now_ms());

@@ -10,6 +10,7 @@ pub mod workday;
 pub mod adaptive;
 pub mod archive;
 pub mod assistant;
+mod capability;
 pub mod control;
 pub mod delegation;
 pub mod github;
