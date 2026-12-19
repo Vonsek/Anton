@@ -60,8 +60,19 @@ pub fn owner_stopped_key(id: &str) -> String {
     format!("{OWNER_STOPPED}{id}")
 }
 
+fn owner_stop_flag(store: &Store, id: &str) -> Result<bool> {
+    Ok(store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1 AND value='1')",
+        [owner_stopped_key(id)], |row| row.get(0),
+    )?)
+}
+
 pub fn is_owner_stopped(store: &Store, id: &str) -> bool {
-    store.get_meta(&owner_stopped_key(id)).as_deref() == Some("1")
+    owner_stop_flag(store, id).unwrap_or(true)
+}
+
+pub fn can_auto_start(store: &Store, id: &str) -> Result<bool> {
+    Ok(!crate::monitor::anton_paused(store)? && !owner_stop_flag(store, id)?)
 }
 
 pub fn set_owner_stopped(store: &Store, id: &str, stopped: bool) -> Result<()> {

@@ -1742,8 +1742,21 @@ impl Supervisor {
     }
 
     pub fn launch(&self, team_id: &str, opts: LaunchOptions) -> Result<LaunchReport> {
+        self.launch_checked(team_id, opts, false)
+    }
+
+    /// Opening a window, replaying an update or routing a request is not an
+    /// owner command to override a stop. A blocked start leaves the inbox intact.
+    pub fn launch_automatically(&self, team_id: &str) -> Result<LaunchReport> {
+        self.launch_checked(team_id, LaunchOptions::default(), true)
+    }
+
+    fn launch_checked(&self, team_id: &str, opts: LaunchOptions, automatic: bool) -> Result<LaunchReport> {
         let mut s = self.store()?;
         let mut report = LaunchReport::default();
+        if automatic && (self.is_launched(team_id) || !crate::delegation::can_auto_start(&s, team_id)?) {
+            return Ok(report);
+        }
         if let Some(lo) = &opts.lead {
             let mut lead = s.lead(team_id)?;
             lead.provider = lo.provider;
@@ -1762,6 +1775,9 @@ impl Supervisor {
         if !problems.is_empty() {
             bail!("{}", problems.join("\n"));
         }
+        if automatic && !crate::delegation::can_auto_start(&s, team_id)? {
+            return Ok(report);
+        }
         let team = s.team(team_id)?;
         let roster = s.members(team_id)?;
         for member in roster.iter().filter(|m| m.worktree) {
@@ -1770,7 +1786,7 @@ impl Supervisor {
         if team_id != crate::assistant::ID {
             s.touch_project(&team.project_path)?;
         }
-        for m in roster {
+        for m in &roster {
             // Terminate any lingering process tracked in memory or persisted from a prior run
             // before clearing runtime.pid so a newly launched turn can never overlap with it.
             let stale_run = self.inner.lock().unwrap().running.remove(&m.id);
@@ -1793,12 +1809,18 @@ impl Supervisor {
                 }
             })?;
         }
+        if automatic {
+            if !crate::delegation::can_auto_start(&s, team_id)? {
+                return Ok(report);
+            }
+        } else {
+            crate::delegation::set_owner_stopped(&s, team_id, false)?;
+        }
         s.add_log(team_id, "jarvis", LogKind::System, "Teamet startades")?;
-        crate::delegation::set_owner_stopped(&s, team_id, false)?;
         {
             let mut inner = self.inner.lock().unwrap();
             inner.launched.insert(team_id.to_string());
-            for m in s.members(team_id)? {
+            for m in roster {
                 inner.wakes.remove(&m.id);
                 inner.defer_logged.remove(&m.id);
                 inner.default_model_retries.remove(&m.id);
@@ -1910,7 +1932,7 @@ impl Supervisor {
             if self.is_launched(t) {
                 continue;
             }
-            if let Err(e) = self.launch(t, LaunchOptions::default()) {
+            if let Err(e) = self.launch_automatically(t) {
                 let name = s.team(t).map(|x| x.name).unwrap_or_else(|_| t.clone());
                 problems.push(format!("{name}: {e:#}"));
             }
@@ -2023,7 +2045,7 @@ impl Supervisor {
                     && !self.is_launched(&id)
                     && !crate::delegation::is_owner_stopped(&s, &id)
                 {
-                    if let Err(e) = self.launch(&id, LaunchOptions::default()) {
+                    if let Err(e) = self.launch_automatically(&id) {
                         let name = s.team(&id).map(|t| t.name).unwrap_or(id);
                         s.post_display_message(crate::assistant::ID, crate::assistant::NAME, USER,
                             &format!("Jag kunde inte starta {name}. Uppdraget ligger kvar i kön. {e:#}"))?;
@@ -4101,6 +4123,33 @@ pub fn cheaper_model(p: Provider, model: &str) -> String {
 #[cfg(test)]
 mod handover_tests {
     use super::*;
+
+    #[test]
+    fn pending_update_cannot_override_a_later_owner_stop_or_pause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("jarvis.db");
+        let mut s = Store::open(&db).unwrap();
+        let team = Team { id: new_id(), name: "Example".into(), description: String::new(),
+            project_path: tmp.path().display().to_string(), permission_mode: PermissionMode::Auto,
+            isolate_plugins: true, created_at: now_ms() };
+        let mut lead = Member::new(&team.id, "lead", true);
+        lead.model = "m".into();
+        s.create_team(&team, &[lead]).unwrap();
+        let sup = Supervisor::new(db, tmp.path().into(), "test".into(),
+            Arc::new(|_| Some(CliCommand::plain("fake-cli"))));
+        for stop in [true, false] {
+            sup.launch(&team.id, LaunchOptions::default()).unwrap();
+            sup.stop_all_for_update();
+            if stop {
+                sup.stop(&team.id).unwrap();
+            } else {
+                crate::monitor::set_anton_paused(&s, true).unwrap();
+            }
+            assert!(sup.relaunch_after_update(true).is_empty());
+            assert!(!sup.is_launched(&team.id), "stop={stop}");
+            assert_eq!(crate::delegation::is_owner_stopped(&s, &team.id), stop);
+        }
+    }
 
     #[test]
     fn teams_that_ran_start_again_after_an_update() {
