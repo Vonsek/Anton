@@ -1508,6 +1508,49 @@ mod tests {
     }
 
     #[test]
+    fn paired_devices_may_only_retry_the_error_they_were_shown() {
+        let e = env();
+        let member = e.store.member_by_name(&e.team, "coder").unwrap().unwrap().id;
+        let get = |path: &str| -> Value {
+            ureq::get(&format!("{}/api/{path}", e.base)).set("X-Jarvis-Key", &e.token)
+                .call().unwrap().into_json().unwrap()
+        };
+        let request = |body: Value| code(
+            ureq::post(&format!("{}/api/retry", e.base)).set("X-Jarvis-Key", &e.token)
+                .send_string(&body.to_string())
+        );
+        let report_error = |detail: &str| e.store.update_runtime(&member, |rt| {
+            rt.status = RunStatus::Error;
+            rt.last_error = Some(detail.to_owned());
+        }).unwrap().updated_at;
+        let old = report_error("old error");
+        let state = get("state");
+        let notice = state["needs"].as_array().unwrap().iter().find(|n| n["member"] == member).unwrap();
+        assert_eq!(notice["at"], old);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        let current = report_error("new error");
+        assert_ne!(old, current);
+        let earlier = json!({"member":member,"at":old});
+        let response = request(earlier);
+        assert_eq!(e.store.runtime(&member).status, RunStatus::Error, "a delayed tap resumed newer work");
+        assert_eq!(response, 400);
+        for body in [json!({"member":member}), json!({"member":member,"at":"unknown"})] {
+            assert_eq!(request(body), 400);
+            assert_eq!(e.store.runtime(&member).status, RunStatus::Error);
+        }
+        let team = get(&format!("team?id={}", e.team));
+        let shown = team["members"].as_array().unwrap().iter().find(|m| m["id"] == member).unwrap();
+        assert_eq!(shown["at"], current, "the Mac panel needs the same interruption identity");
+        let click = json!({"member":member,"at":shown["at"]});
+        assert_eq!(request(click.clone()), 200);
+        assert_eq!(e.store.runtime(&member).status, RunStatus::Idle);
+        assert_eq!(request(click), 400);
+        let paused = e.store.update_runtime(&member, |rt| rt.status = RunStatus::Paused).unwrap();
+        assert_eq!(request(json!({"member":member,"at":paused.updated_at})), 400);
+        assert_eq!(e.store.runtime(&member).status, RunStatus::Paused);
+    }
+
+    #[test]
     fn phone_delivery_retry_after_lost_ack_keeps_one_inbox_entry() {
         let e = env();
         let post = |id: &str, body: &Value| code(ureq::post(&format!("{}/api/say", e.base))
