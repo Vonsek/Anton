@@ -119,6 +119,124 @@ impl Fixture {
 }
 
 #[test]
+fn a_pause_before_lab_admission_keeps_the_unstarted_request() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let team = &f.team.id;
+    let reviewer = s.member_by_name(team, "reviewer").unwrap().unwrap();
+    automatic::permission(s, team, Path::new(&f.team.project_path), true).unwrap();
+    let request = serde_json::json!({"number": f.task.number});
+    automatic::request(s, &reviewer, &request).unwrap();
+    let job = automatic::queued(s, team).unwrap().unwrap();
+    let home = f.dir.path().join("lab-home");
+    let initial = s.pending_inbox(&reviewer.id).unwrap();
+
+    crate::monitor::set_anton_paused(s, true).unwrap();
+    job.run(s, team, &home, || true).unwrap();
+    assert_eq!(
+        automatic::queued(s, team).unwrap().as_ref(), Some(&job),
+        "pausing before reservation discarded an unstarted review"
+    );
+    assert!(!home.exists());
+    assert!(s.get_meta(&format!("lab:last:{}", f.task.id)).is_none());
+    assert!(s.get_meta(&format!("lab_result:{team}")).is_none());
+    assert_eq!(s.pending_inbox(&reviewer.id).unwrap(), initial);
+
+    crate::monitor::set_anton_paused(s, false).unwrap();
+    crate::delegation::set_owner_stopped(s, team, true).unwrap();
+    job.run(s, team, &home, || true).unwrap();
+    assert_eq!(automatic::queued(s, team).unwrap().as_ref(), Some(&job));
+    crate::delegation::set_owner_stopped(s, team, false).unwrap();
+    job.run(s, team, &home, || false).unwrap();
+    assert_eq!(automatic::queued(s, team).unwrap().as_ref(), Some(&job));
+    assert!(!home.exists());
+    assert!(s.get_meta(&format!("lab:last:{}", f.task.id)).is_none());
+    assert!(automatic::request(s, &reviewer, &request).unwrap().contains("already queued"));
+    job.run(s, team, &home, || true).unwrap();
+    assert!(automatic::queued(s, team).unwrap().is_none());
+    let receipt = latest_runner_test(s, team, Some(&f.task.id)).unwrap().unwrap();
+    assert_eq!(receipt.status, VerificationStatus::Pass);
+    assert_eq!(receipt.commit_sha, f.head);
+    assert_eq!(s.pending_inbox(&reviewer.id).unwrap().len(), initial.len() + 1);
+    assert_eq!(s.task(&f.task.id).unwrap().status, TaskStatus::Review);
+    f.approval().unwrap();
+}
+
+#[test]
+fn a_board_edit_replaces_a_queued_lab_request_without_running_the_old_one() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let team = &f.team.id;
+    let reviewer = s.member_by_name(team, "reviewer").unwrap().unwrap();
+    automatic::permission(s, team, Path::new(&f.team.project_path), true).unwrap();
+    let request = serde_json::json!({"number": f.task.number});
+    automatic::request(s, &reviewer, &request).unwrap();
+    let first = automatic::queued(s, team).unwrap().unwrap();
+    let mut task = s.task(&f.task.id).unwrap();
+    s.update_task(&task).unwrap();
+    first.ensure_current(s, team).unwrap();
+    task.description = "Check that the result covers every work item".into();
+    s.update_task(&task).unwrap();
+    assert!(
+        first.ensure_current(s, team).is_err(),
+        "the lab still accepts a request for the previous acceptance criteria"
+    );
+    let home = f.dir.path().join("lab-home");
+    first.run(s, team, &home, || true).unwrap();
+    assert!(!home.exists(), "an obsolete request started a test");
+    assert!(automatic::queued(s, team).unwrap().is_none());
+    assert!(s.get_meta(&format!("lab:last:{}", task.id)).is_none());
+    automatic::request(s, &reviewer, &request).unwrap();
+    let next = automatic::queued(s, team).unwrap().unwrap();
+    assert_ne!(first, next);
+    next.ensure_current(s, team).unwrap();
+    assert_eq!(s.get_meta(&key(&task.id)).as_deref(), Some("pending"));
+}
+
+#[test]
+fn a_board_review_can_request_tests_and_reopening_it_retires_only_its_own_request() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let team = &f.team.id;
+    let reviewer = s.member_by_name(team, "reviewer").unwrap().unwrap();
+    automatic::permission(s, team, Path::new(&f.team.project_path), true).unwrap();
+    let task = s.create_task(team, "From board", "", Some("developer"), "user").unwrap();
+    let request = serde_json::json!({"number": task.number});
+    s.set_task_status(&task.id, TaskStatus::Review).unwrap();
+    automatic::request(s, &reviewer, &request).unwrap();
+    let first = automatic::queued(s, team).unwrap().unwrap();
+    s.set_task_status(&task.id, TaskStatus::Review).unwrap();
+    s.set_task_status(&f.task.id, TaskStatus::InProgress).unwrap();
+    s.set_task_status(&f.task.id, TaskStatus::Review).unwrap();
+    first.ensure_current(s, team).unwrap();
+    s.set_task_status(&task.id, TaskStatus::InProgress).unwrap();
+    s.set_task_status(&task.id, TaskStatus::Review).unwrap();
+    assert!(first.ensure_current(s, team).is_err());
+    automatic::request(s, &reviewer, &request).unwrap();
+    let next = automatic::queued(s, team).unwrap().unwrap();
+    assert_ne!(first.round, next.round);
+    first.run(s, team, &f.dir.path().join("lab-home"), || true).unwrap();
+    next.ensure_current(s, team).unwrap();
+}
+
+#[test]
+fn a_board_edit_rolls_back_if_its_review_marker_cannot_be_saved() {
+    let f = Fixture::new();
+    let s = &f.store;
+    s.conn().execute_batch(
+        "CREATE TRIGGER reject_review BEFORE INSERT ON task_comments
+         WHEN NEW.author='[review]' BEGIN SELECT RAISE(ABORT,'disk error'); END;",
+    ).unwrap();
+    let mut changed = f.task.clone();
+    changed.title.push_str(" revised");
+    assert!(s.update_task(&changed).is_err());
+    assert_eq!(s.task(&changed.id).unwrap().title, f.task.title);
+    s.set_task_status(&changed.id, TaskStatus::InProgress).unwrap();
+    assert!(s.set_task_status(&changed.id, TaskStatus::Review).is_err());
+    assert_eq!(s.task(&changed.id).unwrap().status, TaskStatus::InProgress);
+}
+
+#[test]
 fn same_files_on_a_new_git_commit_need_new_tests_and_new_approval() {
     let f = Fixture::new();
     let source = Path::new(&f.team.project_path);

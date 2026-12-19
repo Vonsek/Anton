@@ -292,6 +292,27 @@ fn automatic_check_requires_the_requested_commit_even_when_files_match() {
 }
 
 #[test]
+fn paused_lab_dispatch_keeps_the_request_without_taking_a_worker() {
+    let mut fx = ReviewLab::new("#[test] fn check() {}");
+    assert_eq!(fx.request(1)["isError"], false);
+    for stop_project in [false, true] {
+        crate::monitor::set_anton_paused(&fx.store, !stop_project).unwrap();
+        crate::delegation::set_owner_stopped(&fx.store, &fx.team.id, stop_project).unwrap();
+        // A mistakenly launched worker cannot complete a reservation before
+        // we observe its slot. The supervisor can still read the queue.
+        let mut writer = rusqlite::Connection::open(&fx.sup.db).unwrap();
+        let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+        fx.sup.dispatch_review_lab(&fx.store, &fx.team).unwrap();
+        let workers = fx.sup.inner.lock().unwrap().workers;
+        let leases = fx.sup.resource_status().active.len();
+        tx.rollback().unwrap();
+        assert_eq!((workers, leases), (0, 0), "a paused review occupied a worker or lease");
+        assert!(fx.queued());
+        assert!(fx.lab_comments(0).is_empty());
+    }
+}
+
+#[test]
 fn reviewer_request_waits_for_resources_and_only_signs_the_requested_round() {
     let mut fx = ReviewLab::new("#[test] fn check() { assert_eq!(2 + 2, 4); }");
     let result = fx.request(1);
