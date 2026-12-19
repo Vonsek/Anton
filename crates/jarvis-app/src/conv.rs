@@ -334,6 +334,48 @@ mod reading_position {
     }
 
     #[test]
+    fn transcript_formats_only_local_day_boundaries() {
+        let mut h = history();
+        // The first two dates are both Sunday 15 January, six years apart.
+        // They need separate rails even where the displayed labels match.
+        let dates = [1_484_481_600_000, 1_673_784_000_000, 1_673_956_800_000];
+        assert_eq!(theme::day_rail(dates[0]), theme::day_rail(dates[1]));
+        for (page, ms) in h.state_mut().chunks_mut(PAGE).zip(dates) {
+            for row in page {
+                row.created_at = ms;
+            }
+        }
+        for _ in 0..2 {
+            h.get_by_label("Show earlier messages").scroll_to_me();
+            h.run_steps(40);
+            h.get_by_label("Show earlier messages").click();
+            h.run_steps(4);
+        }
+        assert!(h.query_by_label("Reading 0").is_some());
+        let mut timings = Vec::new();
+        let mut formats = 0;
+        for _ in 0..40 {
+            theme::DAY_LABELS.set(0);
+            let started = std::time::Instant::now();
+            h.step();
+            timings.push(started.elapsed().as_micros());
+            formats = formats.max(theme::DAY_LABELS.get());
+        }
+        timings.sort_unstable();
+        let top = |n: usize| h.get_by_label(&format!("Reading {n}")).rect().top();
+        let ordinary = top(31) - top(30);
+        let repeated = top(32) - top(31);
+        let distinct = top(64) - top(63);
+        eprintln!(
+            "96 rows across three dates: {formats} date labels/frame, row gaps {ordinary}/{repeated}/{distinct} pt, p50 {} µs, p95 {} µs",
+            timings[19], timings[37]
+        );
+        assert!(repeated > ordinary && (repeated - distinct).abs() <= 1.,
+            "separate dates with matching labels still need a rail");
+        assert_eq!(formats, 3, "format only the local day boundaries");
+    }
+
+    #[test]
     fn editing_above_the_viewport_preserves_the_visible_position() {
         let mut h = history();
         h.get_by_label("Reading 74").scroll_to_me();
