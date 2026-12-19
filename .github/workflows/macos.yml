@@ -21,6 +21,7 @@ jobs:
           ANTON_SCREENSHOTS: ${{ runner.temp }}/mac-preview
       - run: bash scripts/build-mac.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
         with:
           name: macos-universal-${{ github.run_number }}
           path: |
