@@ -137,6 +137,31 @@ pub fn configure(store: &mut Store, next: &Member) -> Result<()> {
     Ok(())
 }
 
+/// Project messages share one delivery decision on every client. A failed
+/// local answer must leave the draft intact and must never wake a provider.
+pub fn send_project(
+    store: &mut Store,
+    sup: &Supervisor,
+    team: &str,
+    to: &str,
+    text: &str,
+    uploaded: &[PathBuf],
+) -> Result<Option<String>> {
+    anyhow::ensure!(team != ID, "Use the personal conversation for Anton.");
+    if uploaded.is_empty() && crate::level0::is_lead_target(store, team, to) {
+        let lead = store.lead(team)?;
+        if let Some(reply) = crate::level0::try_answer_team(
+            store, &sup.launched_teams(), team, &lead.name, text,
+        )? {
+            return Ok(Some(reply));
+        }
+    }
+    let full = crate::uploads::with_attachments(text, uploaded);
+    store.send_owner_message(team, to, &full)?;
+    sup.signal_work();
+    Ok(None)
+}
+
 /// Shared by the desktop, voice input and paired clients. Simple status questions
 /// stay local. All other replies come from the same continuing conversation.
 pub fn send(

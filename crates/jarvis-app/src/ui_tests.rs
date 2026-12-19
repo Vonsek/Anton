@@ -663,6 +663,28 @@ fn test_temp_folder_is_removed_even_after_a_quick_answer() {
 }
 
 #[test]
+fn desktop_local_answer_failure_never_turns_into_a_model_request() {
+    let env=seed();
+    let mut h=harness(&env);
+    let s=store(&env);
+    let id=&env.team_id;
+    let lead=s.lead(id).unwrap();
+    let before=s.messages(id,100).unwrap().len();
+    let pending=s.pending_inbox(&lead.id).unwrap().len();
+    let db=rusqlite::Connection::open(env.dir.join("jarvis.db")).unwrap();
+    db.execute_batch("CREATE TRIGGER reject_reply BEFORE INSERT ON messages
+                     WHEN NEW.recipient='user' BEGIN SELECT RAISE(ABORT,'fixture reply failure'); END;").unwrap();
+    let accepted=h.state_mut().send_with_files(id,&lead.name,"Vad är klockan?",&[]);
+    assert!(!accepted,"a failed local lookup was forwarded to a paid provider");
+    assert_eq!(s.messages(id,100).unwrap().len(),before);
+    assert_eq!(s.pending_inbox(&lead.id).unwrap().len(),pending);
+    db.execute_batch("DROP TRIGGER reject_reply").unwrap();
+    assert!(h.state_mut().send_with_files(id,&lead.name,"Vad är klockan?",&[]));
+    assert_eq!(s.messages(id,100).unwrap().len(),before+2);
+    assert_eq!(s.pending_inbox(&lead.id).unwrap().len(),pending);
+}
+
+#[test]
 fn desktop_code_request_wakes_worker_without_poll_delay() {
     let env = seed();
     let mut h = harness(&env);

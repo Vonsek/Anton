@@ -654,21 +654,8 @@ impl JarvisApp {
     pub fn send_with_files(&mut self, team_id: &str, to: &str, text: &str, files: &[PathBuf]) -> bool {
         if self.check_stopping(team_id) { return false; }
         let Some(uploaded) = self.store_uploads(team_id, files) else { return false };
-        self.send_uploads(team_id, to, text, &uploaded)
-    }
-
-    fn send_uploads(&mut self, team_id: &str, to: &str, text: &str, uploaded: &[PathBuf]) -> bool {
-        if uploaded.is_empty() && jarvis_core::level0::is_lead_target(&self.store, team_id, to) {
-            let lead_name = self.store.lead(team_id).map(|l| l.name).unwrap_or_else(|_| "lead".into());
-            if let Some(Some(_)) = self.act(jarvis_core::level0::try_answer_team(&self.store, &self.sup.launched_teams(), team_id, &lead_name, text)) {
-                return true;
-            }
-        }
-        let full = jarvis_core::uploads::with_attachments(text, uploaded);
-        let r = self.store.send_owner_message(team_id, to, &full);
-        let ok = self.act(r).is_some();
-        if ok { self.sup.signal_work(); }
-        ok
+        let result=jarvis_core::assistant::send_project(&mut self.store, &self.sup, team_id, to, text, &uploaded);
+        self.act(result).is_some()
     }
 
     pub fn decide(&mut self, perm_id: &str, allow: bool) {

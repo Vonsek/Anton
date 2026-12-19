@@ -704,15 +704,8 @@ fn action(ctx: &mut Ctx, what: &str, v: &Value) -> anyhow::Result<String> {
                 Ok(reply.unwrap_or_else(|| "Anton har fått det".into()))
             } else {
                 let to = Some(s(v, "to")).filter(|t| !t.is_empty()).unwrap_or_else(|| "lead".into());
-                if files.is_empty() && jarvis_core::level0::is_lead_target(&ctx.store, &team, &to) {
-                    let lead_name = ctx.store.lead(&team)?.name;
-                    if let Some(reply) = jarvis_core::level0::try_answer_team(&ctx.store, &ctx.sup.launched_teams(), &team, &lead_name, &text)? {
-                        return Ok(reply);
-                    }
-                }
-                ctx.store.send_owner_message(&team, &to, &text)?;
-                ctx.sup.signal_work();
-                Ok("Skickat".into())
+                let result = jarvis_core::assistant::send_project(&mut ctx.store, &ctx.sup, &team, &to, &raw, &files)?;
+                Ok(result.unwrap_or_else(|| "Skickat".into()))
             }
         }
         "start" => {
