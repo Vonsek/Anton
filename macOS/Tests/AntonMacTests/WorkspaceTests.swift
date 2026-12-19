@@ -14,6 +14,8 @@ final class MemoryVault: LinkVault {
 actor FixtureHost: HostTransport {
     var requests: [URLRequest] = []
     private var code = 200
+    private var unread = 0
+    func setUnread(_ count: Int) { unread = count }
     private var gate: CheckedContinuation<Void, Never>?
     private var delayed = false
     func respond(with status: Int) { code = status }
@@ -30,7 +32,7 @@ actor FixtureHost: HostTransport {
         let json: String
         switch request.url?.path {
         case "/api/state":
-            json = #"{"first_name":"Alex","jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
+            json = #"{"first_name":"Alex","jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
         case "/api/team":
             json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
         case "/api/upload":
@@ -67,6 +69,21 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertNil(vault.value)
         XCTAssertFalse(model.paired)
         XCTAssertNotNil(model.alert)
+    }
+
+    @MainActor
+    func testOpeningAProjectDoesNotReadRepliesBeforeTheyAreVisible() async throws {
+        let host = FixtureHost()
+        await host.setUnread(1)
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        await model.refresh()
+        XCTAssertEqual(model.lines.last?.messageID, "l2")
+        XCTAssertEqual(model.state.snapshot?.team("p")?.unread, 1)
+        let requests = await host.requests
+        XCTAssertFalse(requests.contains { $0.url?.path == "/api/read" },
+                       "Background polling is not evidence that the conversation was visible")
     }
 
     @MainActor
