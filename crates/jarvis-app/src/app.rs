@@ -300,32 +300,15 @@ impl JarvisApp {
         let direct = jarvis_core::assistant::ensure(&mut self.store, &self.data_dir);
         if let Some(chat) = self.act(direct) {
             if self.sup.preflight(&chat.id)?.is_empty() {
-                let launch = self.sup.launch(&chat.id, LaunchOptions::default());
+                let launch = self.sup.launch_automatically(&chat.id);
                 self.act(launch);
             }
         }
         self.start_phone_app();
-        self.adopt_auto_mode();
         for problem in self.sup.relaunch_after_update(true) {
             self.toast_err(format!("Kunde inte starta om teamet efter uppdateringen. {problem}"));
         }
         Ok(())
-    }
-
-    /// Anton improves itself without being asked: its own team is created and started
-    /// every time the app opens (when the source code is on this machine).
-    /// The owner wants no OK prompts: teams that still ask switch once to "Anton bestämmer".
-    fn adopt_auto_mode(&mut self) {
-        if self.store.get_meta("auto_mode_adopted").is_some() {
-            return;
-        }
-        for mut t in self.store.teams().unwrap_or_default() {
-            if matches!(t.permission_mode, PermissionMode::Ask | PermissionMode::AcceptEdits) {
-                t.permission_mode = PermissionMode::Auto;
-                let _ = self.store.update_team(&t);
-            }
-        }
-        let _ = self.store.set_meta("auto_mode_adopted", "1");
     }
 
     /// The phone app: a small web server on this PC, reached over Tailscale.
@@ -1112,6 +1095,64 @@ mod tests {
         s.set_meta(&key, &future).unwrap();
         app.run_undo(undo);
         assert_eq!(s.get_meta(&key), Some(future), "undo cleared a newer receipt from the phone");
+    }
+
+    #[test]
+    fn restoring_the_personal_conversation_does_not_clear_stops_or_restart_a_live_turn() {
+        for (paused, stopped) in [(true, false), (false, true), (false, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let sup = Supervisor::new(dir.path().join("jarvis.db"), dir.path().into(), "fixture".into(),
+                Arc::new(|_| Some(jarvis_core::providers::CliCommand::plain("fake-cli"))));
+            let mut app = JarvisApp::headless(&egui::Context::default(), dir.path().into(), sup).unwrap();
+            app.prefs.mobile_on = false;
+            let chat = jarvis_core::assistant::ensure(&mut app.store, dir.path()).unwrap();
+            assert!(app.sup.preflight(&chat.id).unwrap().is_empty());
+            jarvis_core::monitor::set_anton_paused(&app.store, paused).unwrap();
+            jarvis_core::delegation::set_owner_stopped(&app.store, &chat.id, stopped).unwrap();
+            app.restore_conversations().unwrap();
+            let active = !paused && !stopped;
+            assert_eq!(app.sup.is_launched(&chat.id), active, "paused={paused}, stopped={stopped}");
+            assert_eq!(jarvis_core::delegation::is_owner_stopped(&app.store, &chat.id), stopped);
+            if active {
+                let member = app.store.members(&chat.id).unwrap().remove(0);
+                app.store.update_runtime(&member.id, |rt| {
+                    rt.status = RunStatus::Working;
+                    rt.activity = "Checking a draft".into();
+                }).unwrap();
+                app.restore_conversations().unwrap();
+                assert_eq!(app.store.runtime(&member.id).activity, "Checking a draft");
+            }
+            app.sup.stop_all_and_wait(Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn restoring_an_older_profile_preserves_explicit_project_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let project = Team {
+            id: new_id(), name: "Archive".into(), description: String::new(),
+            project_path: dir.path().display().to_string(), created_at: now_ms(),
+            permission_mode: PermissionMode::Ask, isolate_plugins: false,
+        };
+        let second = Team {
+            id: new_id(), name: "Draft".into(), permission_mode: PermissionMode::AcceptEdits, ..project.clone()
+        };
+        {
+            let mut s = Store::open(&db).unwrap();
+            for team in [&project, &second] {
+                s.create_team(team, &[Member::new(&team.id,"lead",true)]).unwrap();
+            }
+        }
+        let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(), Arc::new(|_| None));
+        let mut app = JarvisApp::headless(&egui::Context::default(), dir.path().into(), sup).unwrap();
+        app.prefs.mobile_on = false;
+        app.restore_conversations().unwrap();
+        let reopened = Store::open(&db).unwrap();
+        for team in [&project, &second] {
+            assert_eq!(reopened.team(&team.id).unwrap().permission_mode, team.permission_mode);
+        }
+        assert_eq!(reopened.team(jarvis_core::assistant::ID).unwrap().permission_mode, PermissionMode::Auto);
     }
 
     #[test]
