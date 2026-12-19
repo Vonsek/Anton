@@ -101,6 +101,13 @@ enum QuickClaim {
     Model { msg: Message, cancelled: Arc<AtomicBool>, token: u64 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnTrigger {
+    Explicit,
+    Inbox,
+    OverloadRetry,
+}
+
 enum StartResult {
     Started,
     Deferred,
@@ -2346,16 +2353,19 @@ impl Supervisor {
                         continue;
                     }
                 }
-                // A paused or failed agent only wakes for a NEW message from the user
-                // (or the user pressing "Försök igen"), so errors never retry in a loop.
-                if matches!(rt.status, RunStatus::Paused | RunStatus::Error)
+                // Normal errors and pauses wait for the owner. An automatic
+                // retry keeps its permission until all admission checks pass.
+                let trigger = if matches!(rt.status, RunStatus::Paused | RunStatus::Error)
                     && !has_new_user_message(&inbox, rt.updated_at)
-                    && !(rt.status == RunStatus::Error && rt.last_error.as_deref() == Some("model overloaded")
-                        && crate::monitor::retry_due(&s, &team, m, &inbox)?)
                 {
-                    continue;
-                }
-                match self.start_turn_inner(&s, &team, &members, m, inbox, true) {
+                    if !crate::monitor::retry_due(&s, &team, m, &inbox)? {
+                        continue;
+                    }
+                    TurnTrigger::OverloadRetry
+                } else {
+                    TurnTrigger::Inbox
+                };
+                match self.start_turn_inner(&s, &team, &members, m, inbox, trigger) {
                     Ok(StartResult::Started | StartResult::Deferred) => {}
                     Ok(StartResult::WakeLimitReached) => {
                         s.update_runtime(&m.id, |r| {
@@ -2705,7 +2715,7 @@ impl Supervisor {
 
     #[cfg(test)]
     fn start_turn(&self, s: &Store, team: &Team, members: &[Member], m: &Member, inbox: Vec<Message>) -> Result<()> {
-        self.start_turn_inner(s, team, members, m, inbox, false).map(|_| ())
+        self.start_turn_inner(s, team, members, m, inbox, TurnTrigger::Explicit).map(|_| ())
     }
 
     fn start_turn_inner(
@@ -2715,8 +2725,9 @@ impl Supervisor {
         members: &[Member],
         m: &Member,
         inbox: Vec<Message>,
-        enforce_wake: bool,
+        trigger: TurnTrigger,
     ) -> Result<StartResult> {
+        let enforce_wake = trigger != TurnTrigger::Explicit;
         let _ = self.retry_pending_run_closes(s);
 
         // Atomically claim the single running slot for this member before spawning anything.
@@ -3084,6 +3095,10 @@ impl Supervisor {
                     .map(|t| t.id)
             });
         let head_before = crate::org::read_git_head_readonly(&cwd);
+        let retry = trigger == TurnTrigger::OverloadRetry;
+        if retry && !crate::monitor::claim_retry(s, team, m, &inbox)? {
+            return Ok(StartResult::Deferred);
+        }
         // Reserve the single `running` ledger slot BEFORE spawning or consuming the inbox,
         // persisting this supervisor's exact process identity atomically so a concurrent
         // startup sweep cannot misclassify a pre-PID reservation as orphaned.
@@ -3095,7 +3110,7 @@ impl Supervisor {
                 task_id: checked_out_task_id,
                 provider: m.provider.as_str().to_string(),
                 provider_session_id: rt.session_id.clone(),
-                reason: "turn".into(),
+                reason: if retry { "retry:overload" } else { "turn" }.into(),
                 head_before: head_before.clone(),
                 owner_identity: current_process_identity(),
             },

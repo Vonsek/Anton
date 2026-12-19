@@ -1740,6 +1740,58 @@ fn open_circuit_breaker_does_not_pause_worker_and_runs_probe_after_backoff() {
 }
 
 #[test]
+fn managed_retry_waits_for_budget_then_verifies_one_real_turn() {
+    use jarvis_core::org::{self, OrgBudget, RunLedgerStatus};
+    let env = setup("echo", &[("dev", "overload-once")]);
+    let mut store = Store::open(&env.db).unwrap();
+    let dev = store.member_by_name(&env.team, "dev").unwrap().unwrap();
+    store.set_meta(&format!("anton_managed:{}", env.team), "1").unwrap();
+    env.sup.use_single_voice();
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    store.send_message(&env.team, "lead", "dev", "Run one check").unwrap();
+    wait_for(&env, "first rejection", |s| {
+        s.runtime(&dev.id).status == RunStatus::Error && !env.sup.is_running(&dev.id)
+    });
+    let count = || org::list_runs_for_team(&store, &env.team, 10).unwrap();
+    let key = format!("anton_retry:{}", dev.id);
+    let marker = store.get_meta(&key).expect("pre-work refusal was not marked");
+    let now = now_ms();
+    let mut budget = OrgBudget {
+        id: "retry-budget".into(),
+        scope_type: "team".into(),
+        scope_id: env.team.clone(),
+        metric: "tokens_daily".into(),
+        limit_val: 100.0,
+        used_val: 100.0,
+        window_start: now - 10_000,
+        window_end: now + 60_000,
+        updated_at: now,
+    };
+    org::upsert_budget(&store, &budget, "system").unwrap();
+    std::thread::sleep(Duration::from_millis(2200));
+    for _ in 0..3 {
+        env.sup.tick().unwrap();
+    }
+    assert_eq!(count().len(), 1);
+    assert_eq!(store.pending_inbox(&dev.id).unwrap().len(), 1);
+    assert_eq!(store.get_meta(&key), Some(marker), "an unavailable budget consumed the retry");
+    budget.limit_val = 500.0;
+    org::upsert_budget(&store, &budget, "system").unwrap();
+    wait_for(&env, "one successful retry", |s| {
+        s.runtime(&dev.id).turns == 1 && !env.sup.is_running(&dev.id)
+    });
+    env.sup.tick().unwrap();
+    let runs = count();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs.iter().filter(|r| r.status == RunLedgerStatus::Completed).count(), 1);
+    assert_eq!(runs.iter().filter(|r| r.status == RunLedgerStatus::Failed).count(), 1);
+    assert!(store.pending_inbox(&dev.id).unwrap().is_empty());
+    let retried = runs.iter().find(|r| r.reason == "retry:overload").unwrap();
+    assert_eq!(retried.status, RunLedgerStatus::Completed);
+    assert!(store.get_meta(&key).is_none());
+}
+
+#[test]
 fn budget_stop_does_not_pause_worker_or_spam_logs() {
     let env = setup("echo", &[("dev", "echo")]);
     env.sup.launch(&env.team, LaunchOptions::default()).unwrap();

@@ -312,27 +312,39 @@ pub(crate) fn mark_overload(s: &Store, team: &str, m: &Member, ids: &[String]) -
     Ok(())
 }
 
-pub(crate) fn retry_due(s: &Store, team: &Team, m: &Member, inbox: &[crate::model::Message]) -> Result<bool> {
+fn due_batch(s: &Store, team: &Team, m: &Member, inbox: &[crate::model::Message]) -> Result<Option<String>> {
     let rt = s.runtime(&m.id);
-    let cfg = MonitorConfig::at(crate::model::now_ms());
     if rt.status != RunStatus::Error || rt.last_error.as_deref() != Some("model overloaded")
-        || !(2_000..600_000).contains(&cfg.now_ms.saturating_sub(rt.updated_at)) {
-        return Ok(false);
+        || !(2_000..600_000).contains(&crate::model::now_ms().saturating_sub(rt.updated_at)) {
+        return Ok(None);
     }
     let ids: Vec<_> = inbox.iter().map(|message| message.id.clone()).collect();
     let batch = batch_key(m, &ids)?;
-    let key = format!("anton_retry:{}", m.id);
     let marker = format!("{}:{batch}", rt.updated_at);
-    if s.get_meta(&key).as_ref() != Some(&marker) || anton_paused(s)? {
-        return Ok(false);
-    }
-    let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
-    if anton_paused(s)? || crate::delegation::is_owner_stopped(s, &team.id)
+    if s.get_meta(&format!("anton_retry:{}", m.id)).as_ref() != Some(&marker)
+        || s.get_meta(&format!("anton_managed:{}", team.id)).as_deref() != Some("1")
+        || !crate::delegation::can_auto_start(s, &team.id)?
         || crate::control::state(s, &m.id)? != "active"
-        || s.runtime(&m.id).updated_at != rt.updated_at
-        || tx.execute("DELETE FROM meta WHERE key=?1 AND value=?2", [&key, &marker])? != 1 {
+    {
+        return Ok(None);
+    }
+    Ok(Some(batch))
+}
+
+pub(crate) fn retry_due(s: &Store, team: &Team, m: &Member, inbox: &[crate::model::Message]) -> Result<bool> {
+    Ok(due_batch(s, team, m, inbox)?.is_some())
+}
+
+/// Admission can defer the turn for a budget or circuit breaker. Consume
+/// this one-shot permission only when we can actually reserve a run.
+pub(crate) fn claim_retry(s: &Store, team: &Team, m: &Member, inbox: &[crate::model::Message]) -> Result<bool> {
+    let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    let Some(batch) = due_batch(s, team, m, inbox)? else { return Ok(false) };
+    if s.member(&m.id)? != *m || s.pending_inbox(&m.id)? != inbox {
         return Ok(false);
     }
+    tx.execute("DELETE FROM meta WHERE key=?1", [format!("anton_retry:{}", m.id)])?;
+    let cfg = MonitorConfig::at(crate::model::now_ms());
     let issue = format!("overload:{batch}");
     let mut state = load_state(s)?;
     prune_history(&mut state, &cfg);

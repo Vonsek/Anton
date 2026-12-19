@@ -63,7 +63,7 @@ fn main() {
             println!("{}", serde_json::json!({"type":"result","is_error":true,"result":"usage limit reached"}));
             std::process::exit(1);
         }
-        "fail" => {
+        "fail" | "overload-once" if model == "fail" || !resumed => {
             println!(r#"{{"type":"result","is_error":true,"result":"model overloaded","usage":{{}}}}"#);
             std::process::exit(1);
         }
