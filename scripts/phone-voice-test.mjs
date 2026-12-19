@@ -360,6 +360,25 @@ for (const reduced of [false, true]) {
   const html = doc.querySelector('#main').innerHTML;
   assert.ok(html.includes('Current state') && !html.includes('Stale state'), 'state moved backwards');
 }
+// The goal view has to refresh its own board while it stays on screen.
+{
+  const {phone, tap, doc, teamRequests, requests} = makeEnv(false, true);
+  await settle();
+  const open = phone.openChat('A');
+  const board = done => ({goal:{ done, total:4, percent:25 * done, review:0, planned:4 - done, working:0 }});
+  teamRequests[0]('First', board(1));
+  await open;
+  tap({ a:'goal' });
+  assert.equal(teamRequests.length, 2, 'opening a roadmap must refresh the board');
+  teamRequests[1]('Second', board(2));
+  await settle();
+  assert.ok(doc.querySelector('#main').innerHTML.includes('50%'));
+  const update = phone.pollTeam();
+  teamRequests[2]('Third', board(3));
+  await update;
+  assert.ok(doc.querySelector('#main').innerHTML.includes('75%'));
+  assert.equal(requests.filter(r => r.url === '/api/read').length, 1, 'a roadmap must not mark new replies as seen');
+}
 // The detail button must work even when the agent has an active assignment.
 {
   const {phone, tap, doc, teamRequests} = makeEnv(false, true);

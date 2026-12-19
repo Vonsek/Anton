@@ -943,7 +943,7 @@ async function poll() {
   }
 }
 async function pollTeam() {
-  if (!['chat', 'graph', 'agent'].includes(view) || !teamId || teamId === 'jarvis') return;
+  if (!['chat', 'graph', 'agent', 'goal'].includes(view) || !teamId || teamId === 'jarvis') return;
   const id = teamId, request = ++teamSent;
   try {
     const next = await api('/api/team?id=' + encodeURIComponent(id));
