@@ -25,7 +25,7 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
-fn snapshot(db: &Connection, path: &Path) -> Result<()> {
+pub(crate) fn snapshot(db: &Connection, path: &Path) -> Result<()> {
     let mut dest = sibling(path, &format!(".pre-v{VERSION}.bak"));
     match dest.symlink_metadata() {
         Ok(meta) if meta.is_file() => {
