@@ -108,6 +108,9 @@ enum StartResult {
 #[derive(Default)]
 struct Inner {
     launched: HashSet<String>,
+    // Synchronize transitions for one team without blocking status reads or
+    // unrelated teams while an OS child or SQLite transaction finishes.
+    transitions: HashMap<String, std::sync::Weak<Mutex<()>>>,
     running: HashMap<String, Running>,
     next_run_token: u64,
     single_voice: bool,
@@ -1753,7 +1756,20 @@ impl Supervisor {
         self.launch_checked(team_id, LaunchOptions::default(), true)
     }
 
+    fn team_transition(&self, team_id: &str) -> Arc<Mutex<()>> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(lock) = inner.transitions.get(team_id).and_then(|weak| weak.upgrade()) {
+            return lock;
+        }
+        inner.transitions.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        inner.transitions.insert(team_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     fn launch_checked(&self, team_id: &str, opts: LaunchOptions, automatic: bool) -> Result<LaunchReport> {
+        let transition = self.team_transition(team_id);
+        let _launch = transition.try_lock().map_err(|_| anyhow!("Teamet håller på att starta eller stanna."))?;
         let mut s = self.store()?;
         let mut report = LaunchReport::default();
         if automatic && (self.is_launched(team_id) || !crate::delegation::can_auto_start(&s, team_id)?) {
@@ -1847,6 +1863,9 @@ impl Supervisor {
     }
 
     fn stop_with_terminator(&self, team_id: &str, owner_stopped: bool, mut terminate: impl FnMut(u32)) -> Result<()> {
+        let transition = self.team_transition(team_id);
+        let _stop = transition.lock().map_err(|_| anyhow!("Teamets senaste start eller stopp avbröts."))?;
+        let mut pids = Vec::new();
         let s = self.store()?;
         s.set_meta(&crate::delegation::start_key(team_id), "")?;
         if owner_stopped {
@@ -1860,7 +1879,7 @@ impl Supervisor {
             if let Some(qr) = inner.quick_running.remove(team_id) {
                 qr.cancelled.store(true, Ordering::SeqCst);
                 if let Some(pid) = qr.pid {
-                    terminate(pid);
+                    pids.push(pid);
                 }
             }
             for m in &members {
@@ -1872,10 +1891,15 @@ impl Supervisor {
                 if let Some(r) = inner.running.remove(&m.id) {
                     r.cancelled.store(true, Ordering::SeqCst);
                     if let Some(pid) = r.pid {
-                        terminate(pid);
+                        pids.push(pid);
                     }
                 }
             }
+        }
+        // A slow taskkill must not block foreground reads of inner. Cancel
+        // every turn before calling out so a worker cannot wake a teammate.
+        for pid in pids {
+            terminate(pid);
         }
         for m in &members {
             if let Some(old_pid) = s.runtime(&m.id).pid {
