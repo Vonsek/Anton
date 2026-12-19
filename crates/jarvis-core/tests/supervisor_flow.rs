@@ -1741,9 +1741,22 @@ fn open_circuit_breaker_does_not_pause_worker_and_runs_probe_after_backoff() {
 
 #[test]
 fn rejected_delivery_never_releases_the_prompt_to_the_worker() {
+    check_rejected_delivery(false);
+}
+
+#[test]
+fn rejected_delivery_never_exposes_the_prompt_in_process_arguments() {
+    check_rejected_delivery(true);
+}
+
+fn check_rejected_delivery(argument_prompt: bool) {
     let env = setup("echo", &[("dev", "receipt")]);
     let mut store = Store::open(&env.db).unwrap();
-    let worker = store.member_by_name(&env.team, "dev").unwrap().unwrap();
+    let mut worker = store.member_by_name(&env.team, "dev").unwrap().unwrap();
+    if argument_prompt {
+        worker.provider = Provider::OpenCode;
+        store.update_member(&worker).unwrap();
+    }
     let receipts = env._dir.path().join("project/fixture-receipts");
     env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
     store.send_message(&env.team, "lead", "dev", "dispatch the fixture").unwrap();

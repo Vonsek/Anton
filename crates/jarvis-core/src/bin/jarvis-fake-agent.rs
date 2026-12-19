@@ -17,7 +17,9 @@ fn main() {
     let resumed = args.iter().any(|a| a == "--resume" || a == "resume");
     let mut prompt = String::new();
     let _ = std::io::stdin().read_to_string(&mut prompt);
-    if model == "receipt" && prompt.contains("dispatch the fixture") {
+    if model == "receipt" && (prompt.contains("dispatch the fixture")
+        || args.iter().any(|arg| arg.contains("dispatch the fixture")))
+    {
         use std::io::Write;
         let mut receipt = std::fs::OpenOptions::new()
             .create(true)
