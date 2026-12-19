@@ -201,6 +201,31 @@ mod tests {
     };
 
     #[test]
+    fn cancelled_personal_delivery_that_cannot_commit_keeps_owner_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let mut profile = Store::open(&db).unwrap();
+        ensure(&mut profile, dir.path()).unwrap();
+        crate::delegation::set_owner_stopped(&profile, ID, true).unwrap();
+        let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(), Arc::new(|_| {
+            Some(crate::providers::CliCommand::plain("fake-cli"))
+        }));
+        let mut delivery = Store::open_delivery(&db, Arc::new(AtomicBool::new(false))).unwrap();
+        profile.conn().execute_batch("CREATE TRIGGER reject_start BEFORE INSERT ON inbox
+            BEGIN SELECT RAISE(ABORT,'fixture queue failure'); END;").unwrap();
+        let result = send(&mut delivery, &sup, dir.path(), "Review the draft", &[]);
+        assert!(result.is_err());
+        assert!(profile.messages(ID, 5).unwrap().is_empty());
+        assert!(!sup.is_launched(ID), "a rejected first message resumed the chat");
+        assert!(crate::delegation::is_owner_stopped(&profile, ID));
+        profile.conn().execute_batch("DROP TRIGGER reject_start").unwrap();
+        send(&mut delivery, &sup, dir.path(), "Review the draft", &[]).unwrap();
+        assert!(sup.is_launched(ID));
+        assert!(!crate::delegation::is_owner_stopped(&profile, ID));
+        assert_eq!(profile.messages(ID, 5).unwrap().len(), 1);
+    }
+
+    #[test]
     fn cancelled_personal_delivery_during_provider_lookup_never_resumes_a_stopped_chat() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("jarvis.db");
