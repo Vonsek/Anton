@@ -198,6 +198,25 @@ fn desktop_profile_close_waits_for_a_transient_learning_handle() {
     assert!(!dir.exists(), "profile files were left behind");
 }
 
+#[cfg(windows)]
+#[test]
+fn desktop_profile_close_detects_locked_attachment_source_and_copy() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("stor.bin");
+    std::fs::write(&source, b"fixture").unwrap();
+    let copy = jarvis_core::uploads::copy_file(tmp.path(), "team", &source).unwrap();
+    // Keep each lock until the check returns. Neither result depends on thread timing.
+    let denied = [source, copy].map(|path| {
+        let reader = std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+        let result = wait_for_learning_handles(tmp.path());
+        drop(reader);
+        result.err().and_then(|error| error.raw_os_error())
+    });
+    tmp.close().unwrap();
+    assert!(matches!(denied, [Some(32 | 33), Some(32 | 33)]), "source and upload locks: {denied:?}");
+}
+
 fn shots_dir() -> PathBuf {
     let d = std::env::var("JARVIS_SHOTS").map(PathBuf::from).unwrap_or_else(|_| std::env::temp_dir().join("anton-ui-shots"));
     let _ = std::fs::create_dir_all(&d);
