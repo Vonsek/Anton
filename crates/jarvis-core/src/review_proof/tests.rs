@@ -78,6 +78,7 @@ impl Fixture {
             created_at: 0,
         };
         let mut lead = Member::new(&team.id, "lead", true);
+        lead.provider = Provider::Antigravity;
         lead.prompt = crate::templates::NEON_GATE.into();
         let mut reviewer = Member::new(&team.id, "reviewer", false);
         reviewer.provider = Provider::Antigravity;

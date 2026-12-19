@@ -1243,6 +1243,9 @@ impl Store {
         let reviewer = self.member_by_name(&current.team_id, "reviewer")?
             .filter(|m| crate::adaptive::SERVICES.contains(&m.provider) && !m.is_lead)
             .ok_or_else(|| anyhow!("Endast granskaren får begära rättningar."))?;
+        if !crate::review_proof::automatic::selected(self, &reviewer)? {
+            bail!("Only the active reviewer on the selected service can request changes.");
+        }
         let developer = self.member_by_name(&current.team_id, "developer")?
             .filter(|m| m.provider == Provider::OpenCode && m.model == crate::adaptive::FLASH)
             .ok_or_else(|| anyhow!("Teamet saknar DeepSeek Flash-utvecklare."))?;
@@ -1283,6 +1286,9 @@ impl Store {
             .ok_or_else(|| anyhow!("Teamet behöver en granskare via Neon, Claude eller Codex med namnet reviewer."))?;
         let changed = next.title.trim() != current.title || next.description != current.description;
         if next.status == TaskStatus::Done {
+            if !crate::review_proof::automatic::selected(self, &reviewer)? {
+                bail!("Only the active reviewer on the selected service can approve.");
+            }
             if actor != reviewer.name || current.status != TaskStatus::Review || changed {
                 bail!("Bara granskare via Neon, Claude eller Codex får godkänna en oförändrad uppgift i review.");
             }
@@ -2446,6 +2452,7 @@ mod tests {
         let t = team_with(&mut s, &["developer","reviewer"]);
         let mut lead = s.lead(&t.id).unwrap();
         lead.prompt = crate::templates::NEON_GATE.into();
+        lead.provider = Provider::Antigravity;
         s.update_member(&lead).unwrap();
         let mut dev = s.member_by_name(&t.id, "developer").unwrap().unwrap();
         dev.provider = Provider::OpenCode;
@@ -2468,12 +2475,56 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_active_review_service_can_decide() {
+        for verdict in [TaskStatus::Todo, TaskStatus::Done] {
+            for reason in ["unselected", "paused", "retired"] {
+                let mut s = Store::open_in_memory().unwrap();
+                let team = team_with(&mut s, &["developer", "reviewer"]);
+                let mut lead = s.lead(&team.id).unwrap();
+                lead.provider = Provider::Antigravity;
+                lead.prompt = crate::templates::NEON_GATE.into();
+                s.update_member(&lead).unwrap();
+                let mut dev = s.member_by_name(&team.id, "developer").unwrap().unwrap();
+                dev.provider = Provider::OpenCode;
+                dev.model = crate::adaptive::FLASH.into();
+                s.update_member(&dev).unwrap();
+                let mut reviewer = s.member_by_name(&team.id, "reviewer").unwrap().unwrap();
+                reviewer.provider = lead.provider;
+                s.update_member(&reviewer).unwrap();
+                let mut task = s.create_task(&team.id, "Coverage", "", Some("developer"), "lead").unwrap();
+                task.status = TaskStatus::Review;
+                s.update_task_checked(&task, "developer", true).unwrap();
+                if reason == "unselected" {
+                    reviewer.provider = Provider::Codex;
+                    s.update_member(&reviewer).unwrap();
+                } else {
+                    s.set_meta(&crate::control::key(&reviewer.id), reason).unwrap();
+                }
+                let comment = if verdict == TaskStatus::Todo { "Add a test" } else { "TEST PASS: cargo test" };
+                s.add_comment(&task.id, "reviewer", comment).unwrap();
+                task.status = verdict;
+                let result = s.update_task_checked(&task, "reviewer", true);
+                assert!(result.is_err(), "{reason} reviewer set {verdict:?}");
+                assert_eq!(s.task(&task.id).unwrap().status, TaskStatus::Review);
+                assert!(s.pending_inbox(&dev.id).unwrap().is_empty());
+                reviewer.provider = lead.provider;
+                s.update_member(&reviewer).unwrap();
+                s.set_meta(&crate::control::key(&reviewer.id), "active").unwrap();
+                s.add_comment(&task.id, "reviewer", comment).unwrap();
+                s.update_task_checked(&task, "reviewer", true).unwrap();
+                assert_eq!(s.task(&task.id).unwrap().status, verdict);
+            }
+        }
+    }
+
+    #[test]
     fn adaptive_review_uses_only_completed_go_runs_and_independent_decisions() {
         use crate::org::{start_run, finish_run, StartRun, RunLedgerStatus};
         let mut s = Store::open_in_memory().unwrap();
         let team = team_with(&mut s, &["developer", "reviewer"]);
         let mut lead = s.lead(&team.id).unwrap();
         lead.prompt = crate::templates::NEON_GATE.into();
+        lead.provider = Provider::Antigravity;
         s.update_member(&lead).unwrap();
         let mut dev = s.member_by_name(&team.id, "developer").unwrap().unwrap();
         dev.provider = Provider::OpenCode;

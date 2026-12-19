@@ -1401,6 +1401,7 @@ mod tests {
         team.project_path=source.to_string_lossy().into_owned();
         s.update_team(&team).unwrap();
         let mut lead=s.lead(&id).unwrap();
+        lead.provider = Provider::Antigravity;
         lead.prompt=crate::templates::NEON_GATE.into();
         s.update_member(&lead).unwrap();
         let mut reviewer=Member::new(&id,"reviewer",false);
@@ -1445,6 +1446,7 @@ mod tests {
         let id=new_id();
         let team=Team { id:id.clone(), name:"Go Review".into(), ..s.team(&ctx.team_id).unwrap() };
         let mut lead=Member::new(&id,"lead",true);
+        lead.provider = Provider::Antigravity;
         lead.prompt=crate::templates::NEON_GATE.into();
         let mut reviewer=Member::new(&id,"reviewer",false);
         reviewer.provider=Provider::Antigravity;
@@ -1461,6 +1463,7 @@ mod tests {
     fn go_review_requires_neon_and_current_tests() {
         let (_d, mut ctx, mut s, team) = setup();
         let mut lead = s.member_by_name(&team, "lead").unwrap().unwrap();
+        lead.provider = Provider::Antigravity;
         lead.prompt = "[neon-test-gate]".into();
         s.update_member(&lead).unwrap();
         let mut dev = s.member_by_name(&team, "dev").unwrap().unwrap();
