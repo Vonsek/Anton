@@ -9,6 +9,19 @@ final class APITests: XCTestCase {
         return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }
 
+    func testEveryNewMessageCarriesItsOwnDeliveryID() throws {
+        for chat in [ChatID.jarvis, .team("fixture")] {
+            let first = api.say("Hello", to: chat)
+            let second = api.say("Hello", to: chat)
+            let key = try XCTUnwrap(first.value(forHTTPHeaderField: "Idempotency-Key"))
+            let other = try XCTUnwrap(second.value(forHTTPHeaderField: "Idempotency-Key"))
+            XCTAssertNotNil(UUID(uuidString: key))
+            XCTAssertNotEqual(key, other)
+            XCTAssertFalse(try XCTUnwrap(first.url).absoluteString.contains(key))
+            XCTAssertEqual(try body(first)["text"] as? String, "Hello")
+        }
+    }
+
     func testEveryRequestCarriesTheKeyInAHeaderNotTheURL() {
         let all = [api.state(), api.team("abc"), api.say("hej", to: .jarvis), api.read(team: "t"),
                    api.decide(permission: "p", allow: true), api.retry(member: "m"), api.start(team: "t"),
