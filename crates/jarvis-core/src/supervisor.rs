@@ -2110,11 +2110,30 @@ impl Supervisor {
 
     /// Lets a paused or failed member run again.
     pub fn resume(&self, member_id: &str) -> Result<()> {
+        self.resume_if_current(member_id, None)
+    }
+
+    /// The desktop can still be displaying an old error while another device
+    /// starts a new turn. Apply a delayed click only to that same interruption.
+    pub fn resume_if_current(
+        &self, member_id: &str, expected: Option<(RunStatus, i64)>,
+    ) -> Result<()> {
         let s = self.store()?;
-        let tx = s.conn().unchecked_transaction()?;
-        anyhow::ensure!(crate::control::state(&s,member_id)? != "retired", "Agenten är pensionerad");
+        // Reserve the writer before reading. A deferred read-to-write
+        // upgrade can fail immediately instead of waiting for a busy writer.
+        let tx = rusqlite::Transaction::new_unchecked(
+            s.conn(), rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let _member = s.member(member_id)?;
+        anyhow::ensure!(crate::control::state(&s, member_id)? != "retired", "Agenten är pensionerad");
+        let current = s.runtime(member_id);
+        if !matches!(current.status, RunStatus::Error | RunStatus::Paused)
+            || expected.is_some_and(|version| version != (current.status, current.updated_at))
+        {
+            return Ok(());
+        }
         s.set_meta(&crate::control::key(member_id), "active")?;
-        if s.runtime(member_id).status == RunStatus::Error {
+        if current.status == RunStatus::Error {
             let held = s.held_inputs(member_id)?;
             if !held.is_empty() && s.pending_inbox(member_id)?.is_empty() {
                 s.requeue(member_id, &held)?;

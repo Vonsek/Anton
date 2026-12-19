@@ -400,6 +400,70 @@ fn failed_turn_keeps_messages_and_shows_error() {
 }
 
 #[test]
+fn retry_for_one_failure_never_unpauses_a_later_interruption() {
+    let env = setup("echo", &[]);
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let db = Store::open(&env.db).unwrap();
+    let lead = db.lead(&env.team).unwrap();
+    let error = db.update_runtime(&lead.id, |rt| rt.status = RunStatus::Error).unwrap();
+    let paused = db.update_runtime(&lead.id, |rt| rt.status = RunStatus::Paused).unwrap();
+    env.sup.resume_if_current(&lead.id, Some((error.status, error.updated_at))).unwrap();
+    assert_eq!(db.runtime(&lead.id), paused);
+    env.sup.resume_if_current(&lead.id, Some((paused.status, paused.updated_at))).unwrap();
+    assert_eq!(db.runtime(&lead.id).status, RunStatus::Idle);
+}
+
+#[test]
+fn retry_waits_for_a_writer_instead_of_losing_the_action() {
+    let env = setup("echo", &[]);
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let writer = Store::open(&env.db).unwrap();
+    let member = writer.lead(&env.team).unwrap();
+    writer.update_runtime(&member.id, |rt| {
+        rt.status = RunStatus::Error;
+        rt.last_error = Some("pre-work refusal".into());
+    }).unwrap();
+    let (ready, wait) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        writer.with_meta("checkpoint", |old| {
+            ready.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(650));
+            (old, ())
+        }).unwrap();
+        writer
+    });
+    wait.recv().unwrap();
+    let result = env.sup.resume(&member.id);
+    let s = other.join().unwrap();
+    assert!(result.is_ok(), "lost retry under a concurrent writer: {result:?}");
+    assert_eq!(s.runtime(&member.id).status, RunStatus::Idle);
+}
+
+#[test]
+fn repeated_retry_cannot_reset_a_running_or_stopped_turn() {
+    let env = setup("slow", &[]);
+    env.sup.use_single_voice();
+    env.sup.launch(&env.team, LaunchOptions {
+        brief: Some("pause for the test".into()), ..Default::default()
+    }).unwrap();
+    let s = Store::open(&env.db).unwrap();
+    let lead = s.lead(&env.team).unwrap();
+    wait_for(&env, "active turn", |db| {
+        db.runtime(&lead.id).status == RunStatus::Working && env.sup.is_running(&lead.id)
+    });
+    let started = s.runtime(&lead.id);
+    env.sup.resume(&lead.id).unwrap();
+    let running = s.runtime(&lead.id);
+    assert_eq!(running.pid, started.pid);
+    assert!(running.status.is_busy(), "retry made a running task appear idle");
+    env.sup.stop(&env.team).unwrap();
+    let stopped = s.runtime(&lead.id);
+    assert_eq!(stopped.status, RunStatus::Offline);
+    env.sup.resume(&lead.id).unwrap();
+    assert_eq!(s.runtime(&lead.id), stopped, "stale retry reversed a newer stop");
+}
+
+#[test]
 fn stop_kills_a_running_turn() {
     let env = setup("slow", &[]);
     env.sup.launch(&env.team, LaunchOptions { brief: Some("take your time".into()), ..Default::default() }).unwrap();

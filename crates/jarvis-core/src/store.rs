@@ -1093,6 +1093,10 @@ impl Store {
     }
 
     pub fn put_runtime(&self, rt: &MemberRuntime) -> Result<()> {
+        self.write_runtime_at(rt, now_ms())
+    }
+
+    fn write_runtime_at(&self, rt: &MemberRuntime, at: i64) -> Result<()> {
         self.conn.execute(
             &format!(
                 "INSERT INTO runtime({RUNTIME_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
@@ -1112,7 +1116,7 @@ impl Store {
                 rt.input_tokens,
                 rt.output_tokens,
                 rt.cost_usd,
-                now_ms()
+                at
             ],
         )?;
         Ok(())
@@ -1121,7 +1125,8 @@ impl Store {
     pub fn update_runtime(&self, member_id: &str, f: impl FnOnce(&mut MemberRuntime)) -> Result<MemberRuntime> {
         let mut rt = self.runtime(member_id);
         f(&mut rt);
-        self.put_runtime(&rt)?;
+        rt.updated_at = now_ms();
+        self.write_runtime_at(&rt, rt.updated_at)?;
         Ok(rt)
     }
 
@@ -2678,6 +2683,19 @@ mod tests {
         assert!(s.create_task(&t.id, " ", "", None, "user").is_err());
         s.add_comment(&a.id, "user", "nice").unwrap();
         assert_eq!(s.comments(&a.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn updated_runtime_returns_the_timestamp_written_to_the_database() {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = team_with(&mut store, &[]);
+        let lead = store.lead(&team.id).unwrap();
+        let saved = store.update_runtime(&lead.id, |rt| {
+            rt.status = RunStatus::Paused;
+            rt.updated_at = -1;
+        }).unwrap();
+        assert_eq!(saved, store.runtime(&lead.id));
+        assert!(saved.updated_at > 0);
     }
 
     #[test]
