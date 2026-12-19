@@ -1510,6 +1510,50 @@ mod tests {
     }
 
     #[test]
+    fn search_and_project_preview_follow_a_named_lead() {
+        let mut e = env();
+        let mut lead = e.store.lead(&e.team).unwrap();
+        lead.name = "Riley".into();
+        e.store.update_member(&lead).unwrap();
+        let message = e.store.send_owner_message(&e.team, "lead", "Named manager").unwrap();
+        let get = |path: &str| ureq::get(&format!("{}{path}", e.base))
+            .set("X-Jarvis-Key", &e.token).call().unwrap().into_json::<Value>().unwrap();
+        assert_eq!(message.to, "Riley");
+        assert_eq!(get("/api/search?q=Named")["hits"][0]["id"], message.id);
+        let state = get("/api/state");
+        assert_eq!(state["teams"][0]["last"]["text"], message.text);
+        let page = get(&format!("/api/history?team={}&until={}", e.team, message.id));
+        assert_eq!(page["messages"][1]["id"], message.id);
+    }
+
+    #[test]
+    fn chat_and_unread_badges_survive_a_burst_of_internal_team_messages() {
+        let e = env();
+        let reply = e.store.post_display_message(&e.team, "lead", USER, "The owner's answer").unwrap();
+        for n in 0..420 {
+            e.store.post_display_message(&e.team, "coder", EVERYONE, &format!("Build step {n}")).unwrap();
+        }
+        let get = |path: &str| ureq::get(&format!("{}{path}", e.base))
+            .set("X-Jarvis-Key", &e.token).call().unwrap().into_json::<Value>().unwrap();
+        let state = get("/api/state");
+        let project = state["teams"].as_array().unwrap().iter().find(|t| t["id"] == e.team).unwrap();
+        assert_eq!(project["last"]["text"], reply.text);
+        assert_eq!(project["unread"], 2);
+        let detail = get(&format!("/api/team?id={}", e.team));
+        let messages = detail["messages"].as_array().unwrap();
+        assert!(messages.iter().any(|m| m["id"] == reply.id));
+        assert_eq!(messages.last().unwrap()["text"], "Build step 419");
+        assert!(messages.len() <= 160);
+        let snap = crate::state::Snapshot::load(&e.store, &[], &[]).unwrap();
+        let desktop = snap.team(&e.team).unwrap();
+        let unread = desktop.seen_user.unread(&desktop.messages);
+        assert_eq!(unread.last().unwrap().id, reply.id);
+        assert_eq!(unread.len(), 2);
+        assert_eq!(desktop.messages.last().unwrap().text, "Build step 419");
+        assert!(desktop.messages.len() <= 800);
+    }
+
+    #[test]
     fn search_finds_messages_across_teams() {
         let e = env();
         e.store.post_display_message(&e.team, USER, "lead", "Kolla väderprognosen i skogen").unwrap();
