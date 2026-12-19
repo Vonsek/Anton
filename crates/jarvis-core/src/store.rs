@@ -221,14 +221,6 @@ CREATE VIEW IF NOT EXISTS org_goal_progress AS
          SUM(CASE WHEN t.status='done' THEN 1 ELSE 0 END) AS done
   FROM org_goal_members l LEFT JOIN tasks t ON t.id=l.task_id AND t.team_id=l.team_id AND t.number=l.number
   GROUP BY l.goal_id;
-CREATE TRIGGER IF NOT EXISTS org_goal_transition AFTER UPDATE OF status ON tasks
-WHEN NEW.status<>OLD.status AND EXISTS(SELECT 1 FROM org_goal_tasks WHERE task_id=NEW.id)
-BEGIN
-  UPDATE org_goals SET status=CASE WHEN
-    (SELECT done=total FROM org_goal_progress WHERE goal_id=org_goals.id)
-    THEN 'done' ELSE 'open' END
-  WHERE id IN (SELECT goal_id FROM org_goal_members WHERE task_id=NEW.id);
-END;
 CREATE TRIGGER IF NOT EXISTS org_goal_missing AFTER DELETE ON tasks
 BEGIN
   UPDATE org_goals SET status='open'
@@ -616,8 +608,8 @@ impl Store {
             if install_tree {
                 tx.execute("ALTER TABLE tasks ADD COLUMN goal_id TEXT REFERENCES org_goals(id) ON DELETE SET NULL", [])?;
             }
+            tx.execute_batch(include_str!("roadmap/links.sql"))?;
             if install_tree || tx.query_row("PRAGMA user_version", [], |row| row.get::<_,i64>(0))? == 0 {
-                tx.execute_batch(include_str!("roadmap/links.sql"))?;
                 crate::roadmap::tree::import_legacy(&tx)?;
             }
             if !self.has_column("org_events", "payload_hash")? {

@@ -71,6 +71,68 @@ class WatchedGoalQuery(unittest.TestCase):
                 # Bound SQLite work, independent of host speed or concurrent builds.
                 self.assertLess(calls * 1000, 300_000 + watched * 200 * 500)
 
+    def test_goal_transitions_only_visit_the_changed_tasks_goals(self) -> None:
+        db = self.board(20, 200, 80_000)
+        db.execute("UPDATE org_goals SET status='done'")
+        update = "UPDATE tasks SET status=? WHERE id='task-0'"
+        for status, expected in (("review", "open"), ("done", "done")):
+            with self.subTest(status=status):
+                calls = 0
+
+                def count_steps() -> int:
+                    nonlocal calls
+                    calls += 1
+                    return 0
+
+                db.set_progress_handler(count_steps, 1000)
+                db.execute(update, (status,))
+                db.set_progress_handler(None, 0)
+                self.assertEqual(db.execute("SELECT status FROM org_goals WHERE owner='0'").fetchall(),
+                                 [(expected,), (expected,)])
+                print(f"SQLite {sqlite3.sqlite_version}, 20 goals with 200 links, "
+                      f"one transition to {status} <{(calls + 1) * 1000} steps")
+                self.assertLess(calls * 1000, 100_000)
+
+    def test_shared_goal_transitions_preserve_sibling_and_missing_link_status(self) -> None:
+        db = self.board(3, 3, 12)
+        db.execute("INSERT INTO org_goal_tasks VALUES('g1','task-0','0',1,3)")
+        db.execute("""INSERT INTO org_goals(id,owner,parent_id,level,position,title)
+                       VALUES('sibling','0','r0',1,1,'follow-up')""")
+        db.execute("INSERT INTO org_goal_tasks VALUES('sibling','task-9','0',4,0)")
+        db.execute("UPDATE org_goals SET status='done'")
+
+        def check_status() -> None:
+            self.assertEqual(db.execute("""SELECT g.id, g.status, p.done, p.total
+                    FROM org_goals g JOIN org_goal_progress p ON p.goal_id=g.id
+                    WHERE g.status<>CASE WHEN p.done=p.total THEN 'done' ELSE 'open' END""").fetchall(), [])
+
+        db.execute("UPDATE tasks SET status='review' WHERE id='task-0'")
+        check_status()
+        db.execute("UPDATE tasks SET status='in_progress' WHERE id='task-9'")
+        db.execute("UPDATE tasks SET status='done' WHERE id='task-0'")
+        check_status()
+        db.execute("DELETE FROM tasks WHERE id='task-1'")
+        db.execute("UPDATE tasks SET status='review' WHERE id='task-0'")
+        db.execute("UPDATE tasks SET status='done' WHERE id IN ('task-9','task-0')")
+        check_status()
+
+    def test_upgrade_replaces_the_old_transition_once(self) -> None:
+        db = self.board(1, 2, 2)
+        db.executescript("""DROP TRIGGER IF EXISTS org_goal_transition_v2;
+            DROP TRIGGER IF EXISTS org_goal_transition;
+            CREATE TRIGGER org_goal_transition AFTER UPDATE OF status ON tasks
+            BEGIN SELECT RAISE(FAIL,'legacy trigger'); END;""")
+        links = (CORE / "roadmap/links.sql").read_text(encoding="utf-8")
+        db.executescript(links)
+        self.assertIsNone(db.execute("""SELECT name FROM sqlite_schema WHERE type='trigger'
+            AND name='org_goal_transition'""").fetchone())
+        version = db.execute("PRAGMA schema_version").fetchone()
+        db.executescript(links)
+        self.assertEqual(db.execute("PRAGMA schema_version").fetchone(), version)
+        db.execute("UPDATE tasks SET status='review' WHERE id='task-0'")
+        db.execute("UPDATE tasks SET status='done' WHERE id='task-0'")
+        self.assertEqual(db.execute("SELECT status FROM org_goals").fetchall(), [("done",), ("done",)])
+
     def test_shared_task_waits_for_each_goal_and_keeps_each_review_marker(self) -> None:
         db = self.board(3, 3, 9)
         for owner in ("0", "1"):
