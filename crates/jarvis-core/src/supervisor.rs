@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod workspace;
+mod review_lab;
 
 /// Teams to start again when the new build opens.
 const RELAUNCH_KEY: &str = "relaunch_after_update";
@@ -128,6 +129,7 @@ struct Inner {
     handover_at: Option<Instant>,
     capability_at: Option<Instant>,
     capability_busy: bool,
+    lab_busy: bool,
     /// Account switches in a row per member after limit errors (reset on success).
     rotations: HashMap<String, usize>,
     /// Consecutive retries per member after an unsupported-model error (reset on success).
@@ -2135,6 +2137,9 @@ impl Supervisor {
             let members = s.members(&team_id)?;
             if let Err(e) = crate::monitor::release_inactive_checkout(&s, &team, now_ms(), |id| self.is_running(id)) {
                 eprintln!("Kunde inte kontrollera uppgiftslås: {e:#}");
+            }
+            if let Err(e) = self.dispatch_review_lab(&s, &team) {
+                eprintln!("Review request {team_id}: {e:#}");
             }
             if let Err(e) = self.dispatch_night_if_idle(&s, &team_id) {
                 eprintln!("Nattuppdrag kunde inte köas för {team_id}: {e:#}");

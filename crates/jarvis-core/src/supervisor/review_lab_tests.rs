@@ -233,8 +233,46 @@ fn moving_or_removing_a_project_retires_test_permissions_and_pending_work() {
             s.update_team(&t).unwrap();
             s.update_team(&fx.team).unwrap();
         }
-        assert!(s.get_meta(&trust).is_none(), "permission survived a project change");
+        assert!(
+            s.get_meta(&trust).is_none(),
+            "permission survived a project change"
+        );
         assert!(s.get_meta(&queued).is_none());
         assert_eq!(s.get_meta(other).as_deref(), Some("keep"));
     }
+}
+
+#[test]
+fn queued_tests_withdraw_an_earlier_manual_result_before_the_worker_starts() {
+    let mut fx = ReviewLab::new("#[test] fn check() {}");
+    let path = fx.dir.path();
+    let snapshot = path.join("manual");
+    crate::archive::snapshot_source(&path.join("project"), &snapshot).unwrap();
+    crate::review_proof::verify_rust(&fx.store, &fx.team.id, &snapshot, &path.join("run")).unwrap();
+    fx.store
+        .add_comment(&fx.tasks[0].id, "reviewer", "TEST PASS: original cargo run")
+        .unwrap();
+    assert_eq!(fx.request(1)["isError"], false);
+    assert!(
+        fx.approve().is_err(),
+        "previous manual pass survived a new queued test"
+    );
+}
+
+#[test]
+fn a_previous_attempt_cannot_start_again_after_a_restart() {
+    let mut fx = ReviewLab::new("#[test] fn check() {}");
+    assert_eq!(fx.request(1)["isError"], false);
+    let queued = fx
+        .store
+        .get_meta(&format!("lab:queued:{}", fx.team.id))
+        .unwrap();
+    fx.store
+        .set_meta(&format!("lab:last:{}", fx.tasks[0].id), &queued)
+        .unwrap();
+    fx.tick_and_wait();
+    assert!(!fx.queued());
+    assert!(fx.lab_comments(0).is_empty());
+    assert_eq!(fx.store.pending_inbox(&fx.reviewer.id).unwrap().len(), 1);
+    assert!(fx.approve().is_err());
 }

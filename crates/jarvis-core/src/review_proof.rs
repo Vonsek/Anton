@@ -82,6 +82,16 @@ pub mod automatic;
 mod revision;
 
 pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result<PathBuf> {
+    verify_scoped(s, team, snapshot, run, None)
+}
+
+fn verify_scoped(
+    s: &Store,
+    team: &str,
+    snapshot: &Path,
+    run: &Path,
+    scope: Option<(&automatic::Job, &Path)>,
+) -> Result<PathBuf> {
     let source = PathBuf::from(s.team(team)?.project_path);
     let report = archive::verify_archive(snapshot)?;
     ensure!(report.ok, "Testkopian är ändrad");
@@ -94,7 +104,14 @@ pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result
         // result from an earlier attempt may not approve the current round.
         let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
         let managed = crate::adaptive::managed(&s.lead(team)?.prompt);
-        for task in s.tasks(team)? {
+        let tasks = if let Some((job, _)) = scope {
+            job.ensure_current(s, team)?;
+            ensure!(digest == job.digest, "Source changed after the test was requested.");
+            vec![s.task(&job.task)?]
+        } else {
+            s.tasks(team)?
+        };
+        for task in tasks {
             if task.status != TaskStatus::Review {
                 continue;
             }
@@ -109,6 +126,7 @@ pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result
         tx.commit()?;
     }
     if pending.is_empty() {
+        ensure!(scope.is_none(), "This review changed before testing.");
         return lab::verify(snapshot, run, lab::Check::Rust);
     }
     ensure!(
@@ -118,10 +136,17 @@ pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result
     let revision = revision::Revision::clean(&source, entries)?;
     ensure!(!run.try_exists()?, "Välj en ny mapp för testresultatet.");
     let result = lab::verify(snapshot, run, lab::Check::Rust);
-    let log = run.join("test.log");
-    if result.is_err() && !log.is_file() {
+    let run_log = run.join("test.log");
+    if result.is_err() && !run_log.is_file() {
         return result;
     }
+    let log = if let Some((job, durable)) = scope {
+        job.ensure_current(s, team)?;
+        std::fs::copy(&run_log, durable)?;
+        durable.to_owned()
+    } else {
+        run_log
+    };
     ensure!(
         archive::source_digest(&source)? == digest
             && archive::source_digest(&run.join("project"))? == digest
@@ -133,6 +158,9 @@ pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result
         Path::new(&s.team(team)?.project_path) == source,
         "Projektmappen har ändrats"
     );
+    if let Some((job, _)) = scope {
+        job.ensure_current(s, team)?;
+    }
     for (before, round) in pending {
         let task = s.task(&before.id)?;
         let current: bool = tx.query_row(
@@ -146,6 +174,7 @@ pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result
             || task.updated_at != before.updated_at
             || marker(s, &task.id)? != round
         {
+            ensure!(scope.is_none(), "This review changed during testing.");
             continue;
         }
         if let Some(rev) = &revision {
@@ -167,7 +196,7 @@ pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result
         )?;
     }
     tx.commit()?;
-    result
+    result.map(|_| log)
 }
 
 #[cfg(test)]

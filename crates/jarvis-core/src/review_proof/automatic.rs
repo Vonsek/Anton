@@ -196,9 +196,113 @@ pub(crate) fn request(s: &Store, caller: &Member, args: &Value) -> Result<String
     } else if value(s, &job.last_key())?.as_deref() == Some(raw.as_str()) {
         "This revision was already requested. Check the lab result or begin a new review."
     } else {
+        // Approval must wait for the newly requested evidence even while
+        // the worker is waiting for resources.
+        super::retire_results(s, &task)?;
+        s.set_meta(&super::key(&task.id), "pending")?;
         s.set_meta(&queue_key(team), &raw)?;
         "Tests queued. Wait for a separate result and inspect the diff before approving."
     };
     tx.commit()?;
     Ok(reply.into())
+}
+
+impl Job {
+    pub(super) fn ensure_current(&self, s: &Store, team: &str) -> Result<()> {
+        self.validate(s, team)?;
+        ensure!(
+            queued(s, team)?.as_ref() == Some(self),
+            "Test request withdrawn."
+        );
+        Ok(())
+    }
+
+    fn execute(&self, s: &Store, team: &str, root: &Path, log: &Path) -> Result<PathBuf> {
+        {
+            // Reserve before doing any work. A restart may report an interrupted
+            // attempt, but cannot repeat a command just because the queue survived.
+            let tx = Transaction::new_unchecked(s.conn(), TransactionBehavior::Immediate)?;
+            self.ensure_current(s, team)?;
+            let raw = serde_json::to_string(self)?;
+            ensure!(
+                value(s, &self.last_key())?.as_deref() != Some(raw.as_str()),
+                "Previous test interrupted. Start a new review."
+            );
+            s.set_meta(&self.last_key(), &raw)?;
+            tx.commit()?;
+        }
+        let source = cargo_source(Path::new(&s.team(team)?.project_path))?;
+        ensure!(source == grant(s, team)?.source, "Project folder changed.");
+        std::fs::create_dir_all(root)?;
+        let temp = tempfile::tempdir_in(root)?;
+        let snapshot = temp.path().join("archive");
+        let copy = archive::snapshot_source(&source, &snapshot)?;
+        ensure!(
+            copy.verified && copy.files > 0,
+            "Could not verify the source copy."
+        );
+        super::verify_scoped(
+            s,
+            team,
+            &snapshot,
+            &temp.path().join("run"),
+            Some((self, log)),
+        )
+    }
+
+    pub(crate) fn run(&self, s: &Store, team: &str, home: &Path) -> Result<()> {
+        let root = home.join("lab").join(archive::sha256_hex(team.as_bytes()));
+        let log = root.join(format!("auto-{}.log", new_id()));
+        let result = self.execute(s, team, &root, &log);
+        let hint = if log.is_file() {
+            format!(" · {}", log.display())
+        } else {
+            String::new()
+        };
+        let tx = Transaction::new_unchecked(s.conn(), TransactionBehavior::Immediate)?;
+        if queued(s, team)?.as_ref() != Some(self) {
+            return Ok(());
+        }
+        s.conn()
+            .execute("DELETE FROM meta WHERE key=?1", [queue_key(team)])?;
+        // Never send an old result to a replacement reviewer or into the personal chat.
+        if let Err(e) = self.validate(s, team) {
+            s.set_meta(
+                &format!("lab_result:{team}"),
+                &format!("Kontrollen avbröts · {e}"),
+            )?;
+        } else {
+            let number = s.task(&self.task)?.number;
+            let (summary, action) = match result {
+                Ok(_) => ("Tester godkända".to_string(),
+                    "Cargo passed. Inspect the diff independently before reporting TEST PASS or requesting changes."),
+                Err(e) => {
+                    let why = if log.is_file() { "Se testloggen".into() } else { e.to_string() };
+                    (format!("Kontrollen misslyckades · {why}"),
+                     "No approval. Inspect the failure, request corrections or begin a fresh review.")
+                }
+            };
+            s.set_meta(
+                &format!("lab_result:{team}"),
+                &format!("#{number} · {summary}{hint}"),
+            )?;
+            let id = new_id();
+            s.conn().execute(
+                "INSERT INTO messages(id,team_id,sender,recipient,text,created_at)
+                 VALUES(?1,?2,'[lab]','reviewer',?3,?4)",
+                params![
+                    id,
+                    team,
+                    format!("Review #{number} · {summary}{hint}. {action}"),
+                    crate::model::now_ms()
+                ],
+            )?;
+            s.conn().execute(
+                "INSERT INTO inbox(message_id,member_id,delivered_at) VALUES(?1,?2,NULL)",
+                params![id, self.reviewer],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
