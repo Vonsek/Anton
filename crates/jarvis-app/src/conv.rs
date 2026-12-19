@@ -160,12 +160,56 @@ fn select_message(ui: &mut egui::Ui, key: &str, m: &Message, name: &str, words: 
     }
 }
 
+const PAGE: usize = 32;
+const ARRIVAL_SECONDS: f64 = 0.38;
+
+#[derive(Clone, Default)]
+struct Arrivals {
+    tail: Option<String>,
+    active: std::collections::HashMap<String, f64>,
+}
+
+impl Arrivals {
+    // All animation times belong to the conversation. Older history and
+    // expired messages should never occupy a permanent slot in egui.
+    fn progress(&mut self, messages: &[&Message], now: f64, still: bool) -> Vec<f32> {
+        let Some(last) = messages.last() else { return Vec::new() };
+        let recent = &messages[messages.len().saturating_sub(PAGE)..];
+        if still {
+            self.active.clear();
+        } else {
+            self.active.retain(|_, start| now - *start < ARRIVAL_SECONDS);
+        }
+        if self.tail.as_ref() != Some(&last.id) {
+            if !still {
+                let first = self.tail.as_ref()
+                    .and_then(|id| messages.iter().rposition(|msg| msg.id == *id))
+                    .map_or(messages.len() - 1, |i| i + 1);
+                for (i, msg) in messages[first..].iter().enumerate().rev().take(PAGE) {
+                    self.active.insert(msg.id.clone(), now + i.min(3) as f64 * 0.045);
+                }
+                if self.active.len() > PAGE {
+                    self.active.retain(|id, _| recent.iter().any(|m| &m.id == id));
+                }
+            }
+            self.tail = Some(last.id.clone());
+        }
+        if self.active.is_empty() {
+            return Vec::new();
+        }
+        recent.iter().map(|m| {
+            self.active.get(&m.id).map_or(1., |start| {
+                motion::ease_out(((now - start) / ARRIVAL_SECONDS).clamp(0., 1.) as f32)
+            })
+        }).collect()
+    }
+}
+
 /// The transcript: one block per message, a day rail where the day changes.
 /// `lead_name` is what the lead is called here ("Anton" on the home page).
 /// Return true only if the end of the latest reply to the owner is in view.
 pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, composer_key: &str, words: Words) -> bool {
     // Lay out a bounded window even when a long conversation updates many times a second.
-    const PAGE: usize = 32;
     let Some(last) = msgs.last() else { return false };
     let key = ui.scope_id().with(("history", &last.team_id, lead_name));
     let mut count = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(PAGE);
@@ -177,29 +221,19 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
     let mut last_day = String::new();
     // Only animate arrivals in this conversation. Loading older history never replays it.
     let now = ui.input(|i| i.time);
-    let tail = key.with("tail");
-    let previous = ui.data(|d| d.get_temp::<String>(tail));
-    if previous.as_deref() != Some(&last.id) {
-        let start = previous.as_ref().and_then(|id| msgs.iter().position(|m| m.id == *id))
-            .map_or_else(|| msgs.len().saturating_sub(1), |i| i+1);
-        ui.data_mut(|d| {
-            d.insert_temp(tail,last.id.clone());
-            for (i,m) in msgs[start..].iter().enumerate() {
-                d.insert_temp(key.with(&m.id), now + i.min(3) as f64 * 0.045);
-            }
-        });
-    }
+    let reduced = motion::reduced();
+    let progress = ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<Arrivals>(key.with("arrivals")).progress(msgs, now, reduced)
+    });
+    let static_rows = msgs.len() - progress.len();
     let mut reply_visible = false;
-    for m in msgs {
+    for (index, m) in msgs.iter().enumerate() {
         let (day, _) = theme::day_rail(m.created_at);
         if day != last_day {
             day_rail(ui, m.created_at);
             last_day = day;
         }
-        let start = ui.data(|d| d.get_temp::<f64>(key.with(&m.id)));
-        let t = if motion::reduced() { 1. } else {
-            start.map_or(1.,|s| motion::ease_out(((now-s) as f32 / 0.38).clamp(0.,1.)))
-        };
+        let t = if index < static_rows { 1. } else { progress[index - static_rows] };
         let offset = vec2(0., 22. * (1. - t));
         motion::shifted(ui, t, offset, |ui| message(ui, m, lead_name, composer_key, words));
         if m.to == USER && m.from != USER {
@@ -583,5 +617,31 @@ mod tests {
         );
         assert_eq!(humanize_answer("Skicka filen till K:\\Jarvis\\data eller se https://datorn/x/y"), "Skicka filen till K:\\Jarvis\\data eller se https://datorn/x/y", "file and web paths are untouched");
         assert_eq!(humanize_answer("klart (demoatlas/tester), nästa."), "klart (tester i demoatlas), nästa.");
+    }
+}
+
+#[cfg(test)]
+mod arrival_tests {
+    use super::*;
+
+    #[test]
+    fn arrival_progress_preserves_stagger_without_replaying_loaded_history() {
+        let rows: Vec<_> = (0..100).map(|id| Message {
+            id: id.to_string(), team_id: "one".into(), from: "Anton".into(), to: USER.into(),
+            created_at: id, text: "test".into(),
+        }).collect();
+        let refs = rows.iter().collect::<Vec<_>>();
+        let mut arrivals = Arrivals::default();
+        assert_eq!(arrivals.progress(&refs[1..3], 0., false), [1., 0.]);
+        assert!(arrivals.progress(&refs[..3], 0.5, false).is_empty());
+        assert_eq!(arrivals.progress(&refs[..5], 0.6, false), [1., 1., 1., 0., 0.]);
+        let at = arrivals.progress(&refs[..5], 0.62, false);
+        assert!(at[3] > 0. && at[3] < 1.);
+        assert_eq!(at[4], 0.);
+        assert_eq!(arrivals.progress(&refs, 0.7, false).len(), PAGE);
+        assert!(arrivals.active.len() <= PAGE);
+        assert!(arrivals.progress(&refs, 0.8, true).is_empty());
+        assert!(arrivals.progress(&refs, 0.81, false).is_empty());
+        assert!(arrivals.active.is_empty());
     }
 }

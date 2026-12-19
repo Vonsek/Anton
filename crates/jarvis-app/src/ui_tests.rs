@@ -566,6 +566,45 @@ fn desktop_welcome_and_chat_follow_the_saved_language() {
 }
 
 #[test]
+fn message_animation_memory_stays_bounded_as_the_window_advances() {
+    fn show(ui: &mut egui::Ui, rows: &mut Vec<Message>) {
+        let visible = rows.iter().collect::<Vec<_>>();
+        crate::conv::transcript(ui, &visible, "Anton", "home", crate::language::Words::new("en"));
+    }
+    let row = |index: i64| Message {
+        id: format!("arrival-{index}"),
+        team_id: jarvis_core::assistant::ID.into(),
+        from: USER.into(),
+        to: "Anton".into(),
+        text: format!("Fixture {index}"),
+        created_at: 1700000000000 + index,
+    };
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1024.0, 800.0))
+        .with_context_setup(crate::theme::install)
+        .build_ui_state(show, (0..32).map(row).collect());
+    h.run_steps(45);
+    let initial = h.ctx.data(|d| d.len());
+    let mut times = Vec::new();
+    for index in 32..544 {
+        let rows = h.state_mut();
+        rows.remove(0);
+        rows.push(row(index));
+        let start = std::time::Instant::now();
+        h.step();
+        times.push(start.elapsed().as_micros());
+    }
+    h.run_steps(45);
+    let retained = h.ctx.data(|d| d.len());
+    times.sort_unstable();
+    eprintln!(
+        "512 incoming messages, UI entries {initial} to {retained}, step μs p50 {} p95 {}",
+        times[255], times[486]
+    );
+    assert!(retained <= initial + 32, "expired arrival animations must not keep accumulating");
+}
+
+#[test]
 fn welcome_keeps_the_chat_reachable_in_a_small_window() {
     let env = seed();
     let ctx = egui::Context::default();
