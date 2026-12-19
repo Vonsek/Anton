@@ -97,6 +97,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
         let y = ui.cursor().top();
         p.hline(ui.max_rect().x_range(), y, Stroke::new(1.0, pal().rule));
 
+        let words = crate::language::Words::new(&app.prefs.ui_language);
         let history = crate::conv::history_page(app, ui, &id);
         let list_h = (ui.available_height() - crate::conv::reserved(ui, &key)).max(80.0);
         let msgs: Vec<&Message> = history.as_ref().unwrap_or(&tv.messages).iter().filter(|m| show_in_chat(m, &conv, lead)).collect();
@@ -121,7 +122,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
                     ui.add_space(S1);
                     ui.label(RichText::new(hint).size(14.0).color(pal().ink2));
                 }
-                reply_visible = crate::conv::transcript(ui, &msgs, "Lead", &key);
+                reply_visible = crate::conv::transcript(ui, &msgs, "Lead", &key, words);
                 if let Some(label) = thinking_label(tv, &conv).filter(|_| history.is_none()) {
                     ui.add_space(S2);
                     ui.horizontal(|ui| crate::fx::thinking(ui, pal().ink2, &label));
@@ -141,7 +142,7 @@ pub fn chat(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView)
             }
             let voice = app.prefs.voice_input;
             let mut draft = std::mem::take(&mut app.ui_for(&id).draft);
-            if let Some(sent) = crate::conv::composer(app, ui, &key, &mut draft, "Skriv till leaden…", Some("Till: Lead"), voice, Some(id.as_str())) {
+            if let Some(sent) = crate::conv::composer(app, ui, &key, &mut draft, words.text("Write a message"), Some(words.text("Lead")), voice, Some(id.as_str())) {
                 if app.send_with_files(&id, lead, &sent.text, &sent.files) {
                     app.reading.latest();
                     crate::conv::clear(app, ui, &key, &mut draft);

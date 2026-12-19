@@ -2,6 +2,7 @@
 //! Used for the talk with Anton on the home page and for each team's conversation.
 
 use crate::app::JarvisApp;
+use crate::language::Words;
 use crate::motion;
 use crate::theme::{self, *};
 use egui::{vec2, CornerRadius, Margin, RichText, Sense, Stroke};
@@ -127,9 +128,9 @@ struct Selection {
     saved: Option<String>,
 }
 
-fn select_message(ui: &mut egui::Ui, key: &str, m: &Message, name: &str) {
+fn select_message(ui: &mut egui::Ui, key: &str, m: &Message, name: &str, words: Words) {
     let edit = m.from == USER;
-    let label = if edit { "Redigera" } else { "Svara" };
+    let label = if edit { words.text("Edit") } else { words.text("Reply") };
     let button = egui::Button::new(RichText::new(label).size(12.).color(pal().ink2)).frame(false);
     if ui.add(button).clicked() {
         let id = egui::Id::unique(("composer",key)).with("selection");
@@ -146,13 +147,13 @@ fn select_message(ui: &mut egui::Ui, key: &str, m: &Message, name: &str) {
 /// The transcript: one block per message, a day rail where the day changes.
 /// `lead_name` is what the lead is called here ("Anton" on the home page).
 /// Return true only if the end of the latest reply to the owner is in view.
-pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, composer_key: &str) -> bool {
+pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, composer_key: &str, words: Words) -> bool {
     // Lay out a bounded window even when a long conversation updates many times a second.
     const PAGE: usize = 32;
     let Some(last) = msgs.last() else { return false };
     let key = ui.scope_id().with(("history", &last.team_id, lead_name));
     let mut count = ui.data(|d| d.get_temp::<usize>(key)).unwrap_or(PAGE);
-    if msgs.len() > count && ui.add(ghost("Visa tidigare meddelanden")).clicked() {
+    if msgs.len() > count && ui.add(ghost(words.text("Show earlier messages"))).clicked() {
         count += PAGE;
         ui.data_mut(|d| d.insert_temp(key, count));
     }
@@ -184,7 +185,7 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
             start.map_or(1.,|s| motion::ease_out(((now-s) as f32 / 0.38).clamp(0.,1.)))
         };
         let offset = vec2(0., 22. * (1. - t));
-        motion::shifted(ui, t, offset, |ui| message(ui, m, lead_name, composer_key));
+        motion::shifted(ui, t, offset, |ui| message(ui, m, lead_name, composer_key, words));
         if m.to == USER && m.from != USER {
             let end = ui.min_rect().bottom() + offset.y;
             let clip = ui.clip_rect();
@@ -194,7 +195,7 @@ pub fn transcript(ui: &mut egui::Ui, msgs: &[&Message], lead_name: &str, compose
     reply_visible
 }
 
-fn message(ui: &mut egui::Ui, m: &Message, lead_name: &str, key: &str) {
+fn message(ui: &mut egui::Ui, m: &Message, lead_name: &str, key: &str, words: Words) {
     let mine = m.from == USER;
     // Approved Discord suggestions and owner-related messages in Anton's direct chat are
     // shown in the normal reading style, not as dim internal agent chatter.
@@ -217,7 +218,7 @@ fn message(ui: &mut egui::Ui, m: &Message, lead_name: &str, key: &str) {
                 let meta = [theme::ago(m.created_at), to].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                     ui.label(RichText::new(meta).size(12.0).color(pal().ink3));
-                    select_message(ui,key,m,"Du");
+                    select_message(ui,key,m,words.text("You"),words);
                 });
             });
         });
@@ -241,7 +242,7 @@ fn message(ui: &mut egui::Ui, m: &Message, lead_name: &str, key: &str) {
             ui.label(RichText::new(to).size(12.0).color(pal().ink3));
         }
         ui.label(RichText::new(theme::ago(m.created_at)).size(12.0).color(pal().ink3));
-        select_message(ui,key,m,&who);
+        select_message(ui,key,m,&who,words);
     });
     let (font, color) = if internal { (egui::FontId::proportional(14.0), pal().ink2) } else { (reading_font(20.0), pal().ink) };
     let body = if instant { humanize_answer(quick.unwrap_or(&m.text)) } else { m.text.clone() };
@@ -315,6 +316,7 @@ pub fn composer(
     voice: bool,
     voice_team: Option<&str>,
 ) -> Option<Sent> {
+    let words = Words::new(&app.prefs.ui_language);
     let field_id = egui::Id::unique(("composer", key));
     let id = field_id.with("selection");
     let mut selection = ui.data(|d| d.get_temp::<Selection>(id));
@@ -328,10 +330,10 @@ pub fn composer(
             focus(ui.ctx(),key);
         }
         let cancel = ui.horizontal(|ui| {
-            let cancel = ui.add(ghost("Avbryt")).clicked();
+            let cancel = ui.add(ghost(words.text("Cancel"))).clicked();
             let caption = if sel.saved.is_some() {
-                "Redigerar historiken · Tidigare arbete körs inte om".to_owned()
-            } else { format!("Svarar på {}",sel.quote) };
+                words.text("Editing only changes the history").to_owned()
+            } else { format!("{} · {}",words.text("Reply"),sel.quote) };
             ui.add(egui::Label::new(RichText::new(caption).size(14.).color(pal().ink2)).truncate());
             cancel
         }).inner;
@@ -362,7 +364,7 @@ pub fn composer(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             if hovering_file {
-                ui.label(RichText::new("Släpp filen här så följer den med meddelandet").size(14.0).color(pal().blue));
+                ui.label(RichText::new(words.text("Drop the file here")).size(14.0).color(pal().blue));
             }
             // Attached files as small chips, each with a way to take it back.
             if !files.is_empty() {
@@ -375,7 +377,7 @@ pub fn composer(
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 ui.label(RichText::new(format!("\u{E39A} {name}")).size(12.0).color(pal().ink)).on_hover_text(f.display().to_string());
-                                if ui.add(egui::Button::new(RichText::new("\u{E4F6}").size(12.0).color(pal().ink2)).frame(false)).on_hover_text("Ta bort bilagan").clicked() {
+                                if ui.add(egui::Button::new(RichText::new("\u{E4F6}").size(12.0).color(pal().ink2)).frame(false)).on_hover_text(words.text("Remove attachment")).clicked() {
                                     remove = Some(i);
                                 }
                             });
@@ -398,8 +400,8 @@ pub fn composer(
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if !editing && icon_button(ui, "\u{E39A}", "Bifoga fil").clicked() {
-                    if let Some(picked) = rfd::FileDialog::new().set_title("Bifoga filer").pick_files() {
+                if !editing && icon_button(ui, "\u{E39A}", words.text("Attach file")).clicked() {
+                    if let Some(picked) = rfd::FileDialog::new().set_title(words.text("Attach file")).pick_files() {
                         jarvis_core::uploads::push_unique(app.attachments.entry(key.to_string()).or_default(), picked);
                     }
                 }
@@ -412,10 +414,10 @@ pub fn composer(
                     .align(egui::Align2::LEFT_CENTER)
                     .desired_width((ui.available_width()-tail).max(64.0))
                     .frame(egui::Frame::NONE))
-                    .on_hover_text("Enter skickar · Shift+Enter ny rad");
+                    .on_hover_text(words.text("Enter to send · Shift+Enter for a new line"));
                 crate::text_menu::attach(field, draft);
                 if editing {
-                    send |= ui.add_enabled(!draft.trim().is_empty(), egui::Button::new("Spara ändring")).clicked();
+                    send |= ui.add_enabled(!draft.trim().is_empty(), egui::Button::new(words.text("Save changes"))).clicked();
                     return;
                 }
                 if voice { mic_button(app,ui,voice_team); }
@@ -431,12 +433,12 @@ pub fn composer(
                         ui.visuals_mut().disabled_alpha = 0.88;
                         ui.add_enabled(can, button)
                     }).inner;
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, "Skicka \u{E396}"));
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, format!("{} \u{E396}",words.text("Send"))));
                     let center = response.rect.center();
                     let lift = motion::hover(ui.ctx(), response.id, response.hovered() && can);
                     let ink = pal().on_accent;
                     ui.painter().arrow(center + vec2(0.0, 7.0 - lift), vec2(0.0, -14.0), Stroke::new(2.0, ink));
-                    if response.on_hover_text("Skicka").on_disabled_hover_text("Skriv något först").clicked() {
+                    if response.on_hover_text(words.text("Send")).on_disabled_hover_text(words.text("Type a message or attach a file")).clicked() {
                         send = true;
                     }
 

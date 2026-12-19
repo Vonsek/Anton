@@ -131,18 +131,19 @@ fn date_line(now: &chrono::DateTime<chrono::Local>) -> String {
 
 /// The recent threads are the same teams and destinations as the sidebar.
 fn recent(app: &JarvisApp, ui: &mut egui::Ui, width: f32) -> Option<String> {
+    let words = crate::language::Words::new(&app.prefs.ui_language);
     let mut teams: Vec<_> = app.snap.teams.iter().collect();
     teams.sort_by_key(|t| std::cmp::Reverse(t.messages.iter().map(|m| m.created_at).max()));
     if teams.is_empty() { return None; }
     let mut chosen = None;
-    ui.label(RichText::new("Senaste trådar").font(semibold(20.)).color(pal().ink));
+    ui.label(RichText::new(words.text("Recent conversations")).font(semibold(20.)).color(pal().ink));
     ui.separator();
     ui.horizontal(|ui| {
         let w = (width-22.)/3.;
         for team in teams.into_iter().take(3) {
             let name = team.chat_name.as_str();
             let (r,resp) = ui.allocate_exact_size(vec2(w,66.),Sense::click());
-            theme::accessible(ui,&resp,egui::Role::Link,&format!("Öppna tråd {name}"),r,R_MD);
+            theme::accessible(ui,&resp,egui::Role::Link,&format!("{} {name}", words.text("Open conversation")),r,R_MD);
             let tint = theme::name_color(name);
             let h = crate::motion::hover(ui.ctx(),resp.id,resp.hovered());
             let p = ui.painter();
@@ -219,6 +220,8 @@ pub fn today(app: &JarvisApp) -> Vec<(egui::Color32, String)> {
 
 pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
     let Some(st) = &app.welcome else { return };
+    let words = crate::language::Words::new(&app.prefs.ui_language);
+    let swedish = app.prefs.ui_language == "sv";
     // With reduced motion everything is simply there.
     let age = if crate::motion::reduced() { 10.0 } else { st.started.elapsed().as_secs_f32() };
     let since = st.since;
@@ -244,17 +247,24 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
     let mut chrome = p.clone();
     chrome.set_opacity(out);
     crate::shell::brand(&chrome,Pos2::new(screen.left()+40.,bar_y));
-    let nav = Rect::from_center_size(Pos2::new(cx,bar_y),vec2(312.,48.));
+    let tabs = [("\u{E2C2}",words.text("Home")),("\u{E172}",words.text("Chat")),("\u{E2F8}",words.text("Conversations"))];
+    let span = tabs.iter().map(|(icon, title)| {
+        chrome.layout_no_wrap(format!("{icon}  {title}"), medium(14.), pal().ink).size().x + 24.
+    }).fold(101_f32, f32::max).min((screen.width()*0.49/3.).max(85.));
+    let nav = Rect::from_center_size(Pos2::new(cx,bar_y),vec2(span*3.+9.,48.));
     chrome.rect_filled(nav,24,pal().cover);
     chrome.rect_stroke(nav,24,egui::Stroke::new(1.,pal().rule),egui::StrokeKind::Inside);
     let mut chat = false;
     let mut threads = false;
-    for (i,(icon,title)) in [("\u{E2C2}","Start"),("\u{E172}","Chatt"),("\u{E2F8}","Trådar")].iter().enumerate() {
-        let r = Rect::from_center_size(nav.center()+vec2(101.*(i as f32-1.),0.),vec2(100.,38.));
+    for (i,(icon,title)) in tabs.iter().enumerate() {
+        let r = Rect::from_center_size(nav.center()+vec2(span*(i as f32-1.),0.),vec2(span-1.,38.));
         let b = ui.interact(r,egui::Id::unique(("start-tab",i)),Sense::click());
         theme::accessible(ui,&b,egui::Role::Button,title,r,R_MD);
         if i==0 || b.hovered() {chrome.rect_filled(r,19,pal().sunken);}
-        chrome.text(r.center(),Align2::CENTER_CENTER,format!("{icon}  {title}"),medium(14.),if i==0 {pal().ink} else {pal().ink2});
+        let label = format!("{icon}  {title}");
+        let measured = chrome.layout_no_wrap(label.clone(),medium(14.),pal().ink);
+        let font = medium(14.*((r.width()-12.)/measured.size().x).min(1.));
+        chrome.text(r.center(),Align2::CENTER_CENTER,label,font,if i==0 {pal().ink} else {pal().ink2});
         if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             chat = i==1;
             threads = i==2;
@@ -264,8 +274,8 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
     chrome.circle_filled(profile.center(),19.,theme::mix(pal().sunken,pal().blue,0.15));
     chrome.text(profile.center(),Align2::CENTER_CENTER,name.chars().next().unwrap_or('A'),semibold(16.),pal().ink);
     let settings = ui.interact(profile,egui::Id::unique("start-settings"),Sense::click());
-    theme::accessible(ui,&settings,egui::Role::Button,"Inställningar",profile,R_LG);
-    if settings.on_hover_text("Inställningar").clicked() || threads {
+    theme::accessible(ui,&settings,egui::Role::Button,words.text("Settings"),profile,R_LG);
+    if settings.on_hover_text(words.text("Settings")).clicked() || threads {
         app.welcome = None;
         app.go(if threads { Route::Home } else { Route::Settings(crate::app::SettingsTab::General) });
         if threads { ui.ctx().memory_mut(|m| m.request_focus(egui::Id::unique("sidebar-search"))); }
@@ -281,7 +291,7 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
     let hit = Rect::from_center_size(center,vec2(art_w*0.74,art_w*0.6));
     let voice = app.prefs.voice_input;
     let orb = ui.interact(hit,egui::Id::unique("start-glod"),Sense::click());
-    let tip = if voice { "Prata med Anton" } else { "Gå till chatten" };
+    let tip = if voice { words.text("Talk to Anton") } else { words.text("Open the main conversation") };
     theme::accessible(ui,&orb,egui::Role::Button,tip,hit,R_LG);
     let hover = crate::motion::hover(ui.ctx(),orb.id,orb.hovered());
     let drift = if crate::motion::reduced() { egui::Vec2::ZERO } else {
@@ -301,13 +311,20 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
             }
         } else { chat = true; }
     }
-    chrome.text(Pos2::new(left,top),Align2::LEFT_TOP,format!("{}  ·  {}",date_line(&now),now.format("%H:%M")),medium(14.),pal().ink2);
-    let greeting = if name.is_empty() { "Välkommen".to_owned() } else {
+    chrome.text(Pos2::new(left,top),Align2::LEFT_TOP,format!("{}  ·  {}",if swedish { date_line(&now) } else { now.format("%Y-%m-%d").to_string() },now.format("%H:%M")),medium(14.),pal().ink2);
+    let greeting = if name.is_empty() { words.text("Welcome").to_owned() } else if !swedish {
+        let salutation = match hour {
+            5..=9 => words.text("Good morning"),
+            10..=17 => words.text("Hello"),
+            _ => words.text("Good evening"),
+        };
+        format!("{salutation},")
+    } else {
         let lead = text.split(',').next().unwrap_or("Hej").trim_end_matches('?');
         let short = match hour {5..=9=>"God morgon",10..=17=>"Hej",_=>"God kväll"};
         format!("{},",if lead.chars().count()>11 { short } else { lead })
     };
-    let display = if name.is_empty() { "till Anton" } else { &name };
+    let display = if name.is_empty() { if swedish { "till Anton" } else { "Anton" } } else { &name };
     for (word,y,font,at) in [(greeting.as_str(),baseline,medium(size),0.03),(display,baseline+size*1.03,theme::display(size*1.23),0.10)] {
         let measured = p.layout_no_wrap(word.into(),font.clone(),pal().ink);
         let mut fit = font;
@@ -331,7 +348,7 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
         if leaving.is_some() { ui.disable(); }
         let mut draft = std::mem::take(&mut app.idea);
         let voice = app.prefs.voice_input;
-        if let Some(message) = crate::conv::composer(app, ui, "home", &mut draft, "Skriv till Anton…", None, voice, None) {
+        if let Some(message) = crate::conv::composer(app, ui, "home", &mut draft, words.text("Write to Anton…"), None, voice, None) {
             if leaving.is_none() && app.build_idea_with_files(&message.text, &message.files) {
                 crate::conv::clear(app, ui, "home", &mut draft);
                 sent = true;
@@ -341,28 +358,30 @@ pub fn welcome(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
     });
     let btn = Rect::from_center_size(Pos2::new(center_x, composer.response.rect.bottom() + 28.0), vec2(178.0, 36.0));
     let bresp = ui.interact(btn, egui::Id::unique("welcome-continue"), Sense::click());
-    theme::accessible(ui, &bresp, egui::Role::Button, "Öppna Anton", btn, theme::R_MD);
+    theme::accessible(ui, &bresp, egui::Role::Button, words.text("Open Anton"), btn, theme::R_MD);
     let h = crate::motion::hover(ui.ctx(), bresp.id, bresp.hovered());
     p.rect_filled(btn, CornerRadius::same(18), theme::alpha(pal().sunken, h * out));
-    p.text(btn.center(), Align2::CENTER_CENTER, "Öppna Anton  \u{E06C}", medium(14.0), theme::alpha(pal().accent_ink, fade(0.36, 0.32)));
+    p.text(btn.center(), Align2::CENTER_CENTER, format!("{}  \u{E06C}",words.text("Open Anton")), medium(14.0), theme::alpha(pal().accent_ink, fade(0.36, 0.32)));
 
     // Two cards under Start, side by side: a TL;DR of what happened since last time,
     // and what the Anton team built (patch notes) if you have not seen it yet.
     let notes = app.release.notes.as_ref()
         .filter(|(_, ms)| app.snap.patch_seen.is_none_or(|seen| *ms > seen));
     let notes_at = notes.as_ref().map(|(_, ms)| *ms);
+    let day_title = format!("\u{E472}  {}", words.text("Today"));
+    let news_title = format!("\u{E6A2}  {}", words.text("What's new"));
     let mut cards: Vec<(&str, egui::Color32, Vec<(egui::Color32, String)>)> = vec![];
     if let Some(since_ms) = since {
-        cards.push(("Sedan sist", pal().accent_ink, tldr(app, since_ms)));
+        cards.push((words.text("Since last time"), pal().accent_ink, tldr(app, since_ms)));
     }
     if app.prefs.morning_brief {
         let today = today(app);
         if !today.is_empty() {
-            cards.push(("\u{E472}  Idag", pal().ochre, today));
+            cards.push((&day_title, pal().ochre, today));
         }
     }
     if let Some((lines, _)) = &notes {
-        cards.push(("\u{E6A2}  Nytt i Anton", pal().blue, lines.iter().take(4).map(|l| (pal().blue, l.clone())).collect()));
+        cards.push((&news_title, pal().blue, lines.iter().take(4).map(|l| (pal().blue, l.clone())).collect()));
     }
     // The brief is read aloud once, when the cards have appeared.
     if app.prefs.speak_brief && age > 2.0 && out >= 1.0 {

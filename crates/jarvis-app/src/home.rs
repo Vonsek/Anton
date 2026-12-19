@@ -155,6 +155,7 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
                 }
             }
         }
+        let words = crate::language::Words::new(&app.prefs.ui_language);
         let history = crate::conv::history_page(app, ui, jarvis_core::assistant::ID);
         let list_h = (ui.available_height() - crate::conv::reserved(ui, "home")).max(80.0);
         let msgs: Vec<&Message> = if let Some(page) = &history {
@@ -178,11 +179,11 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
                 if msgs.is_empty() {
                     empty(app, ui);
                 } else {
-                    reply_visible = crate::conv::transcript(ui, &msgs, "Anton", "home");
+                    reply_visible = crate::conv::transcript(ui, &msgs, "Anton", "home", words);
                 }
                 if history.is_none() && tv.as_ref().is_some_and(|t| t.lead_busy()) {
                     ui.add_space(S2);
-                    ui.horizontal(|ui| crate::fx::thinking(ui, pal().ink2, "Anton tänker…"));
+                    ui.horizontal(|ui| crate::fx::thinking(ui, pal().ink2, words.text("Thinking…")));
                 }
                 ui.add_space(S3);
             });
@@ -193,7 +194,7 @@ fn conversation(app: &mut JarvisApp, ui: &mut egui::Ui, jarvis: Option<&str>, na
             ui.add_space(S2);
             let mut draft = std::mem::take(&mut app.idea);
             let voice = app.prefs.voice_input;
-            if let Some(sent) = crate::conv::composer(app, ui, "home", &mut draft, "Skriv till Anton: en idé, en fråga eller något som ska göras…", None, voice, None) {
+            if let Some(sent) = crate::conv::composer(app, ui, "home", &mut draft, words.text("Write to Anton…"), None, voice, None) {
                 if app.build_idea_with_files(&sent.text, &sent.files) {
                     crate::conv::clear(app, ui, "home", &mut draft);
                 }

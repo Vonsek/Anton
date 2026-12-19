@@ -148,7 +148,7 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
                     continue;
                 }
                 if m.text.to_lowercase().contains(&q) {
-                    let who = crate::conv::speaker(m, lead_label);
+                    let who = if m.from == jarvis_core::model::USER { words.text("You").to_owned() } else { crate::conv::speaker(m, lead_label) };
                     let snippet = jarvis_core::supervisor::one_line(&m.text, 72);
                     hits.push((m.created_at, target.clone(), label.clone(), who, snippet, m.id.clone()));
                 }
@@ -178,14 +178,14 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
         }
         if q.is_empty() {
             ui.add_space(S1);
-            if quiet_row(ui, false, "\u{E3D4}", "Nytt team").clicked() {
+            if quiet_row(ui, false, "\u{E3D4}", words.text("New team")).clicked() {
                 crate::dialogs::open_new_team(app);
             }
         } else {
             let no_hits = hits.is_empty();
             if !no_hits {
                 ui.add_space(S2);
-                ui.label(RichText::new(format!("Meddelanden ({})", hits.len())).font(medium(12.0)).color(c.cover_dim));
+                ui.label(RichText::new(format!("{} ({})", words.text("Messages"), hits.len())).font(medium(12.0)).color(c.cover_dim));
                 ui.add_space(S1);
                 for (at, target, label, who, snippet, message_id) in hits {
                     if search_hit_row(ui, &label, &who, at, &snippet).clicked() {

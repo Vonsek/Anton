@@ -340,6 +340,32 @@ fn desktop_frame_sample() {
 }
 
 #[test]
+fn desktop_welcome_and_chat_follow_the_saved_language() {
+    let env = seed();
+    let mut prefs = jarvis_core::prefs::Prefs::load(&store(&env));
+    prefs.ui_language = "en".into();
+    prefs.save(&store(&env)).unwrap();
+    let mut h = harness(&env);
+    let mut welcome = crate::welcome::WelcomeState::new(None);
+    welcome.started -= std::time::Duration::from_secs(3);
+    h.state_mut().welcome = Some(welcome);
+    h.state_mut().idea = "A draft".into();
+    settle(&mut h);
+    for label in ["Chat", "Conversations", "Open Anton", "Settings", "Attach file", "Send \u{E396}"] {
+        assert!(h.query_by_label(label).is_some(), "untranslated welcome control: {label}");
+    }
+    assert!(h.query_by_label("Bifoga fil").is_none());
+    h.get_by_label("Conversations").click();
+    settle(&mut h);
+    assert_eq!(h.state().route, Route::Home);
+    for label in ["Attach file", "Settings", "Keyboard shortcuts", "Send \u{E396}"] {
+        assert!(h.query_by_label(label).is_some(), "untranslated home control: {label}");
+    }
+    assert_eq!(h.state().idea, "A draft");
+    assert!(h.query_by_label("Bifoga fil").is_none());
+}
+
+#[test]
 fn welcome_keeps_the_chat_reachable_in_a_small_window() {
     let env = seed();
     let ctx = egui::Context::default();
