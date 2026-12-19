@@ -86,26 +86,7 @@ fn create(store: &mut Store, name: &str, roles: &[String]) -> Result<Team> {
     let coding = roles.iter().any(|role| role.to_lowercase().split(|c: char| !c.is_alphanumeric())
         .any(|word| matches!(word, "developer" | "coder" | "programmer" | "utvecklare" | "programmerare" | "kodare")));
     let members = if coding {
-        let template = crate::templates::builtin_templates().into_iter()
-            .find(|t| t.id == "builtin-go-review").ok_or_else(|| anyhow!("Utvecklingsmallen saknas"))?;
-        let mut lead = Member::new(&id, "lead", true);
-        lead.provider = crate::adaptive::default_service(store);
-        let (model,effort) = crate::adaptive::ceiling(lead.provider);
-        lead.model = model.into();
-        lead.effort = effort;
-        lead.prompt = template.lead_prompt;
-        let provider = lead.provider;
-        let mut members = vec![lead];
-        for (i,m) in template.members.iter().enumerate() {
-            let mut agent = m.to_member(&id,i as i64+1).0;
-            if agent.name == "reviewer" {
-                agent.provider = provider;
-                agent.model = model.into();
-                agent.effort = effort;
-            }
-            members.push(agent);
-        }
-        members
+        crate::templates::coding_members(store, &id)?
     } else {
         let mut lead = assistant::new_agent(store, &id, "lead", true)?;
         lead.prompt = "You coordinate this project. Carry out Anton's decisions. Assign work to specialists, verify the outcome and return one concrete result using report_to_anton for requests from @anton.".into();

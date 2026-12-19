@@ -20,6 +20,34 @@ const LEAD: &str = "Plan the work, split it into small tasks with clear acceptan
 
 pub(crate) const NEON_GATE: &str = "[neon-test-gate]";
 
+/// Use the same planner, implementer and independent reviewer in every new coding team.
+pub(crate) fn coding_members(
+    store: &crate::store::Store,
+    id: &str,
+) -> anyhow::Result<Vec<crate::model::Member>> {
+    use crate::model::Member;
+    let template = crate::templates::builtin_templates().into_iter()
+        .find(|t| t.id == "builtin-go-review").ok_or_else(|| anyhow::anyhow!("Utvecklingsmallen saknas"))?;
+    let mut lead = Member::new(id, "lead", true);
+    lead.provider = crate::adaptive::default_service(store);
+    let (model, effort) = crate::adaptive::ceiling(lead.provider);
+    lead.model = model.into();
+    lead.effort = effort;
+    lead.prompt = template.lead_prompt;
+    let provider = lead.provider;
+    let mut members = vec![lead];
+    for (i, m) in template.members.iter().enumerate() {
+        let mut agent = m.to_member(id, i as i64 + 1).0;
+        if agent.name == "reviewer" {
+            agent.provider = provider;
+            agent.model = model.into();
+            agent.effort = effort;
+        }
+        members.push(agent);
+    }
+    Ok(members)
+}
+
 pub fn builtin_templates() -> Vec<Template> {
     vec![
         Template {
