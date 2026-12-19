@@ -806,7 +806,7 @@ fn state(ctx: &Ctx) -> Value {
             }
         }
         let seen = jarvis_core::receipts::Receipt::load(&ctx.store, &t.id).unwrap_or_default();
-        let msgs = ctx.store.messages(&t.id, 60).unwrap_or_default();
+        let msgs = ctx.store.owner_messages(&t.id, None, 60).unwrap_or_default();
         let unread = seen.unread(&msgs);
         if let Some(m) = unread.iter().max_by_key(|m| m.created_at) {
             needs.push(json!({"kind": "reply", "team": t.id, "team_name": t.name, "from": m.from, "detail": one_line(&m.text, 220), "count": unread.len(), "at": m.created_at}));
@@ -818,7 +818,7 @@ fn state(ctx: &Ctx) -> Value {
         }
         let working = tv.working();
         // The chat list shows the last line of the owner's chat with the lead.
-        let last = msgs.iter().filter(|m| m.to == USER || (m.from == USER && (m.to == "lead" || t.id == jarvis_core::assistant::ID))).max_by_key(|m| m.created_at)
+        let last = msgs.last()
             .map(|m| json!({"from": m.from, "text": one_line(&m.text, 120), "at": m.created_at}));
         // The lead is in the middle of a turn: the phone shows "tänker…".
         let lead_busy = tv.lead_busy();
@@ -901,7 +901,7 @@ fn team_detail(ctx: &Ctx, id: &str) -> Option<Value> {
         .collect();
     let messages: Vec<Value> = ctx
         .store
-        .messages(&t.id, 80)
+        .conversation_window(&t.id, 80)
         .unwrap_or_default()
         .iter()
         .map(chat_message)

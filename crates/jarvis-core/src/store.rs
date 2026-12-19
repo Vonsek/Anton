@@ -1733,6 +1733,25 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Keep a full owner window alongside recent team activity. A single
+    /// SQLite statement gives both windows the same cutoff, even during a
+    /// concurrent delivery. UNION de-duplicates overlaps by rowid.
+    pub fn conversation_window(&self, team: &str, limit: usize) -> Result<Vec<Message>> {
+        let mut st = self.conn.prepare(
+            "SELECT id,team_id,sender,recipient,text,created_at FROM messages
+             WHERE rowid IN (
+               SELECT * FROM (SELECT rowid FROM messages WHERE team_id=?1
+                              ORDER BY created_at DESC,rowid DESC LIMIT ?2)
+               UNION
+               SELECT * FROM (SELECT rowid FROM messages WHERE team_id=?1
+                              AND (recipient='user' OR sender IN ('user','discord'))
+                              ORDER BY created_at DESC,rowid DESC LIMIT ?2)
+             ) ORDER BY created_at,rowid",
+        )?;
+        let rows = st.query_map(params![team, i64::try_from(limit)?], message_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// One page of the owner's conversation, including an optional exact search hit.
     /// Filter before limiting so a burst of internal traffic cannot displace the chat.
     pub fn owner_messages(&self, team: &str, until: Option<&str>, limit: usize) -> Result<Vec<Message>> {

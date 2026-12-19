@@ -149,7 +149,7 @@ impl Snapshot {
             let view = TeamView {
                 chat_name: jarvis_core::assistant::chat_name(store, &team).to_owned(),
                 tasks: store.tasks(&team.id)?,
-                messages: store.messages(&team.id, 400)?.into(),
+                messages: store.conversation_window(&team.id, 400)?.into(),
                 seen_user: jarvis_core::receipts::Receipt::load(store, &team.id)?,
                 logs: store.recent_logs(&team.id, 600)?.into(),
                 perms: store.pending_permissions(Some(&team.id))?,
