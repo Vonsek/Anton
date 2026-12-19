@@ -15,6 +15,8 @@ actor FixtureHost: HostTransport {
     var requests: [URLRequest] = []
     private var projectStatus = 200
     func projectResponds(with status: Int) { projectStatus = status }
+    private var echoUpload = false
+    func includeUploadedMessage() { echoUpload = true }
     private var code = 200
     private var unread = 0
     private var precise = true
@@ -39,6 +41,10 @@ actor FixtureHost: HostTransport {
             json = #"{"first_name":"Alex","jarvis_team":"home","supports_read_through":\#(precise),"teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
         case "/api/team":
             if projectStatus != 200 { return (projectStatus, Data()) }
+            if echoUpload {
+                json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"upload1","from":"user","to":"lead","text":"See note\nBifogad fil: uploads/p/note.txt","at":77}]}"#
+                break
+            }
             json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
         case "/api/upload":
             json = #"{"ok":true,"path":"uploads/p/note.txt"}"#
@@ -85,6 +91,26 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(model.online && model.canSend)
         XCTAssertEqual(model.state.failures, 0)
         XCTAssertEqual(model.draft.text, "Keep this draft")
+    }
+
+    @MainActor
+    func testWindowsUploadEchoReplacesTheOptimisticMessage() async throws {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("Fixture".utf8).write(to: file)
+        addTeardownBlock { try FileManager.default.removeItem(at: file) }
+        model.draft.file = file
+        model.draft.text = "See note"
+        await model.send()
+        XCTAssertNil(model.alert)
+        XCTAssertEqual(model.lines.filter(\.isPending).count, 1)
+        await host.includeUploadedMessage()
+        await model.refresh()
+        XCTAssertEqual(model.lines.filter(\.isMine).map(\.messageID), ["upload1"])
+        XCTAssertTrue(model.state.pending[.team("p"), default: []].isEmpty)
     }
 
     @MainActor
