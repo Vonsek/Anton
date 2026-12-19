@@ -540,6 +540,27 @@ mod tests {
     }
 
     #[test]
+    fn neon_policy_flash_badges_accept_only_the_normalized_billing_route() {
+        use crate::supervisor::{route_turn, Budget};
+        for (old, expected, other) in [
+            ("opencode-go/deepseek-v4-pro", crate::adaptive::FLASH, "deepseek/deepseek-flash"),
+            ("deepseek/deepseek-v4-pro", "deepseek/deepseek-flash", crate::adaptive::FLASH),
+        ] {
+            let m = member(Provider::OpenCode, old, Effort::Default);
+            let (_, actual, _) = route_turn(
+                &crate::prefs::Prefs::default(), Budget::Fine, "Product", &m, &[msg("retry")],
+                true, Some(Tier::T4), true, Some(old),
+            ).unwrap();
+            assert_eq!(actual, expected);
+            assert!(used_model_fits(m.provider, old, &actual), "missing actual model: {actual}");
+            assert!(!used_model_fits(m.provider, old, other), "different billing route");
+            assert!(!used_model_fits(m.provider, &actual, old), "stale Pro");
+            assert!(!used_model_fits(m.provider, old, old), "a legacy Pro setting is never executed");
+            assert!(!used_model_fits(Provider::Codex, old, &actual), "wrong service");
+        }
+    }
+
+    #[test]
     fn routes_gemini_models_per_tier_and_never_exceeds_configured() {
         let neon = member(Provider::Antigravity, "gemini-4-neon-high", Effort::High);
         assert_eq!(route(Tier::T0, UsageMode::Balanced, &neon), (Some("gemini-4-hydrogen-low".into()), Effort::Low));
