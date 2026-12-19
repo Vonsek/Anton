@@ -101,7 +101,16 @@ struct Conversation: View {
                     .font(.custom(Typography.headingName, size: 43)).multilineTextAlignment(.center)
                     .minimumScaleFactor(0.7).lineLimit(2).padding(.bottom, 30)
             } else {
-                history.id(model.chat)
+                history.id(model.pageID).id(model.chat)
+                if model.readingHistory {
+                    HStack(spacing: 12) {
+                        if model.hasNewer {
+                            Button(words("Newer messages")) { Task { await model.newer() } }
+                                .disabled(!model.online || model.loadingHistory || model.working)
+                        }
+                        Button(words("Latest message")) { follow = true; model.showLatest() }
+                    }.controlSize(.regular).padding(.bottom, 8)
+                }
             }
             if selected?.leadBusy == true {
                 HStack {
@@ -146,6 +155,13 @@ struct Conversation: View {
         return ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 22) {
+                    if model.hasEarlier {
+                        Button(words(model.loadingHistory ? "Loading…" : "Earlier messages")) {
+                            Task { await model.earlier() }
+                        }
+                        .disabled(!model.online || model.loadingHistory || model.working)
+                        .frame(maxWidth: .infinity)
+                    }
                     ForEach(lines) { line in
                         message(line)
                             .background {
@@ -160,7 +176,7 @@ struct Conversation: View {
                 }.padding(.vertical, 18)
             }
             .overlay(alignment: .bottomTrailing) {
-                if !follow {
+                if !follow && !model.readingHistory {
                     Button { follow = true; reader.scrollTo("end", anchor: .bottom) } label: {
                         Image(systemName: "arrow.down.circle.fill").font(.title)
                     }.buttonStyle(.plain).accessibilityLabel(words("Latest message"))

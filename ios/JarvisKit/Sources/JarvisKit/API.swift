@@ -44,6 +44,10 @@ public struct API: Sendable {
         get("api/team", query: "id=\(Self.encode(id))")
     }
 
+    public func history(team: String, until: String) -> URLRequest {
+        get("api/history", query: "team=\(Self.encode(team))&until=\(Self.encode(until))")
+    }
+
     /// Reuse a delivery ID when retrying the same draft after a lost response.
     /// Two new messages with identical text are still independent requests.
     public func say(
