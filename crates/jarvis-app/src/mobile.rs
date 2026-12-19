@@ -367,6 +367,18 @@ fn handle(ctx: &mut Ctx, mut req: tiny_http::Request) {
                 None => json_reply(req, 404, json!({"error": "Teamet finns inte"})),
             }
         }
+        ("GET", "/api/history") => {
+            let team = query(&url, "team").map(|v| percent_decode(&v)).unwrap_or_default();
+            let until = query(&url, "until").map(|v| percent_decode(&v)).unwrap_or_default();
+            match ctx.store.owner_messages(&team, Some(&until), 60) {
+                Ok(page) if page.is_empty() => json_reply(req, 404, json!({"error": "Message not found"})),
+                Ok(page) => {
+                    let messages: Vec<_> = page.iter().map(chat_message).collect();
+                    json_reply(req, 200, json!({"team": team, "messages": messages}))
+                }
+                Err(_) => json_reply(req, 503, json!({"error": "Message history is unavailable"})),
+            }
+        }
         ("GET", "/api/search") => {
             let q = query(&url, "q").map(|v| percent_decode(&v)).unwrap_or_default();
             json_reply(req, 200, search(ctx, &q))
@@ -829,16 +841,19 @@ fn state(ctx: &Ctx) -> Value {
     feed.truncate(40);
     let jarvis_msgs: Vec<Value> = jarvis_id
         .as_ref()
-        .map(|id| ctx.store.messages(id, 40).unwrap_or_default())
+        .map(|id| ctx.store.owner_messages(id, None, 40).unwrap_or_default())
         .unwrap_or_default()
         .iter()
-        .filter(|m| m.to == USER || m.from == USER || m.from == jarvis_core::assistant::DISCORD)
-        .map(|m| json!({"id": m.id, "from": m.from, "to": m.to, "text": m.text, "at": m.created_at}))
+        .map(chat_message)
         .collect();
     let res = ctx.sup.resource_status();
     // Only the name explicitly saved in Anton. Do not send a Windows account fallback.
     let first_name = ctx.store.get_meta("user_name").map(|n| crate::welcome::first_name(&n));
     json!({"supports_read_through": true, "first_name": first_name, "teams": teams, "needs": needs, "feed": feed, "jarvis": jarvis_msgs, "jarvis_team": jarvis_id, "resources": res, "now": now_ms()})
+}
+
+fn chat_message(m: &Message) -> Value {
+    json!({"id": m.id, "from": m.from, "to": m.to, "text": m.text, "at": m.created_at})
 }
 
 fn search(ctx: &Ctx, raw: &str) -> Value {
@@ -851,13 +866,11 @@ fn search(ctx: &Ctx, raw: &str) -> Value {
         let is_j = team.id == jarvis_core::assistant::ID;
         let target = if is_j { "jarvis".to_string() } else { team.id.clone() };
         let display = jarvis_core::assistant::chat_name(&ctx.store, &team);
-        for m in ctx.store.messages(&team.id, 400).unwrap_or_default() {
-            if !(m.from == USER || m.to == USER || m.to == EVERYONE || m.from == jarvis_core::assistant::DISCORD) {
-                continue;
-            }
+        for m in ctx.store.owner_messages(&team.id, None, 400).unwrap_or_default() {
             if m.text.to_lowercase().contains(&q) {
                 let who = if m.from == USER { "Du" } else if m.from == "lead" { if is_j { "Anton" } else { "Lead" } } else if m.from == jarvis_core::assistant::DISCORD { "Discord" } else { &m.from };
                 hits.push((m.created_at, json!({
+                    "id": m.id,
                     "team": target,
                     "team_name": display,
                     "from": who,
@@ -891,7 +904,7 @@ fn team_detail(ctx: &Ctx, id: &str) -> Option<Value> {
         .messages(&t.id, 80)
         .unwrap_or_default()
         .iter()
-        .map(|m| json!({"id": m.id, "from": m.from, "to": m.to, "text": m.text, "at": m.created_at}))
+        .map(chat_message)
         .collect();
     let board = ctx.store.tasks(&t.id).ok()?;
     let goal = crate::goal::progress(&board);
@@ -1524,6 +1537,35 @@ mod tests {
         p.mobile_on = false;
         p.save(&e.store).unwrap();
         assert_eq!(code(ureq::get(&format!("{}/api/state", e.base)).set("X-Jarvis-Key", &e.token).call()), 403);
+    }
+
+    #[test]
+    fn search_opens_an_older_owner_message_in_its_original_thread() {
+        let mut e = env();
+        let direct = jarvis_core::assistant::ensure(&mut e.store, e._tmp.path()).unwrap();
+        let post = |target, text| e.store.post_display_message(&e.team, "lead", target, text).unwrap();
+        let private = post(EVERYONE, "needle internal");
+        let anchor = post(USER, "needle for the owner");
+        for _ in 0..85 {
+            post(USER, "More recent");
+        }
+        let get = |path: &str| ureq::get(&format!("{}{path}", e.base)).set("X-Jarvis-Key", &e.token).call();
+        let list: Value = get("/api/search?q=needle").unwrap().into_json().unwrap();
+        let hits = list["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "the owner search included an internal conversation");
+        assert_eq!(hits[0]["id"], anchor.id);
+        let path = format!("/api/history?team={}&until={}", e.team, anchor.id);
+        assert_eq!(code(ureq::get(&format!("{}{path}", e.base)).call()), 401);
+        let page: Value = get(&path).unwrap().into_json().unwrap();
+        let messages = page["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages.last().unwrap()["id"], anchor.id);
+        assert_eq!(messages.last().unwrap()["text"], anchor.text);
+        for id in [&private.id, &direct.id] {
+            assert_ne!(code(get(&format!("/api/history?team={}&until={id}", e.team))), 200);
+        }
+        assert_ne!(code(get(&format!("/api/history?team={}&until={}", direct.id, anchor.id))), 200);
+        assert!(e.store.get_meta(&format!("seen_user:{}", e.team)).is_none());
     }
 
     #[test]

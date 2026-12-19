@@ -101,6 +101,41 @@ async function liveDraft(browser) {
   await page.close();
 }
 
+async function historyFromSearch(browser) {
+  const {page, state, errors, receipts} = await phone(browser, 'en');
+  state.teams[0].unread = 1;
+  await page.route('**/api/search?*', route => route.fulfill({json:{hits:[
+    {team:'jarvis',team_name:'Anton',from:'Anton',text:'Needle excerpt',id:'older',at:10}
+  ]}}));
+  await page.route('**/api/history?*', route => {
+    const query = new URL(route.request().url()).searchParams;
+    assert.equal(query.get('team'), 'home');
+    assert.equal(query.get('until'), 'older');
+    return route.fulfill({json:{team:'home',messages:[
+      {id:'preceding',from:'user',to:'Anton',text:'Old question',at:9},
+      {id:'older',from:'Anton',to:'user',text:'Needle in its original context',at:10}
+    ]}});
+  });
+  await page.fill('#in-jarvis', 'My private draft');
+  await page.fill('#search', 'Needle');
+  await page.getByText('Needle excerpt').click({timeout:4000});
+  await page.waitForSelector('#thread .msg', {timeout:4000});
+  const selected = page.locator('#thread .msg[data-id="older"]');
+  assert.equal(await selected.count(), 1, 'search clicked through to the newest messages');
+  assert.ok(await selected.isVisible());
+  assert.match(await selected.textContent(), /Needle in its original context/);
+  assert.match(await page.locator('#thread').textContent(), /Old question/);
+  assert.deepEqual(receipts, [], 'an old result cleared a new reply');
+  assert.equal(await page.locator('#in-jarvis').inputValue(), 'My private draft');
+  await page.getByRole('button', {name:'Latest message'}).click({timeout:4000});
+  await page.waitForSelector('#thread [data-id="59"]', {timeout:4000});
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(receipts, [{team:'home',through:'59'}]);
+  assert.equal(await page.locator('#in-jarvis').inputValue(), 'My private draft');
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function searchOrder(browser) {
   const {page, errors} = await phone(browser, 'en');
   let release;
@@ -129,6 +164,29 @@ async function searchOrder(browser) {
   assert.equal(await page.locator('.calm').getByText(/No matches/).count(), 0, 'an error was shown as no matches');
   await page.click('[data-a="clear-search"]');
   assert.equal(await box.inputValue(), '');
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function customTeamLead(browser) {
+  const {page, errors, receipts} = await phone(browser, 'en');
+  const at = Date.now();
+  await page.route('**/api/team?*', route => route.fulfill({json:{
+    id:'one', name:'Project', members:[{name:'Riley', id:'mgr', status:'idle', lead:true}],
+    tasks:[], perms:[], messages:[
+      {id:'m1', from:'user', to:'Riley', text:'My project message', at},
+      {id:'m2', from:'Riley', to:'team', text:'Internal response', at},
+      {id:'m3', from:'Riley', to:'user', text:'Owner response', at},
+      {id:'m4', from:'user', to:'lead', text:'Older project message', at}
+    ]
+  }}));
+  await page.click('[data-a="open"][data-team="one"]');
+  await page.locator('#thread .msg[data-id="m3"]').waitFor({timeout:4000});
+  assert.equal(await page.locator('#thread .msg[data-id="m1"]').count(), 1, 'a named lead hid the owner message');
+  assert.equal(await page.locator('#thread .msg[data-id="m4"]').count(), 1);
+  assert.equal(await page.locator('#thread .msg[data-id="m2"]').count(), 0);
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(receipts, [{team:'one', through:'m3'}]);
   assert.deepEqual(errors, []);
   await page.close();
 }
@@ -198,6 +256,8 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await customTeamLead(browser);
+      await historyFromSearch(browser);
       await searchOrder(browser);
       await languages(browser);
       console.log(engine.name(), 'language selection, persistence, approval labels, chat and right-to-left layout passed');

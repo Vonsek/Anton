@@ -148,6 +148,7 @@ button:active{transform:scale(.97)}
 .back{display:grid;place-items:center;width:2.75rem;height:2.75rem;color:var(--ink);flex:none}
 .stop{display:flex;align-items:center;gap:.35rem;min-height:2.75rem;padding:0 .8rem;border:1px solid var(--border);border-radius:.5rem;background:var(--raised);font-size:.9rem;font-weight:500;flex:none}
 .stop svg{width:1rem;height:1rem}
+.thread.history .msg:last-child{border-inline-start:2px solid var(--accent);padding-inline-start:.85rem}
 .thread{flex:1;overflow:auto;padding:1rem calc(1rem + var(--right)) 1rem calc(1rem + var(--left));display:flex;flex-direction:column;gap:.9rem}
 .pinned-needs{max-height:36vh;overflow:auto;border-top:1px solid var(--rule);background:var(--page);padding:.6rem calc(1rem + var(--right)) .1rem calc(1rem + var(--left))}
 .chatview .bar{margin:0}
@@ -270,6 +271,7 @@ if (location.search.includes('k=')) history.replaceState(null, '', '/');
 let lastHtml = '', S = null, view = 'list', teamId = null, T = null, drafts = {}, attached = {}, attachTarget = null, lastSpoken = 0, firstLoad = true, gzoom = 1, agentName = null;
 let searchQ = '', searchHits = [], searchTimer = null;
 let searchGeneration = 0, searching = false, searchError = '';
+let historyPage = null;
 // Compare accepted replies instead of dropping slow replies on every polling interval.
 let teamSent = 0, teamApplied = 0, stateSent = 0, stateApplied = 0;
 let dashboardError = false, projectError = null;
@@ -533,7 +535,7 @@ async function send(id, textOverride) {
   const sel = selection.get(id);
   const paths = sel?.edit ? [] : (attached[id] || []).map(f => f.path);
   if (!text && !paths.length) { toast(word('Type a message or attach a file'), true); return; }
-  const original = drafts[id];
+  const original = drafts[id], page = historyPage;
   posting.add(id);
   try {
     if (sel?.edit) {
@@ -544,6 +546,7 @@ async function send(id, textOverride) {
         // save still checks for competing edits on the other devices.
         selection.set(id, {...sel, m:{...sel.m, text}});
       }
+      if (page && historyPage === page && teamId === id) await showSearchResult(id, page);
       toast(word('Saved in history'));
     } else {
       const body = sel ? '> '+sel.quote+'\n\n'+text : text;
@@ -551,6 +554,7 @@ async function send(id, textOverride) {
       if (drafts[id] === original) drafts[id] = '';
       attached[id] = (attached[id] || []).filter(f=>!paths.includes(f.path));
       cancelMessage(id);
+      if (page && historyPage === page && teamId === id) showLatest();
       if (id==='jarvis' && view==='list') await openChat(id);
     }
     lastHtml = '';
@@ -671,7 +675,7 @@ function renderList() {
   if (rows) h += `<h2>${label(q ? 'Conversations' : 'Other conversations')}</h2><div class="list">${rows}</div>`;
   if (q && searchHits.length) {
     h += `<h2>${label('Messages')} <span class="count">${searchHits.length}</span></h2><div class="list">` + searchHits.map(m =>
-      `<button class="chat-row" ${attr({a:'open', team:m.team})}><span class="cr-main"><span class="cr-top"><span class="cr-name">${esc(m.team_name)} · ${esc(m.from)}</span><span class="cr-time">${ago(m.at)}</span></span><span class="cr-prev">${esc(m.text)}</span></span></button>`
+      `<button class="chat-row" ${attr({a:'open', team:m.team, anchor:m.id || ''})}><span class="cr-main"><span class="cr-top"><span class="cr-name">${esc(m.team_name)} · ${esc(m.from==='Du' ? word('You') : m.from==='Lead' ? word('Lead') : m.from)}</span><span class="cr-time">${ago(m.at)}</span></span><span class="cr-prev">${esc(m.text)}</span></span></button>`
     ).join('') + `</div>`;
   }
   if (q && searching) h += `<div class="calm" role="status">${label('Searching')}…</div>`;
@@ -686,7 +690,10 @@ function renderChat() {
   const t = isJ ? null : S.teams.find(x => x.id === teamId);
   const name = isJ ? 'Anton' : (t ? t.name : (T ? T.name : ''));
   let status = isJ ? word('Your personal assistant') : !t ? '' : !t.launched ? word('Stopped') : t.working ? `${word('Working')} · ${t.working}/${t.members}${t.activity ? ' · ' + t.activity : ''}` : word('Ready');
-  const list = isJ ? S.jarvis : T ? T.messages.filter(m => (m.from === 'user' && m.to === 'lead') || m.to === 'user') : [];
+  const lead = T?.members?.find(member => member.lead)?.name || 'lead';
+  const list = isJ ? S.jarvis : T ? T.messages.filter(m =>
+    (m.from === 'user' && (m.to === lead || m.to === 'lead')) || m.to === 'user') : [];
+  const older = historyPage?.messages;
   const perms = isJ ? [] : (T ? T.perms : []);
   const teamObj = (isJ ? S.teams.find(x => x.jarvis) : t) || {};
   const busy = teamObj.lead_busy;
@@ -700,7 +707,10 @@ function renderChat() {
   let h = `<div class="chatview"><div class="chathead"><button class="back" data-a="back" aria-label="${label('Back')}">${I.back}</button>
     <span class="av ${isJ ? 'j' : ''}">${isJ ? "" : initials(name)}</span>
     <span class="t"><div class="n">${esc(name)}${isJ ? '' : ' · ' + label('Lead')}</div><div class="s">${esc(status)}</div></span>${isJ ? '' : `<button class="headbtn" data-a="goal">${label('Goals')}</button><button class="headbtn" data-a="graph">${label('Graph')}</button>`}</div>
-    <div class="thread" id="thread">${T || isJ ? bubbles(list.slice(-60)) + thinking : `<div class="calm">${label('Loading…')}</div>`}</div>${pinned}<div class="bar">`;
+    <div class="thread${historyPage?' history':''}" id="thread">${historyPage
+      ? older ? bubbles(older) : `<div class="calm">${esc(historyPage.error || word('Loading…'))}</div>`
+      : T || isJ ? bubbles(list.slice(-60)) + thinking : `<div class="calm">${label('Loading…')}</div>`}</div>
+    ${historyPage ? `<div class="notice"><button class="mini" data-a="latest">${label('Latest message')}</button></div>` : ''}${pinned}<div class="bar">`;
   if (t && !t.launched) h += `<div class="notice">${label('Start the project to send a message.')}<button class="mini" ${attr({a:'start', team:t.id})}>${label('Start')}</button></div>`;
   const busyMembers = T ? (T.members || []).filter(m => m.status === 'working') : [];
   if (busyMembers.length) {
@@ -845,11 +855,12 @@ document.addEventListener('click', e => {
   switch (d.a) {
     case 'decide': act('decide', {id: d.id, allow: d.allow === '1'}, d.allow === '1' ? word('Allow') : word('Deny')); break;
     case 'retry': act('retry', {member: d.member}, word('Try again')); break;
-    case 'open': openChat(d.team); break;
-    case 'message': chooseMessage((teamId==='jarvis'?S.jarvis:T?.messages)?.find(m=>m.id===d.id)); break;
+    case 'open': openChat(d.team, d.anchor); break;
+    case 'latest': showLatest(); break;
+    case 'message': chooseMessage((historyPage?.messages || (teamId==='jarvis'?S.jarvis:T?.messages))?.find(m=>m.id===d.id)); break;
     case 'cancel-msg': if (!posting.has(d.box)) { cancelMessage(d.box); render(); } break;
     case 'send': send(d.box); break;
-    case 'back': convCancelPending(); view = 'list'; teamId = null; T = null; render(); scrollTo(0,0); break;
+    case 'back': convCancelPending(); historyPage = null; view = 'list'; teamId = null; T = null; render(); scrollTo(0,0); break;
     case 'start': act('start', {team: d.team}); break;
     case 'stop': stopWork(d.team); break;
     case 'attach': attachTarget = d.box; $('#filepick').click(); break;
@@ -932,7 +943,7 @@ async function stopWork(id) {
 // displayed reply, never "everything currently in this team on Windows".
 const readThrough = new Map();
 function markOpenChatRead() {
-  if (document.hidden || view !== 'chat' || !teamId || (teamId !== 'jarvis' && T?.id !== teamId)) return;
+  if (historyPage || document.hidden || view !== 'chat' || !teamId || (teamId !== 'jarvis' && T?.id !== teamId)) return;
   const thread = $('#thread');
   if (!thread || thread.scrollHeight - thread.scrollTop - thread.clientHeight > 2) return;
   const id = teamId === 'jarvis' ? S.jarvis_team : teamId;
@@ -953,11 +964,37 @@ function markOpenChatRead() {
   });
 }
 
-async function openChat(id) {
+async function showSearchResult(id, page) {
+  const team = id === 'jarvis' ? S.jarvis_team : id;
+  try {
+    const response = await api('/api/history?team=' + encodeURIComponent(team) + '&until=' + encodeURIComponent(page.anchor));
+    if (historyPage !== page) return;
+    if (response.team !== team || response.messages?.at(-1)?.id !== page.anchor) {
+      throw new Error(word('The server returned an unexpected response.'));
+    }
+    page.messages = response.messages;
+  } catch (error) {
+    if (historyPage !== page) return;
+    page.error = error.message || word('The project is no longer available.');
+  }
+  render();
+}
+
+function showLatest() {
+  historyPage = null;
+  render();
+  const thread = $('#thread');
+  if (thread) thread.scrollTop = thread.scrollHeight;
+  markOpenChatRead();
+}
+
+async function openChat(id, anchor) {
   convCancelPending();
   setSearch('');
   teamApplied = teamSent; // Invalidate the previous visit, including A → B → A.
+  historyPage = anchor ? {anchor} : null;
   view = 'chat'; teamId = id; T = null; gzoom = 1; agentName = null; render();
+  if (historyPage) { await Promise.all([showSearchResult(id, historyPage), pollTeam()]); return; }
   if (id !== 'jarvis') await pollTeam();
   else markOpenChatRead();
 }
