@@ -29,6 +29,7 @@ pub mod quick;
 pub mod quota;
 pub mod migrate;
 pub mod readiness;
+mod priority;
 pub mod resources;
 pub mod router;
 pub mod secrets;

@@ -315,6 +315,7 @@ pub struct ResourceAllocator {
     /// Leases auto-promoted from the queue -> `promoted_at_ms`; expire after `UNCLAIMED_LEASE_TTL_MS`.
     unclaimed: HashMap<String, i64>,
     queued: VecDeque<JobRequest>,
+    priority: Option<(String, i64)>,
     telemetry: TelemetrySnapshot,
     history: VecDeque<HistoryEntry>,
     next_seq: u64,
@@ -341,6 +342,7 @@ impl ResourceAllocator {
             active: HashMap::new(),
             unclaimed: HashMap::new(),
             queued: VecDeque::new(),
+            priority: None,
             telemetry: TelemetrySnapshot::default(),
             history: VecDeque::with_capacity(MAX_HISTORY),
             next_seq: 1,
@@ -665,6 +667,7 @@ impl ResourceAllocator {
         now: i64,
     ) -> AcquireOutcome {
         self.expire_unclaimed(now);
+        if self.priority.is_some() { self.rank_queue(now); }
         if let Some(id) = self
             .active
             .values()
@@ -726,7 +729,12 @@ impl ResourceAllocator {
             }
             Err(reason) => {
                 self.queued.push_back(req);
-                let pos = self.queued.len();
+                let pos = if self.priority.is_some() {
+                    self.rank_queue(now);
+                    self.queued.iter().position(|q| q.id == id).expect("just queued") + 1
+                } else {
+                    self.queued.len()
+                };
                 self.record("queue", format!("Köad ({}) — {}", class.label(), reason), now);
                 AcquireOutcome::Queued { id, position: pos, reason }
             }
@@ -799,8 +807,32 @@ impl ResourceAllocator {
         self.drain_queue(now)
     }
 
-    /// Promotes queued jobs in priority order (Chat > Light > Heavy), FIFO within each class.
+    /// Only changes waiting jobs. Queue IDs retain the original FIFO order even if
+    /// the wall clock changes, several submissions coincide or a preference is cleared.
+    pub(crate) fn set_priority(&mut self, preference: Option<(String, i64)>, now: i64) {
+        if self.priority != preference {
+            self.priority = preference;
+            self.rank_queue(now);
+        }
+    }
+
+    fn rank_queue(&mut self, now: i64) {
+        if self.priority.as_ref().is_some_and(|(_, until)| *until <= now) {
+            self.priority = None;
+        }
+        let preference = self.priority.as_ref();
+        self.queued.make_contiguous().sort_by_key(|job| {
+            let waiting = now.saturating_sub(job.requested_at_ms);
+            let behind = preference.is_some_and(|(name, _)| job.team != *name && waiting < 15 * 60_000);
+            let sequence = job.id.strip_prefix("job-").and_then(|n| n.parse::<u64>().ok()).expect("allocator job ID");
+            (behind, sequence)
+        });
+    }
+
+    /// Chat, light and heavy retain separate budgets. Owner preference applies
+    /// within each class, until expiry or a fifteen-minute wait.
     fn drain_queue(&mut self, now: i64) -> Vec<JobLease> {
+        if self.priority.is_some() { self.rank_queue(now); }
         let mut granted = Vec::new();
         for target_kind in [SlotKind::Chat, SlotKind::Light, SlotKind::Heavy] {
             let mut i = 0;
@@ -1349,6 +1381,24 @@ mod tests {
             game_lock_active: false,
             owner_active: false,
             external_cargo_guard_held: false,
+        }
+    }
+
+    #[test]
+    fn priority_restores_fifo_when_expired_and_limits_waiting_without_preemption() {
+        for (until,release,first) in [(1_100,1_099,"b"), (1_100,1_100,"a"), (2_000_000,901_001,"a")] {
+            let mut queue = ResourceAllocator::new(ResourceMode::Quiet);
+            let AcquireOutcome::Granted(running) = queue.request("c","dev",JobClass::Tests,"build",1_000)
+                else { panic!("initial job") };
+            queue.request("a","dev",JobClass::Tests,"test",1_001);
+            queue.set_priority(Some(("b".into(),until)),1_002);
+            assert!(matches!(queue.request("b","qa",JobClass::Tests,"test",1_003),
+                AcquireOutcome::Queued { position: 1, .. }));
+            assert_eq!(queue.status().active[0].team,"c");
+            assert!(matches!(queue.request("a","lead",JobClass::Chat,"chat",1_004),
+                AcquireOutcome::Granted(_)));
+            let promoted = queue.release(&running.id,release);
+            assert_eq!(promoted[0].team,first);
         }
     }
 

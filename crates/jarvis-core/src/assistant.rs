@@ -144,6 +144,9 @@ pub fn send(
 ) -> Result<Option<String>> {
     ensure(store, data_dir)?;
     if files.is_empty() {
+        if let Some(reply) = crate::priority::handle(store, sup, text)? {
+            return Ok(Some(reply));
+        }
         if let Some(reply) = crate::level0::try_answer_jarvis(store, &sup.launched_teams(), ID, text)? {
             return Ok(Some(reply));
         }

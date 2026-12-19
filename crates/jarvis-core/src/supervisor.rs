@@ -1308,6 +1308,9 @@ impl Supervisor {
             }
         }
         if let Ok(s) = sup.store() {
+            if let Err(err) = sup.refresh_priority(&s) {
+                eprintln!("Kunde inte läsa projektförtur: {err:#}");
+            }
             if let Err(err) = crate::org::expire_stale_decisions(&s, now_ms()) {
                 eprintln!("jarvis: stale decision expiry sweep failed on startup: {err:#}");
             }
@@ -1376,6 +1379,14 @@ impl Supervisor {
                 .map(|pid| is_owned_agent_process(&s, &m.id, pid))
                 .unwrap_or(false)
         })
+    }
+
+    pub(crate) fn refresh_priority(&self, store: &Store) -> Result<Option<String>> {
+        let now = now_ms();
+        let active = crate::priority::active(store, now)?;
+        let order = active.as_ref().map(|p| (p.name.clone(), p.until));
+        self.resources.lock().unwrap().set_priority(order, now);
+        Ok(active.map(|p| p.id))
     }
 
     pub fn resource_status(&self) -> crate::resources::ResourceStatus {
@@ -2035,7 +2046,12 @@ impl Supervisor {
                 }
             }
         }
-        let teams = self.launched_teams();
+        let mut teams = self.launched_teams();
+        match self.refresh_priority(&s) {
+            Ok(Some(id)) => teams.sort_by_key(|t| (t != crate::assistant::ID, *t != id)),
+            Ok(None) => {}
+            Err(err) => eprintln!("Kunde inte läsa projektförtur: {err:#}"),
+        }
         if let Err(err) = crate::org::expire_stale_decisions(&s, now_ms()) {
             eprintln!("jarvis: stale decision expiry sweep failed in tick: {err:#}");
         }
