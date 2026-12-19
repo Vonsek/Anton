@@ -338,25 +338,28 @@ fn needs_you_limited(app: &mut JarvisApp, ui: &mut egui::Ui, only_if_any: bool, 
     }
     // Keyboard: J/K or the arrows pick a row, Ctrl+Enter does its main action and
     // Ctrl+Backsteg the other one. Only while no text field has focus.
-    let mut focus = app.todo_focus.min(items.len().saturating_sub(1));
-    let (mut mk, mut sk) = (false, false);
-    if ui.ctx().memory(|m| m.focused().is_none()) {
+    let shown = limit.unwrap_or(items.len()).min(items.len());
+    let last = shown.saturating_sub(1);
+    let mut focus = app.todo_focus.min(last);
+    let (mk, sk) = if app.dialog.is_none() && ui.ctx().memory(|m| m.focused().is_none()) {
         ui.input_mut(|i| {
             if i.consume_key(egui::Modifiers::NONE, egui::Key::J) || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                focus = (focus + 1).min(items.len() - 1);
+                focus = (focus + 1).min(last);
             }
             if i.consume_key(egui::Modifiers::NONE, egui::Key::K) || i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
                 focus = focus.saturating_sub(1);
             }
-            mk = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter);
-            sk = i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backspace);
-        });
-    }
+            crate::shell::decision_keys(i)
+        })
+    } else {
+        (false, false)
+    };
     app.todo_focus = focus;
-    let shown = limit.unwrap_or(items.len());
     for (i, item) in items.iter().take(shown).enumerate() {
         let keys = if i == focus { (mk, sk) } else { (false, false) };
-        motion::enter(ui, Id::unique(("todo", &item.key)), i, 6.0, |ui| todo_row(app, ui, item, i == focus, keys));
+        motion::enter(ui, Id::unique(("todo", &item.key)), i, 6.0, |ui| {
+            ui.push_id(&item.key, |ui| todo_row(app, ui, item, i == focus, keys));
+        });
         ui.add_space(S1);
     }
     if limit.is_none() && items.len() > 1 {
@@ -627,7 +630,7 @@ fn todo_row(app: &mut JarvisApp, ui: &mut egui::Ui, item: &Todo, lead: bool, (mk
         });
     });
     if open {
-        app.go(Route::Team(item.team_id.clone()));
+        app.go(running_route(&item.team_id));
     }
 }
 

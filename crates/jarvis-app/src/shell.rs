@@ -76,8 +76,9 @@ fn sidebar(app: &mut JarvisApp, ui: &mut egui::Ui, activity: &str) {
 
     // Search conversations and past messages (Ctrl+K).
     let search_id = egui::Id::unique(SEARCH_ID);
-    let search_focused = ui.ctx().memory(|m| m.has_focus(search_id));
-    if search_focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+    // Escape clears egui focus before this frame's widgets run.
+    let (search_focused, was_search_focused) = ui.ctx().memory(|m| (m.has_focus(search_id), m.had_focus_last_frame(search_id)));
+    if app.dialog.is_none() && (search_focused || was_search_focused) && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         app.search.clear();
         ui.ctx().memory_mut(|m| m.surrender_focus(search_id));
     }
@@ -350,6 +351,22 @@ fn shortcuts(app: &mut JarvisApp, ui: &mut egui::Ui) {
     }
 }
 
+/// A held key must never answer a second request when the first row disappears.
+pub(crate) fn decision_keys(input: &mut egui::InputState) -> (bool, bool) {
+    let mut decision = None;
+    input.events.retain(|event| {
+        let egui::Event::Key { key, modifiers, pressed: true, repeat, .. } = event else { return true };
+        if !modifiers.matches_exact(egui::Modifiers::COMMAND) || !matches!(key, egui::Key::Enter | egui::Key::Backspace) {
+            return true;
+        }
+        if !*repeat && decision.is_none() {
+            decision = Some(*key);
+        }
+        false
+    });
+    (decision == Some(egui::Key::Enter), decision == Some(egui::Key::Backspace))
+}
+
 fn approvals_banner(app: &mut JarvisApp, ui: &mut egui::Ui) {
     let pending: Vec<(String, jarvis_core::model::PermissionRequest)> = app
         .snap
@@ -359,12 +376,9 @@ fn approvals_banner(app: &mut JarvisApp, ui: &mut egui::Ui) {
     if pending.is_empty() {
         return;
     }
-    // Keyboard answer for the oldest request, only while no text field has focus so typing
-    // in a chat can never approve a command by accident.
-    if ui.ctx().memory(|m| m.focused().is_none()) {
-        let (yes, no) = ui.input_mut(|i| {
-            (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter), i.consume_key(egui::Modifiers::COMMAND, egui::Key::Backspace))
-        });
+    // A dialog or focused editor owns the keyboard, even when the banner is visible.
+    if app.dialog.is_none() && ui.ctx().memory(|m| m.focused().is_none()) {
+        let (yes, no) = ui.input_mut(decision_keys);
         if yes || no {
             app.decide(&pending[0].1.id, yes);
             return;
@@ -381,7 +395,12 @@ fn approvals_banner(app: &mut JarvisApp, ui: &mut egui::Ui) {
             for (team, p) in pending.iter().take(4) {
                 // Buttons first from the right, so the words to the left get what is left and
                 // shorten instead of running under the buttons in a narrow window.
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Center in one row, not the top panel's previous height. A refresh
+                // between press and release must also change the request's widget IDs.
+                let area = ui.available_rect_before_wrap();
+                let row = egui::Rect::from_min_size(area.min, egui::vec2(area.width(), ui.spacing().interact_size.y));
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                ui.scope_builder(egui::UiBuilder::new().id_salt(&p.id).max_rect(row).layout(layout), |ui| {
                     // Same order and look as on the home screen: Neka to the left, Tillåt rightmost.
                     let first = p.id == pending[0].1.id;
                     if ui.add(primary("Tillåt")).on_hover_text("Ctrl+Enter tillåter den översta").clicked() {
@@ -404,18 +423,24 @@ fn approvals_banner(app: &mut JarvisApp, ui: &mut egui::Ui) {
                     });
                 });
             }
-            // Several asks from one agent: answer them together.
-            let who = pending[0].1.member.clone();
-            let same: Vec<String> = pending.iter().filter(|(_, p)| p.member == who).map(|(_, p)| p.id.clone()).collect();
+            // Names such as "lead" are shared across teams. The owner approves
+            // only the requests belonging to the displayed member of this team.
+            let (team, first) = &pending[0];
+            let same: Vec<&str> = pending.iter()
+                .filter(|(_, p)| p.team_id == first.team_id && p.member == first.member)
+                .map(|(_, p)| p.id.as_str())
+                .collect();
             if pending.len() > 4 || same.len() > 1 {
                 ui.horizontal(|ui| {
                     if pending.len() > 4 {
                         ui.label(small(format!("+ {} till. Öppna teamet för att se alla.", pending.len() - 4)));
                     }
                     if same.len() > 1 {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(secondary(&format!("Tillåt alla från {who} ({})", same.len()))).clicked() {
-                                for id in &same {
+                        let layout = egui::Layout::right_to_left(egui::Align::Center);
+                        ui.scope_builder(egui::UiBuilder::new().id_salt(&same).layout(layout), |ui| {
+                            let label = format!("Tillåt alla från {} · {team} ({})", first.member, same.len());
+                            if ui.add(secondary(&label)).clicked() {
+                                for &id in &same {
                                     app.decide(id, true);
                                 }
                             }
