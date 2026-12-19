@@ -152,7 +152,7 @@ fn frame(index: usize, tint: Color32, small: bool) -> ColorImage {
 fn samples(index: usize, tint: Color32, small: bool, paper: Color32, reduced: bool) -> (ColorImage, Option<ColorImage>) {
     let mut first = frame(index, tint, small);
     if reduced {
-        return (first, Some(frame((index + 1) % COUNT, tint, small)));
+        return (first, None);
     }
     let mut second = frame((index + 1) % COUNT, tint, small);
     let backdrop: [Color32; 256] = std::array::from_fn(|i| {
@@ -236,7 +236,7 @@ pub fn update(app: &mut JarvisApp, ctx: &Context) -> &'static str {
     let index = anim.phase as usize;
     let tint = anim.transition.advance(target, dt, reduced);
     let refresh = tint != anim.tint || small != (anim.handle.resolution()[0] < WIDTH)
-        || anim.paper != paper;
+        || anim.paper != paper || anim.next.is_none() != reduced;
     if index != anim.index || refresh {
         let (first, next) = samples(index, tint, small, paper, reduced);
         anim.handle.set(first, TextureOptions::LINEAR);
