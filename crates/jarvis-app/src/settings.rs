@@ -6,6 +6,7 @@ use egui::{CornerRadius, RichText};
 use jarvis_core::model::*;
 use jarvis_core::readiness::Login;
 
+mod limit_words;
 mod recovery;
 
 #[derive(Default)]
@@ -92,7 +93,7 @@ pub fn settings(app: &mut JarvisApp, ui: &mut egui::Ui, tab: SettingsTab) {
                     SettingsTab::Voice => crate::prefs_ui::voice(app, ui),
                     SettingsTab::Computer => crate::prefs_ui::computer(app, ui),
                     SettingsTab::Connections => crate::prefs_ui::connections(app, ui),
-                    SettingsTab::Usage => usage(app, ui),
+                    SettingsTab::Usage => usage(app, ui, words),
                     SettingsTab::Budget => crate::prefs_ui::budget(app, ui),
                 }
             });
@@ -180,7 +181,7 @@ fn login_line(ui: &mut egui::Ui, r: Option<&jarvis_core::readiness::Readiness>, 
     retry
 }
 
-fn usage(app: &mut JarvisApp, ui: &mut egui::Ui) {
+fn usage(app: &mut JarvisApp, ui: &mut egui::Ui, words: crate::language::Words) {
     let w = ui.available_width().min(980.0);
     ui.set_max_width(w);
     ui.set_width(w);
@@ -189,18 +190,17 @@ fn usage(app: &mut JarvisApp, ui: &mut egui::Ui) {
     }
     let busy = *app.checking_quotas.lock().unwrap();
     let mut refresh = false;
-    ui.horizontal(|ui| {
-        intro(ui, "Alla dina konton per tjänst, hur mycket av gränsen som är kvar och vad som använts den här månaden.");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(!busy, secondary("\u{E036} Uppdatera")).clicked() {
-                refresh = true;
-                app.check_quotas();
-            }
-            if busy {
-                ui.label(small("Hämtar kvoter…"));
-                ui.add(egui::Spinner::new().size(16.0).color(pal().accent_ink));
-            }
-        });
+    ui.horizontal_wrapped(|ui| {
+        intro(ui, words.text("Remaining quota and monthly usage for each account."));
+        let action = format!("\u{E036} {}", words.text("Refresh"));
+        if ui.add_enabled(!busy, secondary(&action)).clicked() {
+            refresh = true;
+            app.check_quotas();
+        }
+        if busy {
+            ui.label(small(words.text("Checking quotas…")));
+            ui.add(egui::Spinner::new().size(16.0).color(pal().accent_ink));
+        }
     });
     ui.add_space(10.0);
 
@@ -214,14 +214,16 @@ fn usage(app: &mut JarvisApp, ui: &mut egui::Ui) {
         let total_spend = jarvis_core::supervisor::month_spend(&app.store);
         let rem = ((1.0 - total_spend / app.prefs.budget_month_usd) * 100.0).clamp(0.0, 100.0).round() as u8;
         let synthetic = jarvis_core::quota::QuotaWindow {
-            label: format!("Total månadsbudget (alla tjänster): ${total_spend:.2} av ${:.0}", app.prefs.budget_month_usd),
+            label: words.text("Monthly budget across services · {spent} of {total}")
+                .replace("{spent}", &format!("${total_spend:.2}"))
+                .replace("{total}", &format!("${:.0}", app.prefs.budget_month_usd)),
             remaining_pct: Some(rem),
             resets_at_ms: None,
             status: String::new(),
         };
         card_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            quota_bar(ui, &synthetic, now);
+            quota_bar(ui, &synthetic, now, words);
         });
         ui.add_space(10.0);
     }
@@ -230,7 +232,7 @@ fn usage(app: &mut JarvisApp, ui: &mut egui::Ui) {
         ui.label(heading(p.label()));
         ui.add_space(S1);
 
-        let mut list: Vec<(Option<String>, String)> = vec![(None, "Standard".into())];
+        let mut list: Vec<(Option<String>, String)> = vec![(None, words.text("Default").into())];
         for a in app.snap.accounts.iter().filter(|a| a.provider == p) {
             list.push((Some(a.id.clone()), a.name.clone()));
         }
@@ -270,22 +272,22 @@ fn usage(app: &mut JarvisApp, ui: &mut egui::Ui) {
                     }
                     if let Some(rd) = &r {
                         match &rd.login {
-                            Login::SignedIn(_) => { pill(ui, pal().green, "Inloggad"); }
-                            Login::SignedOut(_) => { pill(ui, pal().ochre, "Inte inloggad"); }
-                            Login::Unknown(_) if !rd.installed => { pill(ui, pal().red, "Inte installerat"); }
+                            Login::SignedIn(_) => { pill(ui, pal().green, words.text("Signed in")); }
+                            Login::SignedOut(_) => { pill(ui, pal().ochre, words.text("Signed out")); }
+                            Login::Unknown(_) if !rd.installed => { pill(ui, pal().red, words.text("Not installed")); }
                             Login::Unknown(_) => {}
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut meta = Vec::new();
                         if agents_using > 0 {
-                            meta.push(format!("{agents_using} agent{}", if agents_using == 1 { "" } else { "er" }));
+                            meta.push(format!("{} · {agents_using}", words.text("Agents")));
                         }
                         if month_tokens > 0 {
-                            meta.push(format!("{} använt den här månaden", theme::tokens(month_tokens)));
+                            meta.push(words.text("Tokens this month · {count}").replace("{count}", &theme::tokens(month_tokens)));
                         }
                         if p == Provider::OpenCode && month_cost > 0.0001 {
-                            meta.push(format!("${month_cost:.2} den här månaden"));
+                            meta.push(words.text("{cost} this month").replace("{cost}", &format!("${month_cost:.2}")));
                         }
                         if !meta.is_empty() {
                             ui.label(small(meta.join(" · ")));
@@ -297,25 +299,27 @@ fn usage(app: &mut JarvisApp, ui: &mut egui::Ui) {
                 if !windows.is_empty() {
                     ui.add_space(6.0);
                     for w in windows {
-                        quota_bar(ui, w, now);
+                        quota_bar(ui, w, now, words);
                     }
                 } else {
                     let note = q
                         .as_ref()
                         .and_then(|x| x.note.as_deref())
+                        .map(|stored| limit_words::note(words, stored))
                         .unwrap_or(if p == Provider::OpenCode {
-                            "Go-kvoter visas när du har anslutit din nyckel."
+                            words.text("Go quotas appear after you add your key.")
                         } else {
-                            "Visas automatiskt efter nästa tur med det här kontot."
+                            words.text("Appears after the next turn on this account.")
                         });
                     ui.label(small(note));
                 }
                 if let Some(q) = &q {
                     if let Some(time) = chrono::DateTime::from_timestamp_millis(q.checked_at_ms) {
-                        ui.label(small(format!("Kontrollerat {}", time.with_timezone(&chrono::Local).format("%d/%m %H:%M"))));
+                        let checked = time.with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string();
+                        ui.label(small(words.text("Checked {time}").replace("{time}", &checked)));
                     }
                     if jarvis_core::quota::exhausted(q, now) {
-                        ui.colored_label(pal().ochre, "Kvoten är slut. Berörda uppgifter väntar på återställning.");
+                        ui.colored_label(pal().ochre, words.text("Quota exhausted. Affected tasks wait for a reset."));
                     }
                 }
             });
@@ -325,31 +329,32 @@ fn usage(app: &mut JarvisApp, ui: &mut egui::Ui) {
     }
 }
 
-fn quota_bar(ui: &mut egui::Ui, w: &jarvis_core::quota::QuotaWindow, now: i64) {
+fn quota_bar(ui: &mut egui::Ui, w: &jarvis_core::quota::QuotaWindow, now: i64, words: crate::language::Words) {
+    let name = limit_words::window(words, &w.label);
     let expired = w.resets_at_ms.is_some_and(|ts| ts <= now);
     if expired {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&w.label).size(14.0).color(pal().ink));
+            ui.label(RichText::new(name.as_str()).size(14.0).color(pal().ink));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(small("Återställd, uppdateras vid nästa tur"));
+                ui.label(small(words.text("Reset. Updates on the next turn.")));
             });
         });
         ui.add_space(6.0);
         return;
     }
     let Some(pct) = w.remaining_pct else {
-        let label = jarvis_core::quota::status_label_sv(&w.status).unwrap_or(if w.status.is_empty() { "Okänd status" } else { w.status.as_str() });
-        let color = match label {
-            "Inom gränsen" => pal().green,
-            "Nära gränsen" => pal().ochre,
-            "Gränsen nådd" => pal().red,
-            _ => pal().ink2,
+        let (label, color) = match jarvis_core::quota::status_label_sv(&w.status) {
+            Some("Inom gränsen") => (words.text("Within limit"), pal().green),
+            Some("Nära gränsen") => (words.text("Near limit"), pal().ochre),
+            Some("Gränsen nådd") => (words.text("Limit reached"), pal().red),
+            _ if w.status.is_empty() => (words.text("Unknown status"), pal().ink2),
+            _ => (w.status.as_str(), pal().ink2),
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new(&w.label).size(14.0).color(pal().ink));
+            ui.label(RichText::new(name.as_str()).size(14.0).color(pal().ink));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(ts) = w.resets_at_ms {
-                    ui.label(small(format!("· {}", jarvis_core::quota::reset_label(ts, now))));
+                    ui.label(small(format!("· {}", limit_words::reset(words, ts, now))));
                 }
                 ui.label(RichText::new(label).font(semibold(14.0)).color(color));
             });
@@ -365,12 +370,13 @@ fn quota_bar(ui: &mut egui::Ui, w: &jarvis_core::quota::QuotaWindow, now: i64) {
         pal().red
     };
     ui.horizontal(|ui| {
-        ui.label(RichText::new(&w.label).size(14.0).color(pal().ink));
+        ui.label(RichText::new(name.as_str()).size(14.0).color(pal().ink));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(ts) = w.resets_at_ms {
-                ui.label(small(format!("· {}", jarvis_core::quota::reset_label(ts, now))));
+                ui.label(small(format!("· {}", limit_words::reset(words, ts, now))));
             }
-            ui.label(RichText::new(format!("{pct} % kvar")).font(semibold(14.0)).color(color));
+            let remaining = words.text("{percent}% remaining").replace("{percent}", &pct.to_string());
+            ui.label(RichText::new(remaining).font(semibold(14.0)).color(color));
         });
     });
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::hover());

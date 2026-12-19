@@ -66,3 +66,32 @@ class UsageLabels(unittest.TestCase):
                 self.assertEqual(self.messages[key][self.languages.index("sv")], swedish)
                 self.assertGreaterEqual(len(set(self.messages[key])), 14)
         self.assertNotRegex(self.overview, r'\b(?:title|heading|secondary|hint_text|small)\("')
+
+    def test_usage_summary_and_quota_windows_keep_values(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        usage = source.split("fn usage(", 1)[1].split("fn providers(", 1)[0]
+        labels = self.labels(usage)
+        for key in ("Refresh", "Checking quotas…", "Signed in", "Signed out", "Not installed",
+                    "Checked {time}", "{percent}% remaining", "Reset. Updates on the next turn.",
+                    "Monthly budget across services · {spent} of {total}"):
+            self.assertIn(key, labels)
+        swedish = self.languages.index("sv")
+        remaining = self.messages["{percent}% remaining"][swedish]
+        self.assertEqual(remaining.format(percent=78), "78 % kvar")
+        budget = self.messages["Monthly budget across services · {spent} of {total}"][swedish]
+        self.assertEqual(budget.format(spent="$25.00", total="$50"), "Total månadsbudget (alla tjänster): $25.00 av $50")
+
+    def test_known_usage_notes_can_be_read_in_each_language(self) -> None:
+        path = APP / "settings" / "limit_words.rs"
+        self.assertTrue(path.is_file(), "No display mapping for persisted quota notes")
+        labels = self.labels(path.read_text(encoding="utf-8"))
+        for key in ("Weekly limit", "Monthly limit", "{count}-hour limit", "{count}-day limit",
+                    "Resets in {duration}", "OpenCode rejected the API key."):
+            self.assertIn(key, labels)
+        settings = (APP / "settings.rs").read_text(encoding="utf-8")
+        for call in ("note", "window", "reset"):
+            self.assertIn(f"limit_words::{call}(", settings)
+        hint = "Add OPENCODE_API_KEY to Anton’s key vault to see Go quotas."
+        self.assertIn(hint, labels)
+        for text in self.messages[hint]:
+            self.assertEqual(text.count("OPENCODE_API_KEY"), 1)
