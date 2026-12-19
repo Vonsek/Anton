@@ -6,6 +6,7 @@ use egui::{CornerRadius, RichText};
 use jarvis_core::model::*;
 use jarvis_core::readiness::Login;
 
+mod account;
 mod limit_words;
 mod recovery;
 
@@ -467,23 +468,22 @@ fn providers(app: &mut JarvisApp, ui: &mut egui::Ui, words: crate::language::Wor
 }
 
 fn accounts(app: &mut JarvisApp, ui: &mut egui::Ui, words: crate::language::Words) {
-    ui.horizontal(|ui| {
-        intro(ui, "Lägg till flera konton per tjänst (t.ex. tre Claude och två Codex) och välj konto per agent. Slår ett konto i taket byter Anton själv till nästa konto och fortsätter.");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !app.snap.accounts.is_empty() && ui.add(primary("+ Lägg till konto")).clicked() {
-                app.dialog = Some(Dialog::AddAccount { name: String::new(), provider: Provider::Claude });
-            }
-        });
+    let add = format!("+ {}", words.text("Add account"));
+    ui.horizontal_wrapped(|ui| {
+        intro(ui, words.text("Add multiple accounts for the same service and choose one for each agent."));
+        if !app.snap.accounts.is_empty() && ui.add(primary(&add)).clicked() {
+            app.dialog = Some(Dialog::AddAccount { name: String::new(), provider: Provider::Claude });
+        }
     });
     ui.add_space(8.0);
     card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.label(theme::title("Standard"));
-        intro(ui, "Din vanliga inloggning för varje AI-tjänst. Används när en agent inte har något eget konto valt.");
+        ui.label(theme::title(words.text("Default")));
+        intro(ui, words.text("Agents without an assigned account use your usual sign-in for each service."));
     });
     ui.add_space(6.0);
     let list = app.snap.accounts.clone();
-    if list.is_empty() && empty_state(ui, "\u{E4C2}", "Inga extra konton än. Lägg till ett andra Claude- eller Codex-konto så byter Anton själv när ett tar slut.", "+ Lägg till konto") {
+    if list.is_empty() && empty_state(ui, "\u{E4C2}", words.text("No extra accounts yet."), &add) {
         app.dialog = Some(Dialog::AddAccount { name: String::new(), provider: Provider::Claude });
     }
     for a in list {
@@ -495,19 +495,19 @@ fn accounts(app: &mut JarvisApp, ui: &mut egui::Ui, words: crate::language::Word
                 ui.label(RichText::new("\u{E4C2}").color(provider_color(a.provider)));
                 ui.label(theme::title(&a.name));
                 ui.label(RichText::new(a.provider.label()).size(12.0).color(provider_color(a.provider)));
-                ui.label(small(format!("· används av {used} agent{}", if used == 1 { "" } else { "er" })));
+                ui.label(small(format!("{} · {used}", words.text("Agents"))));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(ghost("\u{E4A6}")).on_hover_text("Ta bort kontot").clicked() {
+                    if ui.add(ghost("\u{E4A6}")).on_hover_text(words.text("Remove account")).clicked() {
                         app.dialog = Some(Dialog::Confirm {
-                            title: format!("Ta bort {}?", a.name),
-                            body: "Agenter som använder kontot går tillbaka till Standard. Inloggningsfilerna i datamappen ligger kvar.".into(),
+                            title: words.text("Remove {account}?").replace("{account}", &a.name),
+                            body: words.text("Agents switch to the default account. Sign-in files stay on this computer. If a coding team uses this account for reviews, pending reviews restart.").into(),
                             action: ConfirmAction::DeleteAccount(a.id.clone()),
                         });
                     }
-                    if ui.add(secondary("Logga in…")).clicked() {
+                    if ui.add(secondary(words.text("Sign in…"))).clicked() {
                         app.login(a.provider, Some(&a));
                     }
-                    if ui.add(ghost("\u{E036}")).on_hover_text("Kontrollera igen").clicked() {
+                    if ui.add(ghost("\u{E036}")).on_hover_text(words.text("Check again")).clicked() {
                         app.readiness.lock().unwrap().remove(&format!("{}:{}", a.provider.as_str(), a.id));
                         app.check_providers();
                     }
@@ -521,31 +521,33 @@ fn accounts(app: &mut JarvisApp, ui: &mut egui::Ui, words: crate::language::Word
 }
 
 pub fn add_account_dialog(app: &mut JarvisApp, ctx: &egui::Context, mut name: String, mut provider: Provider) -> Option<Dialog> {
+    let words = crate::language::Words::new(&app.prefs.ui_language);
     let mut save = false;
     let mut cancel = false;
     let resp = egui::Modal::new(egui::Id::unique("add-account"))
         .frame(egui::Frame::new().fill(pal().page).corner_radius(CornerRadius::same(theme::R_LG)).inner_margin(egui::Margin::same(24)))
         .show(ctx, |ui| {
             ui.set_width(480.0);
-            ui.label(heading("Lägg till konto"));
-            intro(ui, "Kontot får en egen inloggningsmapp. Efter att du sparat öppnas inloggningen i ett eget fönster.");
+            ui.label(heading(words.text("Add account")));
+            intro(ui, words.text("Anton keeps each account’s sign-in files in a separate folder. Saving opens a sign-in window."));
             ui.add_space(6.0);
             crate::dialogs::provider_picker(ui, &mut provider);
-            ui.label(RichText::new("Namn").size(12.0).color(pal().ink2));
-            let resp = ui.add(egui::TextEdit::singleline(&mut name).hint_text("t.ex. Jobb-Max").desired_width(f32::INFINITY));
+            ui.label(RichText::new(words.text("Name")).size(12.0).color(pal().ink2));
+            let resp = ui.add(egui::TextEdit::singleline(&mut name).hint_text(words.text("For example, Work")).desired_width(f32::INFINITY));
             crate::text_menu::attach(resp, &mut name);
             ui.add_space(10.0);
+            let ok = !name.trim().is_empty();
+            let reason = words.text("Enter an account name first.");
+            if !ok {
+                ui.label(RichText::new(reason).size(12.0).color(pal().ink2));
+            }
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let ok = !name.trim().is_empty();
-                    if primary_when(ui, ok, "Spara och logga in", "Ge kontot ett namn först").clicked() {
+                    if primary_when(ui, ok, words.text("Save and sign in"), reason).clicked() {
                         save = true;
                     }
-                    if ui.add(secondary("Avbryt")).clicked() {
+                    if ui.add(secondary(words.text("Cancel"))).clicked() {
                         cancel = true;
-                    }
-                    if !ok {
-                        ui.label(RichText::new("Ge kontot ett namn först").size(12.0).color(pal().ink2));
                     }
                 });
             });
@@ -554,10 +556,8 @@ pub fn add_account_dialog(app: &mut JarvisApp, ctx: &egui::Context, mut name: St
         return None;
     }
     if save {
-        let id = new_id();
-        let dir = app.data_dir.join("accounts").join(&id);
-        let a = Account { id, name: name.trim().to_string(), provider, config_dir: dir.display().to_string(), created_at: now_ms() };
-        if std::fs::create_dir_all(&dir).is_ok() && app.act(app.store.add_account(&a)).is_some() {
+        let result = account::save(&app.store, &app.data_dir, &name, provider, words);
+        if let Some(a) = app.act(result) {
             app.login(provider, Some(&a));
             app.dirty = true;
             app.refresh();

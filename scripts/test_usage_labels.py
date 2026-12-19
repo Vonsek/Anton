@@ -132,3 +132,40 @@ class UsageLabels(unittest.TestCase):
             rendered = template.format(install="agy install", app="agy")
             self.assertIn("Google Antigravity", rendered)
             self.assertEqual(rendered.count("agy install"), 1)
+
+    def test_account_controls_follow_the_language_selection(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        page = source.split("fn accounts(", 1)[1].split("fn keys(", 1)[0]
+        labels = self.labels(page)
+        for key in ("Add account", "Default", "Sign in…", "Check again", "Remove account",
+                    "Name", "Save and sign in", "Cancel", "Enter an account name first."):
+            self.assertIn(key, labels)
+        self.assertIn('words.text("Add account")', page.split("pub fn add_account_dialog(", 1)[1])
+        self.assertIn("Words::new(&app.prefs.ui_language)", page)
+
+    def test_removing_an_account_explains_the_review_consequence(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        accounts = source.split("fn accounts(", 1)[1].split("pub fn add_account_dialog(", 1)[0]
+        labels = self.labels(accounts)
+        title = "Remove {account}?"
+        warning = ("Agents switch to the default account. Sign-in files stay on this computer. "
+                   "If a coding team uses this account for reviews, pending reviews restart.")
+        self.assertIn(title, labels)
+        self.assertIn(warning, labels)
+        for text in self.messages[title]:
+            self.assertEqual(text.format(account="QA · 3").count("QA · 3"), 1)
+        self.assertIn("granskningar", self.messages[warning][self.languages.index("sv")])
+        self.assertIn("ConfirmAction::DeleteAccount", accounts)
+
+    def test_failed_account_setup_surfaces_the_error_before_sign_in(self) -> None:
+        source = (APP / "settings.rs").read_text(encoding="utf-8")
+        dialog = source.split("pub fn add_account_dialog(", 1)[1].split("fn keys(", 1)[0]
+        self.assertNotIn("create_dir_all(&dir).is_ok()", dialog)
+        self.assertIn("account::save(", dialog)
+        self.assertLess(dialog.index("app.act("), dialog.index("app.login("))
+        self.assertLess(dialog.index("app.login("), dialog.index("Some(Dialog::AddAccount"))
+        module = (APP / "settings" / "account.rs").read_text(encoding="utf-8")
+        labels = self.labels(module)
+        for key in ("Could not create the account folder.", "Could not save the account."):
+            self.assertIn(key, labels)
+        self.assertLess(module.index("create_dir_all("), module.index("store.add_account("))
