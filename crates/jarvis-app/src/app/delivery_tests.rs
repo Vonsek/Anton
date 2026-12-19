@@ -258,3 +258,122 @@ fn desktop_delivery_cancelled_while_waiting_does_not_send_or_leave_an_orphan() {
         "cancel left an orphan"
     );
 }
+
+impl Conversation {
+    fn start_edit(&mut self, team: &str) -> Message {
+        let h = &mut self.window;
+        let direct = team == assistant::ID;
+        let to = if direct { "Anton" } else { "Riley" };
+        let row = h.state().store.post_display_message(team, USER, to, "First version").unwrap();
+        h.state_mut().refresh();
+        if direct {
+            h.state_mut().idea = "Unsent draft".into();
+        } else {
+            h.state_mut().ui_for(team).draft = "Unsent draft".into();
+        }
+        h.run_steps(10);
+        h.get_by_label("Edit").click();
+        h.run_steps(4);
+        let draft = if direct { &mut h.state_mut().idea } else { &mut h.state_mut().ui_for(team).draft };
+        assert_eq!(*draft, "First version");
+        *draft = "Saved version".into();
+        h.run_steps(4);
+        row
+    }
+
+    fn wait_for_edit(&mut self, key: &str) {
+        let h = &mut self.window;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.state().sending(key) {
+            assert!(Instant::now() < deadline, "edit worker did not report back");
+            h.run_steps(2);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn desktop_edit_waits_for_the_writer_without_holding_the_composer() {
+    let mut chat = Conversation::new(false);
+    let row = chat.start_edit(assistant::ID);
+    let h = &mut chat.window;
+    let writer = rusqlite::Connection::open(h.state().store.path()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let blocker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(750));
+        writer.execute_batch("ROLLBACK").unwrap();
+    });
+    let started = Instant::now();
+    h.get_by_label("Save changes").click();
+    h.run_steps(4);
+    let elapsed = started.elapsed();
+    let pending = h.state().sending("home");
+    let draft = h.state().idea.clone();
+    blocker.join().unwrap();
+    chat.wait_for_edit("home");
+    let app = chat.window.state();
+    let saved = app.store.message(&row.id).unwrap().unwrap();
+    eprintln!("Save and four frames under a 750ms writer: {elapsed:?}, pending={pending}, saved={}", saved.text);
+    assert!(elapsed < Duration::from_millis(200));
+    assert_eq!(draft, "Saved version");
+    assert_eq!(saved.text, "Saved version", "the Save action was lost behind a writer");
+    assert!(pending);
+    assert_eq!(app.idea, "Unsent draft");
+    assert_eq!(app.store.messages(assistant::ID, 10).unwrap().len(), 1);
+    let anton = app.store.members(assistant::ID).unwrap().remove(0);
+    assert!(app.store.pending_inbox(&anton.id).unwrap().is_empty());
+}
+
+#[test]
+fn desktop_edit_keeps_new_typing_and_the_previous_draft_across_navigation() {
+    let mut chat = Conversation::new(false);
+    let team = chat.open_project();
+    let key = format!("team-{team}");
+    let row = chat.start_edit(&team);
+    let h = &mut chat.window;
+    let writer = rusqlite::Connection::open(h.state().store.path()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    h.get_by_label("Save changes").click();
+    h.run_steps(4);
+    h.state_mut().ui_for(&team).draft = "Another correction".into();
+    h.state_mut().go(Route::Home);
+    h.state_mut().idea = "Different conversation".into();
+    writer.execute_batch("ROLLBACK").unwrap();
+    chat.wait_for_edit(&key);
+    let h = &mut chat.window;
+    assert_eq!(h.state().store.message(&row.id).unwrap().unwrap().text, "Saved version");
+    assert_eq!(h.state().route, Route::Home);
+    assert_eq!(h.state().idea, "Different conversation");
+    assert_eq!(h.state_mut().ui_for(&team).draft, "Another correction");
+    h.state_mut().go(Route::Team(team.clone()));
+    h.run_steps(8);
+    h.get_by_label("Save changes").click();
+    h.run_steps(4);
+    chat.wait_for_edit(&key);
+    let h = &mut chat.window;
+    assert_eq!(h.state().store.message(&row.id).unwrap().unwrap().text, "Another correction");
+    assert_eq!(h.state_mut().ui_for(&team).draft, "Unsent draft");
+    assert_eq!(h.state().store.messages(&team, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn desktop_edit_rejects_a_concurrent_change_and_keeps_both_drafts() {
+    let mut chat = Conversation::new(false);
+    let row = chat.start_edit(assistant::ID);
+    let h = &mut chat.window;
+    let writer = rusqlite::Connection::open(h.state().store.path()).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    h.get_by_label("Save changes").click();
+    h.run_steps(4);
+    let pending = h.state().sending("home");
+    writer.execute("UPDATE messages SET text='From phone' WHERE id=?1", [&row.id]).unwrap();
+    writer.execute_batch("COMMIT").unwrap();
+    chat.wait_for_edit("home");
+    let h = &mut chat.window;
+    assert!(pending);
+    assert_eq!(h.state().store.message(&row.id).unwrap().unwrap().text, "From phone");
+    assert_eq!(h.state().idea, "Saved version");
+    h.get_by_label("Cancel").click();
+    h.run_steps(4);
+    assert_eq!(h.state().idea, "Unsent draft");
+}
