@@ -78,6 +78,7 @@ pub enum ActionKind {
     MemberPaused,
     LockReleased,
     TaskReassigned,
+    TaskBlocked,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -283,7 +284,7 @@ pub fn tick(store: &mut Store, provider: &mut dyn HealProvider, cfg: &MonitorCon
     }
     for team in &teams {
         for task in store.tasks(&team.id)? {
-            handle_stuck_task(store, provider, cfg, &mut state, team, &task, &mut report)?;
+            stuck::handle(store, provider, cfg, team, &task, &mut report, None)?;
         }
     }
     Ok(report)
@@ -682,105 +683,4 @@ fn handle_abandoned_lock(
     )
 }
 
-fn handle_stuck_task(
-    store: &mut Store,
-    provider: &mut dyn HealProvider,
-    cfg: &MonitorConfig,
-    state: &mut MonitorState,
-    team: &Team,
-    task: &Task,
-    report: &mut TickReport,
-) -> Result<()> {
-    if task.status != TaskStatus::InProgress {
-        return Ok(());
-    }
-    let last_comment = store
-        .comments(&task.id)?
-        .into_iter()
-        .map(|c| c.created_at)
-        .max()
-        .unwrap_or(0);
-    let last_activity = task.updated_at.max(task.checkout_at.unwrap_or(0)).max(last_comment);
-    if cfg.now_ms.saturating_sub(last_activity) <= cfg.stuck_task_ms {
-        return Ok(());
-    }
-    // A task with an active checkout holder is moving; do not take it away.
-    if let Some(holder) = &task.checkout_by {
-        if let Some(m) = store.member_by_name(&team.id, holder)? {
-            if store.runtime(&m.id).status.is_busy() {
-                return Ok(());
-            }
-        }
-    }
-    let issue = format!("stuck:{}", task.id);
-    if !can_act(state, cfg, &issue) {
-        return Ok(());
-    }
-    let current = task.assignee.clone().unwrap_or_default();
-    let members = store.members(&team.id)?;
-    let tasks = store.tasks(&team.id)?;
-    let mut candidates: Vec<(usize, String)> = members
-        .into_iter()
-        .filter(|m| {
-            !m.is_lead
-                && !m.name.eq_ignore_ascii_case(&current)
-                && !matches!(store.runtime(&m.id).status, RunStatus::Paused | RunStatus::Error)
-        })
-        .map(|m| {
-            let load = tasks
-                .iter()
-                .filter(|t| {
-                    t.status == TaskStatus::InProgress
-                        && t.assignee.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&m.name))
-                })
-                .count();
-            (load, m.name)
-        })
-        .collect();
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase())));
-    let Some((_, new_assignee)) = candidates.into_iter().next() else {
-        return Ok(());
-    };
-    let attempts = state.issues.get(&issue).map_or(0, Vec::len);
-    if let Some(holder) = &task.checkout_by {
-        let _ = store.release_task_checkout(&task.id, holder);
-    }
-    let mut updated = task.clone();
-    updated.assignee = Some(new_assignee.clone());
-    let updated_ok = store.update_task(&updated);
-    let verified = updated_ok.is_ok() && provider.verify_task_moving(store, task, &new_assignee);
-    if updated_ok.is_ok() {
-        let _ = store.send_message(
-            &team.id,
-            ACTOR,
-            &new_assignee,
-            &format!("Anton tilldelade dig uppgift #{}: {}", task.number, task.title),
-        );
-    }
-    let detail = match updated_ok {
-        Ok(()) => format!(
-            "tilldelade uppgift #{} från {} till {} (ingen aktivitet på {} min)",
-            task.number,
-            if current.is_empty() { "ingen" } else { current.as_str() },
-            new_assignee,
-            cfg.stuck_task_ms / 60_000
-        ),
-        Err(e) => format!("kunde inte tilldela om uppgift #{}: {e}", task.number),
-    };
-    record_action(
-        store,
-        state,
-        cfg,
-        team,
-        report,
-        ActionKind::TaskReassigned,
-        "monitor.task_reassigned",
-        if current.is_empty() { None } else { Some(current) },
-        Some(task.id.clone()),
-        Some(task.number),
-        detail,
-        verified,
-        issue,
-        attempts + 1,
-    )
-}
+pub(crate) mod stuck;

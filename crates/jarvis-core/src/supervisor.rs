@@ -130,6 +130,7 @@ struct Inner {
     capability_at: Option<Instant>,
     capability_busy: bool,
     lab_busy: bool,
+    quiet_checked: HashMap<String, Instant>,
     /// Account switches in a row per member after limit errors (reset on success).
     rotations: HashMap<String, usize>,
     /// Consecutive retries per member after an unsupported-model error (reset on success).
@@ -2262,6 +2263,23 @@ impl Supervisor {
                     }
                 }
             }
+            let check_due = {
+                let mut inner=self.inner.lock().unwrap();
+                if inner.quiet_checked.get(&team_id).is_some_and(|at|at.elapsed()<Duration::from_secs(60)) {
+                    false
+                } else {
+                    inner.quiet_checked.insert(team_id.clone(), Instant::now());
+                    true
+                }
+            };
+            if check_due {
+                if let Err(e) = crate::monitor::stuck::check_team(&s, &team, now_ms(), |id| {
+                    let inner=self.inner.lock().unwrap();
+                    !inner.launched.contains(&team_id) || inner.running.contains_key(id)
+                }) {
+                    eprintln!("Task recovery {team_id}: {e:#}");
+                }
+            }
         }
         Ok(())
     }
@@ -3853,6 +3871,8 @@ fn sanitize(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' }).collect()
 }
 
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 mod workspace_tests;
 
