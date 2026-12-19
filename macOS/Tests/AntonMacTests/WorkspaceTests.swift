@@ -49,6 +49,19 @@ actor FixtureHost: HostTransport {
 final class WorkspaceTests: XCTestCase {
     let link = "https://pc.example.test/?k=" + String(repeating: "a", count: 64)
 
+    func testOwnerChatFollowsTheConfiguredProjectLead() throws {
+        let reply = """
+        {"id":"p","members":[{"name":"Riley","lead":true}],"messages":[
+          {"id":"m1","from":"user","to":"Riley","text":"First","at":1},
+          {"id":"m2","from":"Riley","to":"team","text":"Internal","at":2},
+          {"id":"m3","from":"Riley","to":"user","text":"Reply","at":3},
+          {"id":"m4","from":"user","to":"lead","text":"Second","at":4}]}
+        """
+        let detail = try JSONDecoder().decode(TeamDetail.self, from: Data(reply.utf8))
+        let lines = Present.lines(for: .team("p"), state: nil, detail: detail)
+        XCTAssertEqual(lines.map(\.text), ["First", "Reply", "Second"])
+    }
+
     @MainActor
     func testInvalidHostNeverReceivesCredentials() async {
         let host = FixtureHost()
