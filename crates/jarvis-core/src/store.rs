@@ -668,9 +668,9 @@ impl Store {
             if !self.has_column("org_verified_results", "commit_author")? {
                 tx.execute("ALTER TABLE org_verified_results ADD COLUMN commit_author TEXT NOT NULL DEFAULT ''", [])?;
             }
-            if !self.has_column("org_retired_tests", "result_id")? {
-                tx.execute_batch(include_str!("review_proof/current.sql"))?;
-            }
+            // Existing profiles may have task retirement without project
+            // retirement. The idempotent batch writes only missing objects.
+            tx.execute_batch(include_str!("review_proof/current.sql"))?;
             tx.commit()?;
             Ok(())
         })?;

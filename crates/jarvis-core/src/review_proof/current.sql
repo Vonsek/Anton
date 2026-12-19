@@ -15,6 +15,19 @@ BEGIN
     UPDATE meta SET value='pending' WHERE key='review:cargo:'||OLD.id;
 END;
 
+-- A different folder needs its own test even at the same commit. Preserve
+-- historical results and invalidate only the project whose location changed.
+CREATE TRIGGER IF NOT EXISTS org_retire_project_checks
+AFTER UPDATE OF project_path ON teams
+WHEN NEW.project_path<>OLD.project_path
+BEGIN
+    INSERT OR IGNORE INTO org_retired_tests(result_id)
+      SELECT id FROM org_verified_results
+      WHERE team_id=OLD.id AND kind='test' AND origin='runner';
+    UPDATE meta SET value='pending'
+      WHERE key IN (SELECT 'review:cargo:'||id FROM tasks WHERE team_id=OLD.id);
+END;
+
 -- The latest attempt wins. Inspect its verdict only after selecting the row.
 CREATE VIEW IF NOT EXISTS org_task_test AS
 SELECT t.id AS task_id, t.team_id, v.id AS result_id,
