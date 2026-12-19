@@ -829,11 +829,36 @@ async function openChat(id) {
   else if (S.jarvis_team) await act('read', {team: S.jarvis_team}, false);
 }
 
+// Updating the text around an editor must not disconnect it. Re-focusing a
+// replacement loses the iOS keyboard, undo history and IME composition.
+function keepEditor(main, html, current) {
+  if (!current?.id || !main.contains(current)) return false;
+  const page = document.createElement('template');
+  page.innerHTML = html;
+  let next = page.content.querySelector('#' + CSS.escape(current.id));
+  if (!next || next.value !== current.value) return false;
+  const path = [];
+  while (current !== main) {
+    if (!next || next.tagName !== current.tagName || next.className !== current.className) return false;
+    path.push([current, next]);
+    current = current.parentNode;
+    next = next.parentNode;
+  }
+  if (next !== page.content) return false;
+  for (const [keep, replacement] of path) {
+    while (keep.previousSibling) keep.previousSibling.remove();
+    while (keep.nextSibling) keep.nextSibling.remove();
+    while (replacement.previousSibling) keep.before(replacement.parentNode.firstChild);
+    while (replacement.nextSibling) keep.after(replacement.parentNode.lastChild);
+  }
+  return true;
+}
+
 function render() {
   if (!S) return;
   const ae = document.activeElement;
   const focused = ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT') ? ae.id : null;
-  const caret = focused ? ae.selectionStart : 0;
+  const caret = focused ? [ae.selectionStart, ae.selectionEnd, ae.selectionDirection] : null;
   const th = $('#thread'), atBottom = !th || th.scrollHeight - th.scrollTop - th.clientHeight < 80, keep = th ? th.scrollTop : 0;
   const before = !orb.hidden && !reduced.matches && orb.animate && orb.getBoundingClientRect();
   const full = view === 'goal' || view === 'chat' || view === 'graph' || view === 'agent';
@@ -848,8 +873,15 @@ function render() {
   const entering = !th && view === 'chat';
   const leaving = th && view === 'list';
   const rows = () => Array.from(document.querySelectorAll('#thread .msg[data-at]'));
-  const previous = new Set(rows().map(row=>row.dataset.id));
-  main.innerHTML = html;
+  const oldRows = rows();
+  const previous = new Set(oldRows.map(row=>row.dataset.id));
+  // The rolling history drops the first row as another arrives. Preserve
+  // the visible message, not just its former pixel offset in a shorter list.
+  const edge = !atBottom && th.getBoundingClientRect ? th.getBoundingClientRect().top : null;
+  const anchor = edge === null ? null : oldRows.find(row => row.getBoundingClientRect().top >= edge);
+  const oldTop = anchor?.getBoundingClientRect().top;
+  const retained = focused && keepEditor(main, html, ae);
+  if (!retained) main.innerHTML = html;
   if (view === 'chat') updateGlod();
   if (main.animate && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
     const timing = {duration: 240, easing: 'cubic-bezier(.2,.8,.2,1)'};
@@ -870,11 +902,24 @@ function render() {
     }
   }
   // Someone reading older messages stays where they are; at the bottom, follow new ones.
-  const nt = $('#thread'); if (nt) nt.scrollTop = atBottom ? nt.scrollHeight : keep;
   document.querySelectorAll('textarea').forEach(grow);
+  const nt = $('#thread');
+  if (nt) {
+    nt.scrollTop = atBottom ? nt.scrollHeight : keep;
+    if (anchor) {
+      const row = rows().find(item => item.dataset.id === anchor.dataset.id);
+      if (row) nt.scrollTop += row.getBoundingClientRect().top - oldTop;
+    }
+  }
   document.querySelectorAll('.mic').forEach(bindMic);
   bindGraph();
-  if (focused && $('#' + CSS.escape(focused))) { const t = $('#' + CSS.escape(focused)); t.focus(); t.setSelectionRange(caret, caret); }
+  if (focused && !retained) {
+    const input = $('#' + CSS.escape(focused));
+    if (input) {
+      input.focus({preventScroll:true});
+      input.setSelectionRange(...caret);
+    }
+  }
 }
 
 async function poll() {
@@ -912,9 +957,8 @@ async function pollTeam() {
     if (id === teamId && request >= teamApplied && !T) toast(e.message, true);
   }
 }
-const typing = () => document.activeElement && (document.activeElement.tagName === 'TEXTAREA' || document.activeElement.id === 'search') && document.activeElement.value;
-setInterval(() => { if (!document.hidden && !rec && !typing()) poll(); }, 2500);
-setInterval(() => { if (!document.hidden && !rec && !typing()) pollTeam(); }, 2500);
+setInterval(() => { if (!document.hidden && !rec) poll(); }, 2500);
+setInterval(() => { if (!document.hidden && !rec) pollTeam(); }, 2500);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { poll(); pollTeam(); } });
 poll();
 
