@@ -2014,10 +2014,13 @@ impl Store {
                 rusqlite::TransactionBehavior::Immediate,
             )?;
             for id in ids {
-                tx.execute(
-                    "UPDATE inbox SET delivered_at=?3 WHERE member_id=?1 AND message_id=?2",
+                let changed = tx.execute(
+                    "UPDATE inbox SET delivered_at=?3 WHERE member_id=?1 AND message_id=?2 AND delivered_at IS NULL",
                     params![member_id, id, now],
                 )?;
+                if changed != 1 {
+                    bail!("The queued request is no longer available for this turn.");
+                }
             }
             let cur = tx
                 .query_row(
