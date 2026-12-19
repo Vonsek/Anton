@@ -29,7 +29,7 @@ pub struct Services {
     phone_busy: Arc<AtomicBool>,
     phone_at: Instant,
     phone_since: i64,
-    seen: Option<HashSet<String>>,
+    seen: Option<SeenNotices>,
     pub scan_pending: bool,
     pub desktop: crate::desktop::Notifications,
     spoken_after: i64,
@@ -223,6 +223,42 @@ fn completion_notice(id: &str) -> crate::home::PushItem {
     }
 }
 
+#[derive(Default)]
+struct SeenNotices {
+    actions: HashSet<String>,
+    completed: HashMap<String, Vec<String>>,
+}
+
+impl SeenNotices {
+    fn contains(&self, key: &str) -> bool {
+        if let Some(id) = key.strip_prefix("completed:") {
+            return self.completed.values().flatten().any(|old| old == id);
+        }
+        self.actions.contains(key)
+    }
+
+    fn update_board(
+        &mut self, team: &crate::state::TeamView, initial: bool,
+        fresh: &mut Vec<crate::home::PushItem>,
+    ) {
+        let done = team.tasks.iter().filter(|task| task.status == TaskStatus::Done)
+            .map(|task| task.id.as_str());
+        // Boards are ordered by task number. New messages and edits usually
+        // leave this sequence intact, so compare borrowed IDs before allocating.
+        let previous = self.completed.entry(team.id().to_owned()).or_default();
+        if previous.iter().map(String::as_str).eq(done.clone()) {
+            return;
+        }
+        if !initial {
+            let old: HashSet<_> = previous.iter().map(String::as_str).collect();
+            for id in done.clone().filter(|id| !old.contains(id)) {
+                fresh.push(completion_notice(id));
+            }
+        }
+        *previous = done.map(str::to_owned).collect();
+    }
+}
+
 pub fn notify(app: &mut JarvisApp, ctx: &egui::Context) {
     if let Some(error) = app.services.desktop.error() {
         app.toast_err(error);
@@ -230,20 +266,16 @@ pub fn notify(app: &mut JarvisApp, ctx: &egui::Context) {
     if !std::mem::take(&mut app.services.scan_pending) {
         return;
     }
-    let mut items = crate::home::push_items(app);
-    items.extend(app.snap.teams.iter().flat_map(|team| team.tasks.iter())
-        .filter(|task| task.status == TaskStatus::Done)
-        .map(|task| completion_notice(&task.id)));
-    let keys: HashSet<String> = items.iter().map(|i| i.key.clone()).collect();
-    let Some(seen) = app.services.seen.as_mut() else {
-        // First frame: what already waits is not news.
-        app.services.seen = Some(keys);
-        return;
-    };
-    let fresh: Vec<_> = items.into_iter().filter(|i| !seen.contains(&i.key)).collect();
-    seen.retain(|k| keys.contains(k));
-    for i in &fresh {
-        seen.insert(i.key.clone());
+    let items = crate::home::push_items(app);
+    let initial = app.services.seen.is_none();
+    let seen = app.services.seen.get_or_insert_with(SeenNotices::default);
+    let keys = items.iter().map(|item| item.key.clone()).collect();
+    let mut fresh: Vec<_> = items.into_iter()
+        .filter(|item| !initial && !seen.contains(&item.key)).collect();
+    seen.actions = keys;
+    seen.completed.retain(|id, _| app.snap.teams.iter().any(|team| team.id() == id));
+    for team in &app.snap.teams {
+        seen.update_board(team, initial, &mut fresh);
     }
     if fresh.is_empty() {
         return;
