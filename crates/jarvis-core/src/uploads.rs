@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 /// The largest file the phone app (and the desktop) accepts.
 pub const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Copies bigger than this show a short "Kopierar…" toast while they run on the UI thread.
+/// The synchronous import path shows a copying notice above this size.
 pub const LARGE_COPY_TOAST_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Adds paths that are not already in the list, keeping the first pick/drop order.
@@ -55,14 +55,31 @@ fn sanitize_component(s: &str) -> String {
     }
 }
 
-fn unique_path(dir: &Path, name: &str, ts: i64) -> PathBuf {
-    let mut candidate = dir.join(format!("{ts}-{name}"));
-    let mut n = 2;
-    while candidate.exists() {
-        candidate = dir.join(format!("{ts}-{n}-{name}"));
-        n += 1;
+fn store_file(dir: &Path, name: &str, mut input: impl std::io::Read) -> Result<PathBuf> {
+    let ts = crate::model::now_ms();
+    let mut n = 1u64;
+    let (path, mut file) = loop {
+        let path = if n == 1 { dir.join(format!("{ts}-{name}")) }
+            else { dir.join(format!("{ts}-{n}-{name}")) };
+        match std::fs::File::create_new(&path) {
+            Ok(file) => break (path, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    // A selected file may grow between the metadata check and the copy.
+    let result = std::io::copy(&mut std::io::Read::take(&mut input, MAX_UPLOAD_BYTES + 1), &mut file);
+    drop(file);
+    match result {
+        Ok(size) if size <= MAX_UPLOAD_BYTES => Ok(absolute(&path)),
+        other => {
+            if let Err(cleanup) = std::fs::remove_file(&path) {
+                eprintln!("Could not discard a partial attachment: {cleanup}");
+            }
+            other?;
+            bail!("Filen är för stor (max 50 MB)")
+        }
     }
-    candidate
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -71,6 +88,39 @@ fn absolute(p: &Path) -> PathBuf {
     } else {
         std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
     }
+}
+
+/// Keep only the copies belonging to a confirmed delivery. An early return
+/// during copying, cancellation or persistence drops the entire pending batch.
+#[must_use]
+pub struct PendingUploads(Vec<PathBuf>);
+
+impl PendingUploads {
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    pub fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for PendingUploads {
+    fn drop(&mut self) {
+        for copy in &self.0 {
+            if let Err(error) = std::fs::remove_file(copy) {
+                eprintln!("Could not discard an incomplete attachment: {error}");
+            }
+        }
+    }
+}
+
+pub fn copy_batch(data_dir: &Path, team: &str, paths: &[PathBuf]) -> Result<PendingUploads> {
+    let mut copies = PendingUploads(Vec::with_capacity(paths.len()));
+    for path in paths {
+        copies.0.push(copy_file(data_dir, team, path)?);
+    }
+    Ok(copies)
 }
 
 /// Copies one file the owner picked into the team's uploads folder and returns its
@@ -86,9 +136,8 @@ pub fn copy_file(data_dir: &Path, team_id: &str, source: &Path) -> Result<PathBu
     let name = safe_file_name(&source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
     let dir = uploads_dir(data_dir, team_id);
     std::fs::create_dir_all(&dir).with_context(|| format!("Kunde inte skapa mappen {}", dir.display()))?;
-    let dest = unique_path(&dir, &name, crate::model::now_ms());
-    std::fs::copy(source, &dest).with_context(|| format!("Kunde inte kopiera {}", source.display()))?;
-    Ok(absolute(&dest))
+    let input = std::fs::File::open(source).with_context(|| format!("Kunde inte läsa {}", source.display()))?;
+    store_file(&dir, &name, input).with_context(|| format!("Kunde inte kopiera {}", source.display()))
 }
 
 /// Saves bytes uploaded from the phone into the team's uploads folder and returns its
@@ -100,9 +149,7 @@ pub fn save_bytes(data_dir: &Path, team_id: &str, file_name: &str, bytes: &[u8])
     let name = safe_file_name(file_name);
     let dir = uploads_dir(data_dir, team_id);
     std::fs::create_dir_all(&dir).with_context(|| format!("Kunde inte skapa mappen {}", dir.display()))?;
-    let dest = unique_path(&dir, &name, crate::model::now_ms());
-    std::fs::write(&dest, bytes).with_context(|| format!("Kunde inte spara {}", dest.display()))?;
-    Ok(absolute(&dest))
+    store_file(&dir, &name, bytes).with_context(|| format!("Kunde inte spara {name}"))
 }
 
 /// True when `path` points at a stored upload under `<data_dir>/uploads`.

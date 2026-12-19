@@ -1,6 +1,8 @@
 //! Application state, routing and every user action.
 
 mod stops;
+#[cfg(test)]
+mod delivery_tests;
 
 use crate::state::Snapshot;
 use crate::theme;
@@ -497,8 +499,9 @@ impl JarvisApp {
             return false;
         }
         let Some(uploaded) = self.store_uploads(jarvis_core::assistant::ID, files) else { return false };
-        let result = jarvis_core::assistant::send(&mut self.store, &self.sup, &self.data_dir, text, &uploaded);
+        let result = jarvis_core::assistant::send(&mut self.store, &self.sup, &self.data_dir, text, uploaded.paths());
         let Some(reply) = self.act(result) else { return false };
+        uploaded.commit();
         if self.route == Route::Home { self.reading.latest(); }
         if let Some(reply) = reply.filter(|_| self.route != Route::Home) {
             let first = reply.lines().next().unwrap_or(&reply);
@@ -631,22 +634,13 @@ impl JarvisApp {
     }
 
     /// Copies picked files into the team's uploads folder. None (and a toast) if one fails.
-    fn store_uploads(&mut self, team_id: &str, files: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    fn store_uploads(&mut self, team_id: &str, files: &[PathBuf]) -> Option<jarvis_core::uploads::PendingUploads> {
         let total: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
         if total > jarvis_core::uploads::LARGE_COPY_TOAST_BYTES {
             self.toast_info("Kopierar…");
         }
-        let mut stored = Vec::with_capacity(files.len());
-        for f in files {
-            match jarvis_core::uploads::copy_file(&self.data_dir, team_id, f) {
-                Ok(p) => stored.push(p),
-                Err(e) => {
-                    self.toast_err(format!("Kunde inte bifoga filen: {e:#}"));
-                    return None;
-                }
-            }
-        }
-        Some(stored)
+        let result = jarvis_core::uploads::copy_batch(&self.data_dir, team_id, files);
+        self.act(result)
     }
 
     /// Sends a message with files the owner attached. The lead gets a `Bifogad fil:`
@@ -654,8 +648,10 @@ impl JarvisApp {
     pub fn send_with_files(&mut self, team_id: &str, to: &str, text: &str, files: &[PathBuf]) -> bool {
         if self.check_stopping(team_id) { return false; }
         let Some(uploaded) = self.store_uploads(team_id, files) else { return false };
-        let result=jarvis_core::assistant::send_project(&mut self.store, &self.sup, team_id, to, text, &uploaded);
-        self.act(result).is_some()
+        let result=jarvis_core::assistant::send_project(&mut self.store, &self.sup, team_id, to, text, uploaded.paths());
+        if self.act(result).is_none() { return false; }
+        uploaded.commit();
+        true
     }
 
     pub fn decide(&mut self, perm_id: &str, allow: bool) {
