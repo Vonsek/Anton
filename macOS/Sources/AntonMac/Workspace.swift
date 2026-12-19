@@ -35,7 +35,7 @@ final class Workspace: ObservableObject {
     private var beforeEdit: [ChatID: Draft] = [:]
     private var requested: [ChatID: String] = [:]
     private struct Delivery {
-        let id = UUID()
+        let id: UUID
         let draft: Draft
         let files: [String]?
     }
@@ -168,6 +168,7 @@ final class Workspace: ObservableObject {
                 alert = "Unable to open the Keychain on this Mac."
                 return
             }
+            vault.saveRecovery(nil)
             service = candidate
             _ = reduce(.stateLoaded(snapshot, at: now))
             _ = reduce(.openChat(.jarvis))
@@ -190,6 +191,7 @@ final class Workspace: ObservableObject {
         working = false
         alert = nil
         _ = reduce(.unpaired)
+        vault.saveRecovery(nil)
         do { try vault.clear() }
         catch { alert = "Unable to open the Keychain on this Mac." }
     }
@@ -346,10 +348,20 @@ final class Workspace: ObservableObject {
             if let old = contents.editing, let id = old.messageID {
                 try await service.action(service.api.edit(target, id: id, expected: old.text, text: contents.message))
             } else {
-                let previous = unconfirmed[target]
-                let retry = previous?.draft == contents
+                let previous = unconfirmed[target].flatMap { $0.draft == contents ? $0 : nil }
+                let recovery: DeliveryRecovery
+                do {
+                    recovery = try DeliveryRecovery(saved: vault.recoveryData, pairing: service.api.pairing,
+                                                    chat: target, text: contents.file == nil ? contents.message : nil,
+                                                    inMemoryID: previous?.id)
+                } catch let error as DecodingError {
+                    // A corrupt cache cannot prove whether this is a replay.
+                    // Keep the draft and require another explicit send.
+                    vault.saveRecovery(nil)
+                    throw error
+                }
                 let delivery: Delivery
-                if let previous, retry {
+                if let previous {
                     delivery = previous
                 } else {
                     unconfirmed[target] = nil
@@ -358,13 +370,14 @@ final class Workspace: ObservableObject {
                         files = [try await service.upload(url, to: target)]
                         guard identity == generation else { return }
                     }
-                    delivery = Delivery(draft: contents, files: files)
+                    delivery = Delivery(id: recovery.id, draft: contents, files: files)
                     unconfirmed[target] = delivery
                 }
+                vault.saveRecovery(recovery.pending)
                 // A failed reply can follow an accepted delivery. A manual retry
                 // may already be visible in Windows history, so never predict a
                 // second bubble or upload the same file a second time.
-                if !retry {
+                if !recovery.retry {
                     // Windows trims the text before adding the first attachment line.
                     // A quote without a typed body still has a trailing paragraph break.
                     var expected = contents.message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -378,7 +391,8 @@ final class Workspace: ObservableObject {
                     contents.message, to: target, files: delivery.files, deliveryID: delivery.id
                 ))
                 guard identity == generation else { return }
-                if !retry {
+                vault.saveRecovery(recovery.confirmed)
+                if !recovery.retry {
                     _ = reduce(.sendAcknowledged(target, localID: pending, messageID: reply.messageID, at: now))
                 }
                 unconfirmed[target] = nil

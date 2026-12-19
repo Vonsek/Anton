@@ -6,6 +6,8 @@ import XCTest
 @MainActor
 final class MemoryVault: LinkVault {
     var value: Pairing?
+    var recoveryData: Data?
+    func saveRecovery(_ data: Data?) { recoveryData = data }
     func read() throws -> Pairing? { value }
     func save(_ link: Pairing) throws { value = link }
     func clear() throws { value = nil }

@@ -46,4 +46,119 @@ final class RecoveryTests: XCTestCase {
             XCTAssertNotEqual(keys[1], keys[2], "An acknowledged delivery must not absorb a later identical message")
         }
     }
+
+    @MainActor
+    func testRestartKeepsSeparateRetriesForIdenticalTextUntilEachIsAcknowledged() async throws {
+        let vault = MemoryVault()
+        let host = FixtureHost()
+        let first = Workspace(vault: vault, transport: host)
+        await first.pair(link)
+        let text = "Identical in both chats"
+        for chat in [ChatID.jarvis, .team("p")] {
+            await first.open(chat)
+            first.draft.text = text
+            await host.loseNextAnswer()
+            await first.send()
+        }
+        struct Marker: Decodable { let id: UUID; let scope: Data; let fingerprint: Data }
+        let bytes = try XCTUnwrap(vault.recoveryData)
+        let stored = String(decoding: bytes, as: UTF8.self)
+        XCTAssertFalse(stored.contains(text))
+        XCTAssertFalse(stored.contains("pc.example.test"))
+        XCTAssertFalse(stored.contains(String(repeating: "a", count: 64)))
+        let markers = try JSONDecoder().decode([Marker].self, from: bytes)
+        XCTAssertEqual(Set(markers.map(\.scope)).count, 2)
+        XCTAssertEqual(Set(markers.map(\.fingerprint)).count, 2)
+        XCTAssertTrue(markers.allSatisfy { $0.scope.count == 32 && $0.fingerprint.count == 32 })
+
+        for chat in [ChatID.team("p"), .jarvis] {
+            let reopened = Workspace(vault: vault, transport: host)
+            await reopened.restore()
+            await reopened.open(chat)
+            reopened.draft.text = text
+            await reopened.send()
+            XCTAssertNil(reopened.alert)
+            XCTAssertTrue(reopened.state.pending[chat, default: []].isEmpty)
+        }
+        let writes = await host.requests.filter { $0.url?.path == "/api/say" }
+        let keys = try writes.map { try XCTUnwrap($0.value(forHTTPHeaderField: "Idempotency-Key")) }
+        let saved = markers.map { $0.id.uuidString }
+        XCTAssertEqual(keys, saved + Array(saved.reversed()))
+        XCTAssertNil(vault.recoveryData)
+    }
+
+    func testRestartExcludesOtherHostsChangedTextRotatedKeysAndUploads() throws {
+        let first = try Pairing.desktopLink(address: link).get()
+        var other = first
+        other.baseURL = try XCTUnwrap(URL(string: "https://another.example.test"))
+        var rotated = first
+        rotated.key = String(repeating: "b", count: 64)
+        let note = "> Initial question\n\nFollow up"
+        let initial = try DeliveryRecovery(saved: nil, pairing: first, chat: .jarvis, text: note, inMemoryID: nil)
+        let retry = try DeliveryRecovery(saved: initial.pending, pairing: first, chat: .jarvis, text: note, inMemoryID: nil)
+        XCTAssertEqual(retry.id, initial.id)
+        XCTAssertTrue(retry.retry)
+        let variations: [(Pairing, String?)] = [(other, note), (rotated, note), (first, "Changed"), (first, nil)]
+        for (pairing, text) in variations {
+            let fresh = try DeliveryRecovery(saved: initial.pending, pairing: pairing, chat: .jarvis,
+                                             text: text, inMemoryID: nil)
+            XCTAssertNotEqual(fresh.id, initial.id)
+            XCTAssertFalse(fresh.retry)
+        }
+        let upload = try DeliveryRecovery(saved: nil, pairing: first, chat: .jarvis, text: nil, inMemoryID: nil)
+        XCTAssertNil(upload.pending)
+        let fileRetry = try DeliveryRecovery(saved: nil, pairing: first, chat: .jarvis, text: nil, inMemoryID: upload.id)
+        XCTAssertEqual(fileRetry.id, upload.id)
+        XCTAssertTrue(fileRetry.retry)
+    }
+
+    @MainActor
+    func testUnconfirmedDeliveryIsRecordedBeforeSendingAndRemovedOnDisconnect() async throws {
+        let vault = MemoryVault()
+        let host = FixtureHost()
+        let model = Workspace(vault: vault, transport: host)
+        await model.pair(link)
+        model.draft.text = "Held request"
+        await host.holdNextResponse()
+        let request = Task { await model.send() }
+        for _ in 0..<200 {
+            if await host.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await host.waiting
+        let before = vault.recoveryData
+        model.disconnect()
+        XCTAssertNil(vault.recoveryData)
+        await host.releaseResponse()
+        await request.value
+        XCTAssertTrue(waiting)
+        XCTAssertNotNil(before)
+        XCTAssertNil(vault.recoveryData)
+        await model.pair(link)
+        model.draft.text = "Held request"
+        await model.send()
+        let writes = await host.requests.filter { $0.url?.path == "/api/say" }
+        let keys = try writes.map { try XCTUnwrap($0.value(forHTTPHeaderField: "Idempotency-Key")) }
+        XCTAssertEqual(Set(keys).count, 2)
+    }
+
+    @MainActor
+    func testInvalidLocalMetadataRequiresASecondExplicitSend() async {
+        let vault = MemoryVault()
+        let host = FixtureHost()
+        let model = Workspace(vault: vault, transport: host)
+        await model.pair(link)
+        vault.recoveryData = Data("invalid".utf8)
+        model.draft.text = "Review this request"
+        await model.send()
+        let writes = await host.requests.filter { $0.url?.path == "/api/say" }
+        XCTAssertTrue(writes.isEmpty)
+        XCTAssertNotNil(model.alert)
+        XCTAssertEqual(model.draft.text, "Review this request")
+        XCTAssertNil(vault.recoveryData)
+        await model.send()
+        let retry = await host.requests.filter { $0.url?.path == "/api/say" }
+        XCTAssertEqual(retry.count, 1)
+        XCTAssertNil(model.alert)
+    }
 }
