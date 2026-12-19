@@ -71,9 +71,14 @@ pub(super) fn write(db: &Connection, plan: &Plan) -> Result<()> {
             attach.execute(params![id, link.id, link.team, link.number, position])?;
         }
     }
+    // Every new stage has at least one link. Stop at the first missing or
+    // unfinished task instead of grouping every project's tasks under the lock.
     db.execute(
-        "UPDATE org_goals SET status='done' WHERE owner=?1 AND id IN (
-       SELECT goal_id FROM org_goal_progress WHERE done=total)",
+        "UPDATE org_goals SET status='done' WHERE owner=?1 AND NOT EXISTS (
+            SELECT 1 FROM org_goal_members link
+            LEFT JOIN tasks t ON t.id=link.task_id AND t.team_id=link.team_id AND t.number=link.number
+            WHERE link.goal_id=org_goals.id AND t.status IS NOT 'done'
+        )",
         [owner],
     )?;
     db.execute(
@@ -161,7 +166,7 @@ pub(super) fn read(store: &Store, owner: &str) -> Result<Option<Roadmap>> {
     let mut query=store.conn().prepare(
         "SELECT root.title,g.id,g.title,g.acceptance,l.number,p.name,t.title,t.assignee,t.status,p.project_path,
                 (SELECT tested_revision FROM org_task_test WHERE task_id=t.id AND team_id=t.team_id)
-         FROM org_goals root JOIN org_goals g ON g.parent_id=root.id
+         FROM org_goals root JOIN org_goals g ON g.owner=root.owner AND g.level=1 AND g.parent_id=root.id
          JOIN org_goal_tasks l ON l.goal_id=g.id
          LEFT JOIN tasks t ON t.id=l.task_id AND t.team_id=l.team_id AND t.number=l.number
          LEFT JOIN teams p ON p.id=t.team_id

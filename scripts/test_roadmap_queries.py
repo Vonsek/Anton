@@ -1,5 +1,6 @@
-"""Run the scheduler's actual watched-goal query on a disposable board."""
+"""Exercise roadmap reads, progress updates and scheduler queries on disposable boards."""
 
+import re
 import sqlite3
 import statistics
 import time
@@ -41,6 +42,62 @@ class WatchedGoalQuery(unittest.TestCase):
             FROM org_goal_tasks""", ("a" * 40,))
         db.commit()
         return db
+
+    def measure_tree_lookup(
+        self, db: sqlite3.Connection, sql: str, owner: str
+    ) -> tuple[list[tuple[object, ...]], int]:
+        calls = 0
+
+        def count_steps() -> int:
+            nonlocal calls
+            calls += 1
+            return 0
+
+        db.set_progress_handler(count_steps, 1000)
+        try:
+            rows = db.execute(sql, (owner,)).fetchall()
+        finally:
+            db.set_progress_handler(None, 0)
+        return rows, calls * 1000
+
+    def test_snapshot_reads_only_the_requested_project(self) -> None:
+        db = self.board(20, 200, 8_000)
+        db.execute("INSERT INTO teams VALUES('empty','empty','','','ask',1,0)")
+        db.execute("DELETE FROM tasks WHERE id='task-0'")
+        db.execute("UPDATE org_verified_results SET status='fail' WHERE task_id='task-20'")
+        source = (CORE / "roadmap/tree.rs").read_text(encoding="utf-8")
+        statement = re.search(r'"(SELECT root\.title,g\.id[^"]+)"', source)
+        self.assertIsNotNone(statement)
+        for team in ("empty", "0"):
+            with self.subTest(team=team):
+                rows, steps = self.measure_tree_lookup(db, statement[1], team)
+                if team == "empty":
+                    self.assertEqual(rows, [])
+                else:
+                    self.assertEqual([row[4] for row in rows], list(range(1, 201)))
+                    self.assertIsNone(rows[0][8], "a deleted task retains its place")
+                    self.assertIsNone(rows[1][10], "failed evidence cannot be displayed as tested")
+                    self.assertEqual(rows[2][10], "a" * 40)
+                print(f"SQLite {sqlite3.sqlite_version}, roadmap with {len(rows)} of 4000 links, "
+                      f"one lookup <{steps + 1000} steps")
+                self.assertLess(steps, 10_000 + len(rows) * 200)
+
+    def test_saving_a_plan_only_counts_its_own_tasks(self) -> None:
+        db = self.board(20, 200, 8_000)
+        source = (CORE / "roadmap/tree.rs").read_text(encoding="utf-8")
+        statement = re.search(r'"(UPDATE org_goals SET status=[^"]+)"', source)
+        self.assertIsNotNone(statement)
+        db.execute("DELETE FROM tasks WHERE id='task-0'")
+        for owner, expected in (("0", "open"), ("1", "done")):
+            with self.subTest(owner=owner):
+                _, steps = self.measure_tree_lookup(db, statement[1], owner)
+                self.assertEqual(db.execute("SELECT status FROM org_goals WHERE owner=?", (owner,)).fetchall(),
+                                 [(expected,), (expected,)])
+                self.assertEqual(db.execute("SELECT status FROM org_goals WHERE owner='2'").fetchall(),
+                                 [("open",), ("open",)])
+                print(f"SQLite {sqlite3.sqlite_version}, finalizing one of 20 plans with {expected} tasks, "
+                      f"one update <{steps + 1000} steps")
+                self.assertLess(steps, 40_000)
 
     def test_idle_tick_does_not_repeat_the_whole_goal_for_every_link(self) -> None:
         db = self.board(20, 200, 80_000)
