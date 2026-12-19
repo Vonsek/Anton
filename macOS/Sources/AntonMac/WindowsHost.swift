@@ -98,9 +98,11 @@ struct Service: Sendable {
         return try Response.decode(type, status: status, body: data)
     }
 
-    func action(_ request: URLRequest) async throws {
+    @discardableResult
+    func action(_ request: URLRequest) async throws -> ActionReply {
         let result = try await decode(ActionReply.self, request)
         guard result.ok else { throw JarvisError.decoding }
+        return result
     }
 
     func upload(_ file: URL, to chat: ChatID) async throws -> String {

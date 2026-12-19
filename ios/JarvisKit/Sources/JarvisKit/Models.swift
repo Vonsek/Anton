@@ -345,13 +345,16 @@ public struct TeamDetail: Decodable, Equatable, Sendable {
 public struct ActionReply: Decodable, Equatable, Sendable {
     public var ok: Bool
     public var message: String
+    /// The persisted owner row for a keyed send on supported Windows hosts.
+    public var messageID: String?
 
-    enum CodingKeys: String, CodingKey { case ok, message }
+    enum CodingKeys: String, CodingKey { case ok, message, messageID = "messageId" }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ok = c.value(.ok, false)
         message = c.value(.message, "")
+        messageID = c.value(.messageID, nil as String?)
     }
 }
 
