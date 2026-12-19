@@ -290,21 +290,26 @@ impl JarvisApp {
         }
         app.check_providers();
         app.prefs = jarvis_core::prefs::Prefs::load(&app.store);
-        let direct = jarvis_core::assistant::ensure(&mut app.store, &app.data_dir);
-        if let Some(chat) = app.act(direct) {
-            if app.sup.preflight(&chat.id)?.is_empty() {
-                let launch = app.sup.launch(&chat.id, LaunchOptions::default());
-                app.act(launch);
-            }
-        }
-        app.start_phone_app();
-        app.adopt_auto_mode();
-        for problem in app.sup.relaunch_after_update(true) {
-            app.toast_err(format!("Kunde inte starta om teamet efter uppdateringen. {problem}"));
-        }
+        app.restore_conversations()?;
         app.start_jarvis_team();
         app.start_snapshot_reader(&cc.egui_ctx)?;
         Ok(app)
+    }
+
+    fn restore_conversations(&mut self) -> anyhow::Result<()> {
+        let direct = jarvis_core::assistant::ensure(&mut self.store, &self.data_dir);
+        if let Some(chat) = self.act(direct) {
+            if self.sup.preflight(&chat.id)?.is_empty() {
+                let launch = self.sup.launch(&chat.id, LaunchOptions::default());
+                self.act(launch);
+            }
+        }
+        self.start_phone_app();
+        self.adopt_auto_mode();
+        for problem in self.sup.relaunch_after_update(true) {
+            self.toast_err(format!("Kunde inte starta om teamet efter uppdateringen. {problem}"));
+        }
+        Ok(())
     }
 
     /// Anton improves itself without being asked: its own team is created and started
