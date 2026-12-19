@@ -40,6 +40,14 @@ pub(crate) fn reviewer_changed(s: &Store, task: &Task) -> Result<()> {
 }
 
 pub(crate) fn begin(s: &Store, task: &Task) -> Result<()> {
+    // A previous attempt for this task must not occupy the project's only
+    // slot after a new review starts. An unrelated review keeps its place.
+    if automatic::queued(s, &task.team_id)?.is_some_and(|job| job.task == task.id) {
+        s.conn().execute(
+            "DELETE FROM meta WHERE key=?1",
+            [automatic::queue_key(&task.team_id)],
+        )?;
+    }
     let source = PathBuf::from(s.team(&task.team_id)?.project_path);
     if lab::Check::project(&source)?.is_some() {
         s.set_meta(&key(&task.id), "pending")?;

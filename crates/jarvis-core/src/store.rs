@@ -1476,14 +1476,20 @@ impl Store {
     }
 
     pub fn update_task(&self, t: &Task) -> Result<()> {
-        let old = self.task(&t.id).ok();
-        self.retry_write(|| {
+        let old = self.retry_write(|| {
             if t.title.trim().is_empty() {
                 bail!("Uppgiften behöver en titel");
             }
-            let reassigned = old
-                .as_ref()
-                .is_some_and(|o| assignee_changed(o.assignee.as_deref(), t.assignee.as_deref()));
+            // Board edits and their review round must commit together, just
+            // like agent edits. Direct board completion stays an owner action.
+            let tx = self.conn.is_autocommit().then(|| {
+                rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            }).transpose()?;
+            let old = self.task(&t.id)?;
+            if t.status == TaskStatus::Review {
+                self.check_independent_review(t, "[board]", None)?;
+            }
+            let reassigned = assignee_changed(old.assignee.as_deref(), t.assignee.as_deref());
             if reassigned || matches!(t.status, TaskStatus::Review | TaskStatus::Done) {
                 self.conn.execute(
                     "UPDATE tasks SET title=?2, description=?3, status=?4, assignee=?5, updated_at=?6, \
@@ -1496,19 +1502,27 @@ impl Store {
                     params![t.id, t.title.trim(), t.description, t.status.as_str(), t.assignee, now_ms()],
                 )?;
             }
-            Ok(())
-        })?;
-        if let Some(old) = old {
-            if old.status != t.status {
-                crate::supervisor::record_learn_task_change(self, &old.team_id, &old.id, old.number, Some(old.status), t.status);
+            if let Some(tx) = tx {
+                tx.commit()?;
             }
+            Ok(old)
+        })?;
+        if old.status != t.status {
+            crate::supervisor::record_learn_task_change(self, &old.team_id, &old.id, old.number, Some(old.status), t.status);
         }
         Ok(())
     }
 
     pub fn set_task_status(&self, id: &str, status: TaskStatus) -> Result<()> {
-        let old = self.task(id).ok();
-        self.retry_write(|| {
+        let old = self.retry_write(|| {
+            let tx = self.conn.is_autocommit().then(|| {
+                rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)
+            }).transpose()?;
+            let old = self.task(id)?;
+            if status == TaskStatus::Review && old.status != status {
+                let next = Task { status, ..old.clone() };
+                self.check_independent_review(&next, "[board]", None)?;
+            }
             let n = if matches!(status, TaskStatus::Review | TaskStatus::Done) {
                 self.conn.execute(
                     "UPDATE tasks SET status=?2, updated_at=?3, checkout_by=NULL, checkout_at=NULL WHERE id=?1",
@@ -1523,12 +1537,13 @@ impl Store {
             if n == 0 {
                 bail!("Uppgiften finns inte");
             }
-            Ok(())
-        })?;
-        if let Some(old) = old {
-            if old.status != status {
-                crate::supervisor::record_learn_task_change(self, &old.team_id, &old.id, old.number, Some(old.status), status);
+            if let Some(tx) = tx {
+                tx.commit()?;
             }
+            Ok(old)
+        })?;
+        if old.status != status {
+            crate::supervisor::record_learn_task_change(self, &old.team_id, &old.id, old.number, Some(old.status), status);
         }
         Ok(())
     }

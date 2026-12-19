@@ -234,6 +234,108 @@ fn a_board_edit_rolls_back_if_its_review_marker_cannot_be_saved() {
     s.set_task_status(&changed.id, TaskStatus::InProgress).unwrap();
     assert!(s.set_task_status(&changed.id, TaskStatus::Review).is_err());
     assert_eq!(s.task(&changed.id).unwrap().status, TaskStatus::InProgress);
+
+    // Neither write can survive the failure of the other one.
+    let before = marker(s, &changed.id).unwrap();
+    s.conn().execute_batch(
+        "DROP TRIGGER reject_review;
+         CREATE TRIGGER reject_move BEFORE UPDATE ON tasks
+         WHEN NEW.status='review' BEGIN SELECT RAISE(ABORT,'disk error'); END;",
+    ).unwrap();
+    assert!(s.update_task(&changed).is_err());
+    assert!(s.set_task_status(&changed.id, TaskStatus::Review).is_err());
+    assert_eq!(marker(s, &changed.id).unwrap(), before);
+}
+
+#[test]
+fn a_board_edit_during_reviewer_replacement_preserves_owner_access_without_approval() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let team = &f.team.id;
+    let mut reviewer = s.member_by_name(team, "reviewer").unwrap().unwrap();
+    let original = marker(s, &f.task.id).unwrap();
+    s.delete_member(&reviewer.id).unwrap();
+    let mut edited = s.task(&f.task.id).unwrap();
+    edited.description = "Check the revised owner requirements".into();
+    s.update_task(&edited).unwrap();
+    s.set_task_status(&edited.id, TaskStatus::InProgress).unwrap();
+    s.set_task_status(&edited.id, TaskStatus::Review).unwrap();
+    assert_eq!(s.task(&edited.id).unwrap().description, edited.description);
+
+    let mut verdict = edited.clone();
+    verdict.status = TaskStatus::Done;
+    assert!(s.update_task_checked(&verdict, "reviewer", false).is_err());
+    reviewer.id = new_id();
+    s.add_member(&reviewer).unwrap();
+    assert_ne!(marker(s, &edited.id).unwrap(), original);
+    assert!(s.update_task_checked(&verdict, "reviewer", false).is_err());
+    automatic::permission(s, team, Path::new(&f.team.project_path), true).unwrap();
+    automatic::request(s, &reviewer, &serde_json::json!({"number":edited.number})).unwrap();
+    automatic::queued(s, team).unwrap().unwrap().ensure_current(s, team).unwrap();
+}
+
+#[test]
+fn a_project_folder_change_retires_tested_status_and_approval_even_for_the_same_commit() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let team = &f.team.id;
+    f.run("before-move").unwrap();
+    let receipt = || latest_runner_test(s, team, Some(&f.task.id)).unwrap();
+    let mut renamed = f.team.clone();
+    renamed.name.push_str(" renamed");
+    s.update_team(&renamed).unwrap();
+    let previous = receipt().unwrap();
+    assert_eq!(previous.commit_sha, f.head);
+
+    // Keep the Git revision and file bytes identical. Only the trusted location changed.
+    let moved = f.dir.path().join("moved");
+    fs::rename(&f.team.project_path, &moved).unwrap();
+    renamed.project_path = moved.to_str().unwrap().into();
+    s.update_team(&renamed).unwrap();
+    assert!(receipt().is_none(), "the replacement folder inherited a tested badge");
+    assert!(f.approval().is_err(), "the replacement folder inherited permission to approve");
+    fs::rename(&moved, &f.team.project_path).unwrap();
+    s.update_team(&f.team).unwrap();
+    assert!(receipt().is_none());
+    assert!(f.approval().is_err());
+    let history: i64 = s.conn().query_row(
+        "SELECT count(*) FROM org_verified_results WHERE id=?1", [&previous.id], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(history, 1, "the original evidence must remain available for audit");
+    f.run("after-move").unwrap();
+    assert_ne!(receipt().unwrap().id, previous.id);
+    f.approval().unwrap();
+}
+
+#[test]
+fn a_profile_with_task_retirement_already_installed_gains_project_retirement_once() {
+    let f = Fixture::new();
+    let db = f.dir.path().join("previous.db");
+    f.store.conn().backup("main", &db, rusqlite::backup::NO_PROGRESS).unwrap();
+    {
+        let previous = Store::open(&db).unwrap();
+        previous.conn().execute_batch("DROP TRIGGER IF EXISTS org_retire_project_checks").unwrap();
+        previous.conn().execute(
+            "INSERT INTO org_verified_results(
+              id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+             VALUES('old-test',?1,?2,'test',?3,'main','pass','check','fixture',10,'runner')",
+            rusqlite::params![f.team.id, f.task.id, f.head],
+        ).unwrap();
+        previous.set_meta(&key(&f.task.id), "old-proof").unwrap();
+    }
+    let current = Store::open(&db).unwrap();
+    let version = current.data_version();
+    assert!(version > 0);
+    let reader = Store::open_reader(&db, std::time::Duration::from_secs(1)).unwrap();
+    let reopened = Store::open(&db).unwrap();
+    assert_eq!(current.data_version(), version, "normal opens must not write");
+    let active = || latest_runner_test(&reader, &f.team.id, Some(&f.task.id)).unwrap().is_some();
+    assert!(active(), "upgrading must preserve results for the same project");
+    let mut moved = f.team.clone();
+    moved.project_path = f.dir.path().join("another").to_str().unwrap().into();
+    reopened.update_team(&moved).unwrap();
+    assert!(!active(), "an upgraded profile still credited the previous folder");
+    assert_eq!(current.get_meta(&key(&f.task.id)).as_deref(), Some("pending"));
 }
 
 #[test]
