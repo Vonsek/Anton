@@ -11,6 +11,8 @@ use jarvis_core::supervisor::{LaunchOptions, Resolver, Supervisor};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+mod roadmap_board;
+
 struct Env {
     tmp: Option<tempfile::TempDir>,
     dir: PathBuf,
