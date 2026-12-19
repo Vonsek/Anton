@@ -255,6 +255,8 @@ let lastHtml = '', S = null, view = 'list', teamId = null, T = null, drafts = {}
 const stLabel = {working:'Arbetar', waiting:'Vantar pa ditt OK', error:'Fel', idle:'Vantar', paused:'Pausad', offline:'Avstangd'};
 const stWord = s => stLabel[s] || s || '';
 let searchQ = '', searchHits = [], searchTimer = null;
+// Compare accepted replies instead of dropping slow replies on every polling interval.
+let teamSent = 0, teamApplied = 0, stateSent = 0, stateApplied = 0;
 let speakOn = localStorage.getItem('speak') !== '0';
 let convOn = false; // A microphone session only exists on the current page.
 let conv = null;
@@ -812,7 +814,7 @@ async function stopWork(id) {
 
 // Messages that arrive while a chat is open are read; no act() here, it would poll again.
 function markOpenChatRead() {
-  if (view !== 'chat' || !teamId) return;
+  if (view !== 'chat' || !teamId || (teamId !== 'jarvis' && T?.id !== teamId)) return;
   const id = teamId === 'jarvis' ? S.jarvis_team : teamId;
   const t = S.teams.find(x => x.id === id);
   if (t && t.unread) { t.unread = 0; api('/api/read', {team: id}).catch(() => {}); }
@@ -821,9 +823,10 @@ function markOpenChatRead() {
 async function openChat(id) {
   convCancelPending();
   searchQ = ''; searchHits = [];
+  teamApplied = teamSent; // Invalidate the previous visit, including A → B → A.
   view = 'chat'; teamId = id; T = null; gzoom = 1; agentName = null; render();
-  if (id !== 'jarvis') { await pollTeam(); act('read', {team: id}, false); }
-  else if (S.jarvis_team) act('read', {team: S.jarvis_team}, false);
+  if (id !== 'jarvis') await pollTeam();
+  else if (S.jarvis_team) await act('read', {team: S.jarvis_team}, false);
 }
 
 function render() {
@@ -875,19 +878,39 @@ function render() {
 }
 
 async function poll() {
+  const request = ++stateSent;
   try {
-    S = await api('/api/state');
+    const next = await api('/api/state');
+    if (request <= stateApplied) return;
+    stateApplied = request;
+    S = next;
     $('#dot').className = 'dot ok'; $('#conn').textContent = 'Live';
     const newest = S.jarvis.filter(m => m.from !== 'user').at(-1);
     if (newest) { if (firstLoad) lastSpoken = newest.at; else if (newest.at > lastSpoken) { lastSpoken = newest.at; if (speakOn || convOn) say(newest.text); } }
     firstLoad = false;
     markOpenChatRead();
     render();
-  } catch (e) { $('#dot').className = 'dot bad'; $('#conn').textContent = 'Når inte datorn'; }
+  } catch (e) {
+    if (request < stateApplied) return;
+    stateApplied = request;
+    $('#dot').className = 'dot bad'; $('#conn').textContent = 'Når inte datorn';
+  }
 }
 async function pollTeam() {
   if (!['chat', 'graph', 'agent'].includes(view) || !teamId || teamId === 'jarvis') return;
-  try { T = await api('/api/team?id=' + encodeURIComponent(teamId)); render(); } catch (e) {}
+  const id = teamId, request = ++teamSent;
+  try {
+    const next = await api('/api/team?id=' + encodeURIComponent(id));
+    if (id !== teamId || request <= teamApplied) return;
+    if (next.id !== id) throw new Error('Datorn svarade för fel projekt.');
+    const first = !T;
+    teamApplied = request;
+    T = next;
+    render();
+    if (first && view === 'chat') await act('read', {team: id}, false);
+  } catch (e) {
+    if (id === teamId && request >= teamApplied && !T) toast(e.message, true);
+  }
 }
 const typing = () => document.activeElement && (document.activeElement.tagName === 'TEXTAREA' || document.activeElement.id === 'search') && document.activeElement.value;
 setInterval(() => { if (!document.hidden && !rec && !typing()) poll(); }, 2500);

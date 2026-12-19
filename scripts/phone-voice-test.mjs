@@ -23,7 +23,9 @@ function el() {
   };
 }
 
-function makeEnv(reducedMotion = false) {
+function makeEnv(reducedMotion = false, holdTeams = false) {
+  const teamRequests = [];
+  const stateRequests = [];
   const elements = new Map();
   const listeners = { click: [], input: [], change: [], visibilitychange: [] };
   const doc = {
@@ -78,8 +80,18 @@ function makeEnv(reducedMotion = false) {
       sent.push({ url: u, body: JSON.parse(opts.body || '{}') });
       return okJson({ ok: true, message: 'Skickat' });
     }
-    if (u.startsWith('/api/state')) return okJson(state);
-    if (u.startsWith('/api/team')) return okJson({ messages: [], perms: [], members: [], name: 'Alpha' });
+    if (u.startsWith('/api/state')) {
+      if (stateRequests.active) return new Promise(resolve => stateRequests.push(json => resolve(okJson(json))));
+      return okJson(state);
+    }
+    if (u.startsWith('/api/team')) {
+      const id = new URL(u, 'https://anton.test').searchParams.get('id');
+      const detail = { id, messages: [], perms: [], members: [], name: id === 'A' ? 'Alpha' : 'Beta' };
+      if (!holdTeams) return okJson(detail);
+      return new Promise(resolve => teamRequests.push(text => resolve(okJson({
+        ...detail, messages: [{ id: text, from: 'lead', to: 'user', text, at: 1 }],
+      }))));
+    }
     return okJson({ ok: true, message: 'Klart' });
   };
 
@@ -98,11 +110,11 @@ function makeEnv(reducedMotion = false) {
     get view(){return view}, set view(v){view=v}, get teamId(){return teamId}, set teamId(v){teamId=v},
     get drafts(){return drafts}, get attached(){return attached}, get convStarting(){return convStarting},
     searchList(q, state) { searchQ = q; S = state; return renderList(); },
-    select(m) { chooseMessage(m); }, bubbles, openChat, finishConv, stopConv, startConv, send, sendText, convCancelPending, convTarget
+    select(m) { chooseMessage(m); }, bubbles, openChat, poll, pollTeam, finishConv, stopConv, startConv, send, sendText, convCancelPending, convTarget
   };`;
   vm.runInContext(script + exportTail, sandbox);
   return {
-    doc, phone: sandbox.__phone, sent, requests, state, media, tracks, speech, utterances,
+    doc, phone: sandbox.__phone, sent, requests, teamRequests, stateRequests, state, media, tracks, speech, utterances,
     get proc() { return proc; },
     voicePending,
     resolveVoice(payload, ok = true) { const f = voicePending.shift(); assert(f, 'expected a pending /api/voice request'); f(payload, ok); },
@@ -330,4 +342,54 @@ for (const reduced of [false, true]) {
   await phone.send('jarvis','Visa mig');
   assert.equal(sent[0].body.text,'> Anton: Två saker\n\nVisa mig');
 }
-console.log('phone tests: 12 passed');
+
+// A delayed global state request must not replace a more recent conversation.
+{
+  const {phone, doc, state, stateRequests} = makeEnv();
+  await settle();
+  await phone.openChat('jarvis');
+  await settle();
+  stateRequests.active = true;
+  const first = phone.poll(), second = phone.poll();
+  const reply = text => ({...state, jarvis: [{id:text, from:'Anton', text, at:2}]});
+  stateRequests[1](reply('Current state'));
+  await second;
+  stateRequests[0](reply('Stale state'));
+  await first;
+  const html = doc.querySelector('#main').innerHTML;
+  assert.ok(html.includes('Current state') && !html.includes('Stale state'), 'state moved backwards');
+}
+// A slow previous request must not paint or acknowledge another project's messages.
+{
+  const {phone, requests, doc, teamRequests} = makeEnv(false, true);
+  await settle();
+  const first = phone.openChat('A');
+  const second = phone.openChat('B');
+  assert.equal(teamRequests.length, 2);
+  teamRequests[1]('Beta current');
+  await second;
+  await settle();
+  teamRequests[0]('Alpha stale');
+  await first;
+  await settle();
+  assert.equal(phone.teamId, 'B');
+  const chat = doc.querySelector('#main').innerHTML;
+  assert.ok(chat.includes('Beta current') && !chat.includes('Alpha stale'), 'late Alpha overwrote Beta');
+  const acknowledgements = requests.filter(r => r.url === '/api/read').map(r => JSON.parse(r.opts.body).team);
+  assert.deepEqual(acknowledgements, ['B'], 'read receipt for a chat that never loaded');
+}
+// Ignore out-of-order replies even for two refreshes of the same chat.
+{
+  const {phone, doc, teamRequests} = makeEnv(false, true);
+  await settle();
+  const opening = phone.openChat('A');
+  const newer = phone.pollTeam();
+  teamRequests[1]('New revision');
+  await newer;
+  teamRequests[0]('Old revision');
+  await opening;
+  await settle();
+  const chat = doc.querySelector('#main').innerHTML;
+  assert.ok(chat.includes('New revision') && !chat.includes('Old revision'), 'chat moved backwards');
+}
+console.log('phone conversation and navigation checks passed');
