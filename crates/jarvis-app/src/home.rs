@@ -418,34 +418,33 @@ fn running(app: &mut JarvisApp, ui: &mut egui::Ui) {
 
 /// Tasks that were finished today, newest first.
 fn done_today(app: &mut JarvisApp, ui: &mut egui::Ui) {
-    let today = theme::day_rail(now_ms()).0;
-    let mut rows: Vec<(i64, String, String, Task)> = app
-        .snap
-        .teams
-        .iter()
-        .flat_map(|t| {
-            let today = today.clone();
-            t.tasks.iter().filter(move |k| k.status == TaskStatus::Done && theme::day_rail(k.updated_at).0 == today).map(move |k| (k.updated_at, t.id().to_string(), t.team().name.clone(), k.clone()))
-        })
-        .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
-    section(ui, "Klart i dag", Some(rows.len()));
-    if rows.is_empty() {
+    let tasks = app.snap.teams.iter().enumerate().flat_map(|(team, view)| {
+        view.tasks.iter().enumerate().map(move |(row, task)| ((team, row), task.status, task.updated_at))
+    });
+    let completed = crate::goal::daily::for_day(chrono::Local::now().date_naive(), tasks);
+    section(ui, "Klart i dag", Some(completed.count));
+    if completed.latest.is_empty() {
         ui.label(RichText::new("Inget klart än i dag.").size(14.0).color(pal().ink2));
         return;
     }
     let many = app.snap.teams.len() > 1;
-    for (_, team_id, team, task) in rows.into_iter().take(8) {
+    let mut chosen = None;
+    for (team, row) in completed.latest {
+        let view = &app.snap.teams[team];
+        let task = &view.tasks[row];
         ui.horizontal(|ui| {
             ui.label(RichText::new("\u{E182}").size(14.0).color(pal().green));
             let text = format!("#{} {}", task.number, task.title);
             let r = ui.add(egui::Label::new(RichText::new(text).size(14.0).color(pal().ink)).truncate().sense(Sense::click()));
-            let r = if many { r.on_hover_text(&team) } else { r };
+            let r = if many { r.on_hover_text(&view.team().name) } else { r };
             if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                app.go(Route::Team(team_id.clone()));
-                crate::dialogs::open_task(app, &task);
+                chosen = Some((view.id().to_owned(), task.clone()));
             }
         });
+    }
+    if let Some((id, task)) = chosen {
+        app.go(Route::Team(id));
+        crate::dialogs::open_task(app, &task);
     }
 }
 

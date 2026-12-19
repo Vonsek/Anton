@@ -528,8 +528,15 @@ pub fn clock(ms: i64) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DAY_LABELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The day rail above a conversation: "Idag · tisdag 16 december" and the week number.
 pub fn day_rail(ms: i64) -> (String, String) {
+    #[cfg(test)]
+    DAY_LABELS.set(DAY_LABELS.get() + 1);
     use chrono::Datelike;
     let Some(t) = chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&chrono::Local)) else {
         return (String::new(), String::new());

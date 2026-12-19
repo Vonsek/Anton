@@ -368,6 +368,36 @@ fn desktop_welcome_mesh_budget() {
 }
 
 #[test]
+fn desktop_home_large_board_keeps_calendar_work_bounded() {
+    let env = seed();
+    seed_jarvis(&env);
+    let db = rusqlite::Connection::open(env.dir.join("jarvis.db")).unwrap();
+    db.execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<9000)
+         INSERT INTO tasks(id,team_id,number,title,description,status,assignee,created_by,created_at,updated_at)
+         SELECT 'older-'||i,?1,100+i,'Older task '||i,'','done','engine','lead',i,i FROM n",
+        [&env.team_id],
+    ).unwrap();
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Home);
+    h.run_steps(28);
+    assert!(h.query_by_label("Klart i dag").is_some());
+    let mut times = Vec::new();
+    let mut formats = 0;
+    for _ in 0..40 {
+        crate::theme::DAY_LABELS.set(0);
+        let start = std::time::Instant::now();
+        h.step();
+        times.push(start.elapsed().as_micros());
+        formats = formats.max(crate::theme::DAY_LABELS.get());
+    }
+    times.sort_unstable();
+    println!("Desktop home, 9007 tasks: at most {formats} date labels per frame, median {} us, p95 {} us", times[19],times[37]);
+    assert!(formats < 64, "formatted the entire history to draw today's sidebar");
+    assert_eq!(h.state().snap.team(&env.team_id).unwrap().tasks.len(), 9007);
+}
+
+#[test]
 fn desktop_large_history_does_not_duplicate_the_board_on_every_frame() {
     let env = seed();
     let db = rusqlite::Connection::open(env.dir.join("jarvis.db")).unwrap();
