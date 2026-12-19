@@ -270,6 +270,9 @@ enum MemAction {
     CancelEdit,
 }
 
+#[cfg(test)]
+mod private_notes;
+
 pub fn memory(app: &mut JarvisApp, ui: &mut egui::Ui) {
     let changed = collapsible_section(ui, "project-advice", "Vad Anton har lärt sig", "", false, |ui| {
         use jarvis_core::shadow::Version;
