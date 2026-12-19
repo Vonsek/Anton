@@ -58,7 +58,8 @@ final class DesktopRenderingTests: XCTestCase {
     func testDesktopTitleUsesItsBundledSerif() {
         _ = NSApplication.shared
         _ = Desktop(model: Workspace(vault: MemoryVault(), transport: PreviewHost(welcome: true)))
-        XCTAssertNotNil(NSFont(name: "InstrumentSerif-Regular", size: 43))
+        let heading = NSFont(name: "InstrumentSerif-Italic", size: 43)
+        XCTAssertEqual(heading?.fontName, "InstrumentSerif-Italic")
     }
 
     @MainActor
