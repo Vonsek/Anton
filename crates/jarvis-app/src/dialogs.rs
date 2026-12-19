@@ -1584,7 +1584,10 @@ mod task_creation_tests {
 
     fn draft(dir: &std::path::Path, triggers: &str) -> Harness<'static, JarvisApp> {
         let db = dir.join("jarvis.db");
-        let sup = Supervisor::new(db.clone(), dir.into(), "fixture".into(), Arc::new(|_| None));
+        let resolver = Arc::new(|_| Some(jarvis_core::providers::CliCommand {
+            program: "never-run-fixture".into(), prefix_args: vec![],
+        }));
+        let sup = Supervisor::new(db.clone(), dir.into(), "fixture".into(), resolver);
         let mut app = JarvisApp::headless(&egui::Context::default(), dir.into(), sup).unwrap();
         app.prefs.ui_language = "en".into();
         let team = Team {
@@ -1669,5 +1672,33 @@ mod task_creation_tests {
         assert_eq!(tasks[1].status, TaskStatus::InProgress);
         assert_eq!(tasks[2].id, "other");
         assert_eq!(tasks[2].status, TaskStatus::Todo);
+    }
+
+    #[test]
+    fn rejected_assignee_notification_rolls_back_the_draft_and_retries_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = draft(dir.path(), "CREATE TRIGGER reject_notification BEFORE INSERT ON inbox
+            BEGIN SELECT RAISE(ABORT, 'notification rejected'); END;");
+        // Only register a fixture team. The dialog harness never ticks the supervisor.
+        h.state().sup.launch(TEAM, LaunchOptions::default()).unwrap();
+        assert!(h.state().sup.is_launched(TEAM));
+        let lead = h.state().store.lead(TEAM).unwrap();
+        let Some(Dialog::Task(d)) = &mut h.state_mut().dialog else { panic!("missing editor") };
+        d.task.assignee = Some(lead.name.clone());
+        submit(&mut h);
+        let Some(Dialog::Task(d)) = &h.state().dialog else { panic!("draft lost on inbox failure") };
+        assert_eq!(d.task.assignee.as_deref(), Some(lead.name.as_str()));
+        assert!(h.state().store.messages(TEAM, 10).unwrap().is_empty());
+        assert!(h.state().store.pending_inbox(&lead.id).unwrap().is_empty());
+        check_retry(&mut h, dir.path(), "DROP TRIGGER reject_notification;");
+        let tasks = h.state().store.tasks(TEAM).unwrap();
+        assert_eq!(tasks[1].assignee.as_deref(), Some(lead.name.as_str()));
+        let messages = h.state().store.messages(TEAM, 10).unwrap();
+        let inbox = h.state().store.pending_inbox(&lead.id).unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(messages[0].id, inbox[0].id);
+        assert_eq!(messages[0].to, lead.name);
+        assert!(messages[0].text.contains(&tasks[1].title));
     }
 }
