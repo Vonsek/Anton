@@ -330,17 +330,30 @@ impl Voice {
     }
 
     pub fn stop_conversation(&mut self) {
-        if !self.conversation {
+        if self.conversation {
+            self.cancel_input();
+        }
+    }
+
+    /// Discard audio without transcribing. A worker already in flight owns
+    /// the old result queue and cannot publish into a later session.
+    pub(crate) fn cancel_input(&mut self) {
+        if !self.conversation && self.phase == Phase::Idle {
             return;
         }
-        self.conversation = false;
-        self.conv_jobs.cancel_all();
         self.stream = None;
-        self.conv_pending.clear();
-        self.samples.lock().unwrap().clear();
-        self.interrupt_run_ms = 0;
+        self.samples = Arc::default();
+        self.results = Arc::default();
         *self.level.lock().unwrap() = 0.0;
         self.phase = Phase::Idle;
+        if self.conversation {
+            self.conversation = false;
+            self.conv_jobs.cancel_all();
+            self.conv_pending.clear();
+            self.chunker.reset();
+            self.interrupt_run_ms = 0;
+            self.stop_speaking();
+        }
     }
 
     /// Collects the single finished conversation transcription, if any. Results from a
@@ -462,12 +475,12 @@ impl Voice {
             return;
         }
         let Phase::Listening(started) = self.phase else { return };
-        self.stream = None;
-        *self.level.lock().unwrap() = 0.0;
         if started.elapsed().as_secs_f32() < 0.4 {
-            self.phase = Phase::Idle;
+            self.cancel_input();
             return;
         }
+        self.stream = None;
+        *self.level.lock().unwrap() = 0.0;
         self.phase = Phase::Transcribing;
         let samples = std::mem::take(&mut *self.samples.lock().unwrap());
         let wav = wav_16k(&samples, self.rate);
@@ -490,6 +503,9 @@ impl Voice {
     /// Reads `text` aloud with a Windows voice. A new line stops the one before.
     pub fn speak(&mut self, text: &str, voice: &str, rate: i32) {
         self.stop_speaking();
+        if self.speaker.is_some() {
+            return;
+        }
         let clean: String = text.chars().filter(|c| !matches!(c, '`' | '*' | '#' | '_')).take(1200).collect();
         let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
         let pick = if voice.trim().is_empty() {
@@ -509,9 +525,23 @@ impl Voice {
     }
 
     pub fn stop_speaking(&mut self) {
-        if let Some(mut c) = self.speaker.take() {
-            let _ = c.kill();
+        let Some(mut child) = self.speaker.take() else { return };
+        if let Err(error) = child.kill() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                eprintln!("Unable to stop the Windows speaker: {error}");
+                self.speaker = Some(child);
+            }
+            return;
         }
+        if let Err(error) = child.wait() {
+            eprintln!("Unable to reap the Windows speaker: {error}");
+        }
+    }
+}
+
+impl Drop for Voice {
+    fn drop(&mut self) {
+        self.stop_speaking();
     }
 }
 

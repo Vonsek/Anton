@@ -37,6 +37,7 @@ pub struct Services {
     pub voice: crate::voice::Voice,
     pub voice_target: Option<String>,
     voice_key_down: bool,
+    voice_key_capture: bool,
     /// Upcoming events for the morning brief, fetched once at start.
     pub calendar: Arc<Mutex<Option<Vec<jarvis_core::connect::Event>>>>,
     calendar_asked: bool,
@@ -69,6 +70,7 @@ impl Default for Services {
             voice: Default::default(),
             voice_target: None,
             voice_key_down: false,
+            voice_key_capture: false,
             calendar: Arc::default(),
             calendar_asked: false,
         }
@@ -341,8 +343,18 @@ pub(crate) fn voice(app: &mut JarvisApp, ctx: &egui::Context) {
     if app.services.voice.is_conversation() && !app.prefs.voice_conversation {
         app.services.voice.stop_conversation();
     }
-    if !app.prefs.voice_input && !app.prefs.voice_conversation {
-        return;
+    if !app.prefs.voice_input || app.prefs.voice_conversation {
+        // A disabled or replaced session must not deliver into the next one.
+        if !app.services.voice.is_conversation() {
+            app.services.voice.cancel_input();
+        }
+        app.services.voice_target = None;
+        app.services.voice_key_capture = false;
+        // A key held through a mode change must be released before recording.
+        app.services.voice_key_down = true;
+        if !app.prefs.voice_conversation {
+            return;
+        }
     }
     if app.prefs.voice_conversation {
         if !app.services.voice.is_conversation() {
@@ -358,19 +370,17 @@ pub(crate) fn voice(app: &mut JarvisApp, ctx: &egui::Context) {
             .services
             .voice
             .tick_conversation_with_sup(&prefs, &app.data_dir, Some(app.sup.clone()));
-    } else if app.services.voice.is_conversation() {
-        app.services.voice.stop_conversation();
-    }
-    if app.prefs.voice_input && !app.prefs.voice_conversation {
+    } else {
         let key = egui::Key::from_name(&app.prefs.voice_key).unwrap_or(egui::Key::F9);
         let down = ctx.input(|i| i.key_down(key));
-        if down && !app.services.voice_key_down {
+        if down && !app.services.voice_key_down && app.services.voice.phase == crate::voice::Phase::Idle {
             let target = match &app.route {
                 crate::app::Route::Team(id) => Some(id.clone()),
                 _ => None,
             };
             start_listening(app, target);
-        } else if !down && app.services.voice_key_down {
+            app.services.voice_key_capture = matches!(app.services.voice.phase, crate::voice::Phase::Listening(_));
+        } else if !down && app.services.voice_key_capture {
             stop_listening(app);
         }
         app.services.voice_key_down = down;
@@ -410,6 +420,9 @@ pub fn deliver_voice(app: &mut JarvisApp, target_team: Option<&str>, text: &str)
 }
 
 pub fn start_listening(app: &mut JarvisApp, target_team: Option<String>) {
+    if !app.prefs.voice_input || app.prefs.voice_conversation || app.services.voice.phase != crate::voice::Phase::Idle {
+        return;
+    }
     app.services.voice_target = target_team;
     if let Err(e) = app.services.voice.start() {
         app.services.voice_target = None;
@@ -418,11 +431,23 @@ pub fn start_listening(app: &mut JarvisApp, target_team: Option<String>) {
 }
 
 pub fn stop_listening(app: &mut JarvisApp) {
+    app.services.voice_key_capture = false;
+    if app.services.voice.is_conversation() {
+        return;
+    }
+    if !app.prefs.voice_input {
+        app.services.voice.cancel_input();
+        app.services.voice_target = None;
+        return;
+    }
     let prefs = app.prefs.clone();
     let key = crate::voice::key_name(&prefs.stt_service).and_then(|k| app.store.secret_value(k));
     app.services
         .voice
         .finish_with_sup(prefs, key, app.data_dir.clone(), Some(app.sup.clone()));
+    if app.services.voice.phase == crate::voice::Phase::Idle {
+        app.services.voice_target = None;
+    }
 }
 
 /// Only read the conversation with Anton aloud.
