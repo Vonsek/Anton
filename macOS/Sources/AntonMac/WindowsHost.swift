@@ -39,6 +39,8 @@ final class WindowsHost: NSObject, HostTransport, URLSessionTaskDelegate {
 
 @MainActor
 protocol LinkVault {
+    var recoveryData: Data? { get }
+    func saveRecovery(_ data: Data?)
     func read() throws -> Pairing?
     func save(_ link: Pairing) throws
     func clear() throws
@@ -46,6 +48,11 @@ protocol LinkVault {
 
 /// Store the host and key together, so editing preferences cannot redirect a saved key.
 struct MacKeychain: LinkVault {
+    // This cache holds opaque retry markers only. The pairing remains in the Keychain.
+    private static let recoveryKey = "org.antonlocal.mac.unconfirmed.v1"
+    var recoveryData: Data? { UserDefaults.standard.data(forKey: Self.recoveryKey) }
+    func saveRecovery(_ data: Data?) { UserDefaults.standard.set(data, forKey: Self.recoveryKey) }
+
     private struct Failure: Error { let code: OSStatus }
     private var query: [String: CFTypeRef] {
         [kSecClass as String: kSecClassGenericPassword,
