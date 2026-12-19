@@ -141,6 +141,67 @@ fn same_files_on_a_new_git_commit_need_new_tests_and_new_approval() {
 }
 
 #[test]
+fn replacing_a_reviewer_cannot_reuse_the_previous_report_or_test() {
+    use crate::{model::{now_ms, Account}, portable::PortableMember};
+    for change in ["import", "remove", "rename", "account", "delete-account"] {
+        let mut f = Fixture::new();
+        let team = &f.team.id;
+        let mut reviewer = f.store.member_by_name(team, "reviewer").unwrap().unwrap();
+        let account = Account {
+            id: new_id(), name: "Review fixture".into(), provider: reviewer.provider,
+            config_dir: String::new(), created_at: now_ms(),
+        };
+        f.store.add_account(&account).unwrap();
+        if change == "delete-account" {
+            reviewer.account_id = Some(account.id.clone());
+            f.store.update_member(&reviewer).unwrap();
+        }
+        f.run("first").unwrap();
+        let first = marker(&f.store, &f.task.id).unwrap();
+        f.store.add_comment(&f.task.id, "reviewer", "TEST PASS: original report").unwrap();
+        f.store.update_member(&reviewer).unwrap();
+        assert_eq!(marker(&f.store, &f.task.id).unwrap(), first, "re-saving reset a valid review");
+        assert!(latest_runner_test(&f.store, team, Some(&f.task.id)).unwrap().is_some());
+        match change {
+            "import" => {
+                let roster = f.store.members(team).unwrap();
+                let input: Vec<_> = roster.iter().filter(|m| !m.is_lead)
+                    .map(|m| PortableMember::from_member(m, None)).collect();
+                f.store.replace_members(team, &input).unwrap();
+            }
+            "remove" => {
+                f.store.delete_member(&reviewer.id).unwrap();
+                reviewer.id = new_id();
+                f.store.add_member(&reviewer).unwrap();
+            }
+            "rename" => {
+                reviewer.name = "previous".into();
+                f.store.update_member(&reviewer).unwrap();
+                reviewer.name = "reviewer".into();
+                f.store.update_member(&reviewer).unwrap();
+            }
+            "account" => {
+                reviewer.account_id = Some(account.id.clone());
+                f.store.update_member(&reviewer).unwrap();
+            }
+            "delete-account" => f.store.delete_account(&account.id).unwrap(),
+            _ => unreachable!(),
+        }
+        assert_ne!(marker(&f.store, &f.task.id).unwrap(), first, "{change} reused review round");
+        assert!(latest_runner_test(&f.store, team, Some(&f.task.id)).unwrap().is_none());
+        let next = f.store.member_by_name(team, "reviewer").unwrap().unwrap();
+        assert!(f.store.pending_inbox(&next.id).unwrap().iter().any(|m| m.text.contains("Review #")));
+        assert!(f.approval().is_err(), "{change} reused the previous test");
+        f.run("fresh").unwrap();
+        let mut task = f.task.clone();
+        task.status = TaskStatus::Done;
+        assert!(f.store.update_task_checked(&task, "reviewer", false).is_err(),
+            "{change} credited a report written before the latest test");
+        f.approval().unwrap();
+    }
+}
+
+#[test]
 fn changing_review_service_retires_test_evidence_until_the_new_round_passes() {
     let f = Fixture::new();
     let latest = || latest_runner_test(&f.store, &f.team.id, Some(&f.task.id)).unwrap();

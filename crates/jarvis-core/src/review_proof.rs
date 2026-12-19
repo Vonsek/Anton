@@ -90,6 +90,7 @@ pub(crate) fn require(s: &Store, t: &Task, candidate: Option<&str>) -> Result<()
 
 pub mod automatic;
 mod revision;
+pub(crate) mod roster;
 
 pub fn verify_rust(s: &Store, team: &str, snapshot: &Path, run: &Path) -> Result<PathBuf> {
     verify_scoped(s, team, snapshot, run, lab::Check::Rust, None, || true)

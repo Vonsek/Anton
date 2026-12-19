@@ -1491,6 +1491,8 @@ mod tests {
         assert_eq!(call_tool(&ctx, &mut s, "update_task", &done)["isError"], true);
         reviewer.provider = Provider::Antigravity;
         s.update_member(&reviewer).unwrap();
+        assert_eq!(call_tool(&ctx, &mut s, "update_task", &done)["isError"], true, "old service report survived");
+        assert_eq!(call_tool(&ctx, &mut s, "comment_task", &report)["isError"], false);
         assert_eq!(call_tool(&ctx, &mut s, "update_task", &done)["isError"], false);
         assert_eq!(call_tool(&ctx, &mut s, "update_task", &review)["isError"], false);
         assert_eq!(call_tool(&ctx, &mut s, "update_task", &done)["isError"], true);

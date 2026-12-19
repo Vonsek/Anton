@@ -808,8 +808,18 @@ impl Store {
     }
 
     pub fn delete_account(&self, id: &str) -> Result<()> {
-        self.conn.execute("UPDATE members SET account_id=NULL WHERE account_id=?1", [id])?;
-        self.conn.execute("DELETE FROM accounts WHERE id=?1", [id])?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn, rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let teams = tx.prepare(
+            "SELECT team_id FROM members WHERE name='reviewer' AND account_id=?1"
+        )?.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute("UPDATE members SET account_id=NULL WHERE account_id=?1", [id])?;
+        tx.execute("DELETE FROM accounts WHERE id=?1", [id])?;
+        for team in teams {
+            crate::review_proof::roster::account_removed(self, &team)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -995,10 +1005,17 @@ impl Store {
         if m.is_lead {
             bail!("Teamet har redan en lead");
         }
-        Self::insert_member_tx(&self.conn, m)
+        crate::review_proof::roster::edit(self, &m.team_id, || Self::insert_member_tx(&self.conn, m))
     }
 
     pub fn update_member(&self, m: &Member) -> Result<()> {
+        crate::review_proof::roster::edit(self, &m.team_id, || self.edit_member(m))
+    }
+
+    fn edit_member(&self, m: &Member) -> Result<()> {
+        if self.member(&m.id)?.team_id != m.team_id {
+            bail!("The member belongs to another team.");
+        }
         crate::portable::validate_member_name(&m.name)?;
         if let Some(other) = self.member_by_name(&m.team_id, &m.name)? {
             if other.id != m.id {
@@ -1034,29 +1051,31 @@ impl Store {
         if m.is_lead {
             bail!("Leaden kan inte tas bort. Byt modell eller prompt i stället.");
         }
-        self.conn.execute("DELETE FROM members WHERE id=?1", [id])?;
-        Ok(())
+        crate::review_proof::roster::edit(self, &m.team_id, || {
+            self.conn.execute("DELETE FROM members WHERE id=?1", [id])?;
+            Ok(())
+        })
     }
 
     /// Replaces all non-lead members (members JSON import). The lead is kept.
     pub fn replace_members(&mut self, team_id: &str, incoming: &[PortableMember]) -> Result<Vec<String>> {
-        let mut warnings = Vec::new();
-        let lead = self.lead(team_id)?;
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM members WHERE team_id=?1 AND is_lead=0", [team_id])?;
-        let mut pos = 1;
-        for p in incoming {
-            if p.is_lead() || p.name.eq_ignore_ascii_case(&lead.name) {
-                warnings.push(format!("{} hoppades över: leaden byts inte via JSON", p.name));
-                continue;
+        crate::review_proof::roster::edit(self, team_id, || {
+            let mut warnings = Vec::new();
+            let lead = self.lead(team_id)?;
+            self.conn.execute("DELETE FROM members WHERE team_id=?1 AND is_lead=0", [team_id])?;
+            let mut pos = 1;
+            for p in incoming {
+                if p.is_lead() || p.name.eq_ignore_ascii_case(&lead.name) {
+                    warnings.push(format!("{} hoppades över: leaden byts inte via JSON", p.name));
+                    continue;
+                }
+                let (m, w) = p.to_member(team_id, pos);
+                warnings.extend(w);
+                Self::insert_member_tx(&self.conn, &m)?;
+                pos += 1;
             }
-            let (m, w) = p.to_member(team_id, pos);
-            warnings.extend(w);
-            Self::insert_member_tx(&tx, &m)?;
-            pos += 1;
-        }
-        tx.commit()?;
-        Ok(warnings)
+            Ok(warnings)
+        })
     }
 
     // ---------- runtime ----------
@@ -1140,6 +1159,14 @@ impl Store {
             "SELECT {TASK_COLS} FROM tasks WHERE team_id=?1 ORDER BY number"
         ))?;
         let rows = st.query_map([team_id], task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn pending_reviews(&self, team: &str) -> Result<Vec<Task>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM tasks WHERE team_id=?1 AND status='review' ORDER BY number"
+        ))?;
+        let rows = st.query_map([team], task_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

@@ -38,7 +38,7 @@ pub(crate) struct Job {
 fn trust_key(team: &str) -> String {
     format!("lab:trust:{team}")
 }
-fn queue_key(team: &str) -> String {
+pub(super) fn queue_key(team: &str) -> String {
     format!("lab:queued:{team}")
 }
 
