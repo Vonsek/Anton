@@ -59,7 +59,7 @@ The Windows UI tests use fictional projects. Set `JARVIS_SHOTS` to an empty fold
 <details>
 <summary>Accounts and providers</summary>
 
-- Etiketter: `Inställningar`, `Motorer`, `Kontrollera igen`, `Logga in…`, `Konton`, `+ Lägg till konto`, `API-nycklar`, `+ Lägg till nyckel`, `Namn på nyckel`, `Värde`, `Spara krypterat`, `Flytta från Agent Teams AI`, `Mallar`, `Om Anton`, `Abonnemang och förbrukning`, `Återställd, uppdateras vid nästa tur`
+- Etiketter: `Inställningar`, `Motorer`, `Kontrollera igen`, `Logga in…`, `Konton`, `Lägg till konto`, `API-nycklar`, `Lägg till nyckel`, `Namn på nyckel`, `Värde`, `Spara krypterat`, `Flytta från Agent Teams AI`, `Mallar`, `Om Anton`, `Abonnemang och förbrukning`, `Återställd, uppdateras vid nästa tur`
 - Sample values · `Jobb-Max`, `78 % kvar`, `12 % kvar`, `61 % kvar`, `19 % kvar`, `50 % kvar`, `Inga bedömda Go-körningar ännu.`, `Sparsam`, `Smart`, `Max`
 - Screenshots · `10-providers.png`, `11-konton.png`, `12-nycklar.png`, `13-flytta.png`, `14-mallar.png`, `15-om.png`, `19b-budget.png`, `19f-forbrukning.png`
 
