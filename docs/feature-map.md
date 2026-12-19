@@ -24,6 +24,10 @@ Open **Settings → About → Database backups**. Choose **Restore to a new fold
 
 Keep this folder private. It contains database records such as conversations, project settings and permissions. External project files, attachments and login files live separately. Restoring a database copy does not switch profiles or start a team.
 
+### Reset a test permission
+
+Under **Settings → Usage → Project tools**, a damaged automatic test permission disables that permission. **Reset test permission** (Swedish `Återställ testbehörighet`) removes the saved permission and its pending request for this project. The other conversations remain available. Only allow automatic tests again for a trusted project. Tests run on a copy with your operating system permissions.
+
 ## Voice and connected devices
 
 Enable remote access on Windows and use the private HTTPS address on your own devices. Treat the pairing link as confidential. Send a test notification from General settings if you want to check Windows notifications.
