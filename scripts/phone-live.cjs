@@ -407,6 +407,60 @@ async function liveDraft(browser) {
   await page.close();
 }
 
+async function interruptedHistory(browser) {
+  const {page, state, errors, receipts} = await phone(browser, 'en');
+  const log = Array.from({length:120}, (_, i) => ({
+    id:'entry-' + i, from:'Anton', to:'user', text:'Older message ' + i, at:55,
+  }));
+  state.jarvis = log.slice(-40);
+  await page.evaluate(() => poll());
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const requests = [];
+  await page.route('**/api/history?*', async route => {
+    const until = new URL(route.request().url()).searchParams.get('until');
+    requests.push(until);
+    if (requests.length === 1) {
+      await gate;
+      return route.fulfill({status:503, json:{error:'History interrupted'}});
+    }
+    const end = log.findIndex(row => row.id === until) + 1;
+    return route.fulfill({json:{team:'home',messages:log.slice(Math.max(0, end - 60),end)}});
+  });
+  await page.locator('.start[data-team="jarvis"]').click();
+  const box = page.locator('#in-jarvis');
+  await box.fill('Keep this draft');
+  await page.waitForLoadState('networkidle');
+  const read = [{team:'home',through:'entry-119'}];
+  assert.deepEqual(receipts, read);
+  const thread = page.locator('#thread');
+  const earlier = page.getByRole('button', {name:'Earlier messages'});
+  await thread.evaluate(t => { t.scrollTop = 0; });
+  const pending = page.waitForRequest('**/api/history?*');
+  await earlier.click();
+  await pending;
+  let keptRows;
+  try {
+    state.jarvis = [...state.jarvis.slice(1), {id:'arrival',from:'Anton',to:'user',text:'Unread',at:56}];
+    state.teams[0].unread = 1;
+    await page.evaluate(() => poll());
+    keptRows = await thread.locator('.msg').count();
+  } finally { release(); }
+  await page.getByText('History interrupted').waitFor({timeout:3000});
+  await page.evaluate(() => poll());
+  await page.waitForLoadState('networkidle');
+  const after = await thread.evaluate(t => t.scrollTop);
+  assert.deepEqual({after, keptRows, receipts}, {after:0, keptRows:40, receipts:read},
+    'a failed history request must keep the reading position and leave new replies unread');
+  assert.equal(await box.inputValue(), 'Keep this draft');
+  await earlier.click();
+  await thread.locator('.msg[data-id="entry-22"]').waitFor({timeout:3000});
+  assert.deepEqual(requests,['entry-80','entry-81']);
+  assert.deepEqual(receipts, read);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function pageThroughHistory(browser) {
   const {page, state, errors, receipts} = await phone(browser, 'en');
   const all = Array.from({length:159}, (_, i) => ({
@@ -627,6 +681,8 @@ async function main() {
   for (const engine of [chromium, webkit]) {
     const browser = await engine.launch(engine === chromium ? {channel:'chrome', chromiumSandbox:true} : {});
     try {
+      await interruptedHistory(browser);
+      console.log(engine.name(), 'unavailable history preserved reading position and unseen replies');
       await pageThroughHistory(browser);
       console.log(engine.name(), 'earlier pages preserved the draft and read position');
       await retryDisplayedFailure(browser);

@@ -780,6 +780,12 @@ function renderList() {
   return h;
 }
 
+// A page turn is provisional. Keep the current messages visible and readable
+// until Windows returns the new page. null here means the live conversation.
+function displayedHistory() {
+  return historyPage?.loadingFrom === undefined ? historyPage : historyPage.loadingFrom;
+}
+
 function renderChat() {
   const isJ = teamId === 'jarvis';
   const t = isJ ? null : S.teams.find(x => x.id === teamId);
@@ -788,12 +794,14 @@ function renderChat() {
   const lead = T?.members?.find(member => member.lead)?.name || 'lead';
   const list = isJ ? S.jarvis : T ? T.messages.filter(m =>
     (m.from === 'user' && (m.to === lead || m.to === 'lead')) || m.to === 'user') : [];
-  const older = historyPage?.messages;
-  const shown = historyPage ? older : list.slice(-60);
+  const current = displayedHistory();
+  const older = current?.messages;
+  const shown = current ? older : list.slice(-60);
   const boundary = shown?.[0]?.id;
-  const more = boundary && shown.length >= (!historyPage && isJ ? 40 : 60);
-  const earlier = more ? '<div class="history-nav"><button ' + attr({a:'earlier', anchor:boundary}) + '>' + label('Earlier messages') + '</button></div>' : '';
-  const newer = historyPage?.newer?.length && older ? '<button data-a="newer">' + label('Newer messages') + '</button>' : '';
+  const more = boundary && shown.length >= (!current && isJ ? 40 : 60);
+  const paging = current !== historyPage ? 'disabled aria-busy="true" ' : '';
+  const earlier = more ? '<div class="history-nav"><button ' + paging + attr({a:'earlier', anchor:boundary}) + '>' + label('Earlier messages') + '</button></div>' : '';
+  const newer = current?.newer?.length && older ? '<button ' + paging + 'data-a="newer">' + label('Newer messages') + '</button>' : '';
   const perms = isJ ? [] : (T ? T.perms : []);
   const teamObj = (isJ ? S.teams.find(x => x.jarvis) : t) || {};
   const busy = teamObj.lead_busy;
@@ -807,10 +815,10 @@ function renderChat() {
   let h = `<div class="chatview"><div class="chathead"><button class="back" data-a="back" aria-label="${label('Back')}">${I.back}</button>
     <span class="av ${isJ ? 'j' : ''}">${isJ ? "" : initials(name)}</span>
     <span class="t"><div class="n">${esc(name)}${isJ ? '' : ' · ' + label('Lead')}</div><div class="s">${esc(status)}</div></span>${isJ ? '' : `<button class="headbtn" data-a="goal">${label('Goals')}</button><button class="headbtn" data-a="graph">${label('Graph')}</button>`}</div>
-    <div class="thread${historyPage?' history':''}" id="thread">${earlier}${historyPage
-      ? older ? bubbles(older) : `<div class="calm">${esc(historyPage.error || word('Loading…'))}</div>`
+    <div class="thread${current?' history':''}" id="thread">${earlier}${current
+      ? older ? bubbles(older) : `<div class="calm">${esc(current.error || word('Loading…'))}</div>`
       : T || isJ ? bubbles(shown) + thinking : `<div class="calm">${label('Loading…')}</div>`}</div>
-    ${historyPage ? `<div class="history-nav">${newer}<button data-a="latest">${label('Latest message')}</button></div>` : ''}${pinned}<div class="bar">`;
+    ${current ? `<div class="history-nav">${newer}<button data-a="latest">${label('Latest message')}</button></div>` : ''}${pinned}<div class="bar">`;
   if (t && !t.launched) h += `<div class="notice">${label('Start the project to send a message.')}<button class="mini" ${attr({a:'start', team:t.id})}>${label('Start')}</button></div>`;
   const busyMembers = T ? (T.members || []).filter(m => m.status === 'working') : [];
   if (busyMembers.length) {
@@ -959,7 +967,7 @@ document.addEventListener('click', e => {
     case 'earlier': turnHistoryPage(d.anchor); break;
     case 'newer': turnHistoryPage(null); break;
     case 'latest': showLatest(); break;
-    case 'message': chooseMessage((historyPage?.messages || (teamId==='jarvis'?S.jarvis:T?.messages))?.find(m=>m.id===d.id)); break;
+    case 'message': chooseMessage((displayedHistory()?.messages || (teamId==='jarvis'?S.jarvis:T?.messages))?.find(m=>m.id===d.id)); break;
     case 'cancel-msg': if (!posting.has(d.box)) { cancelMessage(d.box); render(); } break;
     case 'send': send(d.box); break;
     case 'back': convCancelPending(); historyPage = null; view = 'list'; teamId = null; T = null; render(); scrollTo(0,0); break;
@@ -1087,14 +1095,16 @@ async function turnHistoryPage(earlier) {
   if (earlier && prior) newer.push(prior.anchor);
   const anchor = earlier || newer.pop();
   if (!anchor) return;
-  const page = {anchor, newer};
+  const page = {anchor, newer, loadingFrom:prior};
   historyPage = page;
   render();
   await showSearchResult(teamId, page);
-  if (historyPage !== page || view !== 'chat') return;
+  if (historyPage !== page) return;
+  delete page.loadingFrom;
+  if (!page.messages) historyPage = prior;
+  render();
+  if (view !== 'chat') return;
   if (!page.messages) {
-    historyPage = prior;
-    render();
     toast(page.error, true);
     return;
   }
@@ -1118,7 +1128,7 @@ async function showSearchResult(id, page) {
     if (historyPage !== page) return;
     page.error = error.message || word('The project is no longer available.');
   }
-  render();
+  if (page.loadingFrom === undefined) render();
 }
 
 function showLatest() {
