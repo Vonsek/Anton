@@ -23,6 +23,8 @@ actor FixtureHost: HostTransport {
     func loseNextAnswer() { dropNext = true }
     private var echoUpload = false
     func includeUploadedMessage() { echoUpload = true }
+    private var historyResponse = ""
+    func sendHistory(_ json: String) { historyResponse = json }
     private var code = 200
     private var unread = 0
     private var precise = true
@@ -56,6 +58,8 @@ actor FixtureHost: HostTransport {
                 break
             }
             json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
+        case "/api/history":
+            json = historyResponse
         case "/api/say" where dropNext:
             dropNext = false
             throw URLError(.networkConnectionLost)
@@ -79,6 +83,83 @@ actor FixtureHost: HostTransport {
 
 final class WorkspaceTests: XCTestCase {
     let link = "https://pc.example.test/?k=" + String(repeating: "a", count: 64)
+
+    @MainActor
+    func testDirectHistoryRetainsEqualTimeRowsAndDraftUntilReturningLive() async {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.draft.text = "Keep this draft"
+        await host.sendHistory(#"{"team":"home","messages":[{"id":"a","from":"lead","to":"user","text":"Earlier","at":55},{"id":"l1","from":"user","to":"lead","text":"Hello","at":55}]}"#)
+        await model.earlier()
+        let requests = await host.requests.filter { $0.url?.path == "/api/history" }
+        XCTAssertEqual(requests.last?.url?.query, "team=home&until=l1")
+        XCTAssertEqual(model.lines.map(\.id), ["a", "l1"])
+        XCTAssertNil(model.latestReplyID)
+        await model.refresh()
+        XCTAssertEqual(model.lines.map(\.id), ["a", "l1"])
+        XCTAssertEqual(model.draft.text, "Keep this draft")
+        model.showLatest()
+        XCTAssertEqual(model.lines.map(\.id), ["l1"])
+        XCTAssertEqual(model.draft.text, "Keep this draft")
+    }
+
+    @MainActor
+    func testProjectHistoryIsBoundToTheMemberAndExactBoundary() async {
+        let host = FixtureHost()
+        await host.setUnread(2)
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        let valid = #"{"team":"p","messages":[{"id":"e","from":"user","to":"lead","text":"Before","at":60},{"id":"l2","from":"lead","to":"user","text":"Ready","at":66}]}"#
+        for wrong in [
+            valid.replacingOccurrences(of: #""team":"p""#, with: #""team":"other""#),
+            valid.replacingOccurrences(of: "l2", with: "l3"),
+            valid.replacingOccurrences(of: #""id":"e""#, with: #""id":"l2""#),
+            valid.replacingOccurrences(of: #""from":"user""#, with: #""from":"worker""#),
+        ] {
+            await host.sendHistory(wrong)
+            await model.earlier()
+            XCTAssertEqual(model.lines.map(\.id), ["l2"])
+            XCTAssertNotNil(model.alert)
+            model.alert = nil
+        }
+        await host.sendHistory(valid)
+        await model.earlier()
+        XCTAssertNil(model.alert)
+        XCTAssertEqual(model.lines.map(\.id), ["e", "l2"])
+        await model.readVisible("l2", in: .team("p"))
+        let whileReading = await host.requests.filter { $0.url?.path == "/api/read" }
+        XCTAssertTrue(whileReading.isEmpty)
+        model.showLatest()
+        await model.readVisible("l2", in: .team("p"))
+        let afterReturning = await host.requests.filter { $0.url?.path == "/api/read" }
+        XCTAssertEqual(afterReturning.count, 1)
+    }
+
+    @MainActor
+    func testDelayedPageCannotReplaceAnotherProject() async throws {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await host.sendHistory(#"{"team":"home","messages":[{"id":"old","from":"lead","to":"user","at":40},{"id":"l1","from":"user","to":"lead","at":55}]}"#)
+        await host.holdNextResponse()
+        let request = Task { await model.earlier() }
+        for _ in 0..<200 {
+            if await host.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await host.waiting
+        await model.earlier()
+        await model.open(.team("p"))
+        await host.releaseResponse()
+        await request.value
+        let sent = await host.requests.filter { $0.url?.path == "/api/history" }
+        XCTAssertTrue(waiting)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(model.lines.map(\.id), ["l2"])
+        XCTAssertNil(model.alert)
+    }
 
     func testOwnerChatFollowsTheConfiguredProjectLead() throws {
         let reply = """
