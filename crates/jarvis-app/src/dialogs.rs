@@ -1572,3 +1572,102 @@ fn diagnostics(app: &mut JarvisApp, ctx: &egui::Context, team_id: String) -> Opt
     }
     Some(Dialog::Diagnostics { team_id })
 }
+
+#[cfg(test)]
+mod task_creation_tests {
+    use super::*;
+    use egui_kittest::{kittest::Queryable, Harness};
+    use jarvis_core::supervisor::Supervisor;
+    use std::sync::Arc;
+
+    const TEAM: &str = "board-fixture";
+
+    fn draft(dir: &std::path::Path, triggers: &str) -> Harness<'static, JarvisApp> {
+        let db = dir.join("jarvis.db");
+        let sup = Supervisor::new(db.clone(), dir.into(), "fixture".into(), Arc::new(|_| None));
+        let mut app = JarvisApp::headless(&egui::Context::default(), dir.into(), sup).unwrap();
+        app.prefs.ui_language = "en".into();
+        let team = Team {
+            id: TEAM.into(), name: TEAM.into(), description: String::new(),
+            project_path: dir.display().to_string(), permission_mode: PermissionMode::Ask,
+            isolate_plugins: false, created_at: now_ms(),
+        };
+        app.store.create_team(&team, &[Member::new(TEAM, "lead", true)]).unwrap();
+        app.store.create_task(TEAM, "Existing", "", None, USER).unwrap();
+        rusqlite::Connection::open(db).unwrap().execute_batch(triggers).unwrap();
+        open_new_task(&mut app, TEAM);
+        let Some(Dialog::Task(d)) = &mut app.dialog else { panic!("missing task editor") };
+        d.task.title = "My draft".into();
+        d.task.description = "Keep this text".into();
+        d.task.status = TaskStatus::InProgress;
+        Harness::builder()
+            .with_size(egui::vec2(1100.0, 900.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(|ui, app| show(app, ui.ctx()), app)
+    }
+
+    fn submit(h: &mut Harness<'static, JarvisApp>) {
+        h.run_steps(16);
+        h.get_by_label("Create").click();
+        h.run_steps(6);
+    }
+
+    fn check_retry(h: &mut Harness<'static, JarvisApp>, dir: &std::path::Path, remove_triggers: &str) {
+        let tasks = h.state().store.tasks(TEAM).unwrap();
+        assert_eq!(tasks.len(), 1, "the failed draft must not be persisted");
+        assert_eq!(tasks[0].status, TaskStatus::Todo, "existing work was moved");
+        let Some(Dialog::Task(d)) = &h.state().dialog else { panic!("draft lost on error") };
+        assert!(d.is_new);
+        assert_eq!(d.task.title, "My draft");
+        assert_eq!(d.task.description, "Keep this text");
+        assert_eq!(d.task.status, TaskStatus::InProgress);
+        rusqlite::Connection::open(dir.join("jarvis.db")).unwrap().execute_batch(remove_triggers).unwrap();
+        submit(h);
+        assert!(h.state().dialog.is_none());
+        let tasks = h.state().store.tasks(TEAM).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].status, TaskStatus::Todo);
+        assert_eq!(tasks[1].title, "My draft");
+        assert_eq!(tasks[1].status, TaskStatus::InProgress);
+    }
+
+    #[test]
+    fn rejected_insert_does_not_move_previous_task_or_lose_the_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = draft(dir.path(), "CREATE TRIGGER reject_insert BEFORE INSERT ON tasks
+            BEGIN SELECT RAISE(ABORT, 'insert rejected'); END;");
+        submit(&mut h);
+        check_retry(&mut h, dir.path(), "DROP TRIGGER reject_insert;");
+    }
+
+    #[test]
+    fn rejected_status_rolls_back_creation_and_allows_one_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = draft(dir.path(), "CREATE TRIGGER reject_move BEFORE UPDATE OF status ON tasks
+            WHEN NEW.status = 'in_progress' BEGIN SELECT RAISE(ABORT, 'move rejected'); END;
+            CREATE TRIGGER reject_initial_status BEFORE INSERT ON tasks
+            WHEN NEW.status = 'in_progress' BEGIN SELECT RAISE(ABORT, 'status rejected'); END;");
+        submit(&mut h);
+        check_retry(&mut h, dir.path(), "DROP TRIGGER reject_move; DROP TRIGGER reject_initial_status;");
+    }
+
+    #[test]
+    fn another_insert_after_the_draft_never_receives_its_status() {
+        let dir = tempfile::tempdir().unwrap();
+        // Deterministically insert between the owner's INSERT and any later board read.
+        let mut h = draft(dir.path(), "CREATE TRIGGER another_task AFTER INSERT ON tasks
+            WHEN NEW.title = 'My draft' BEGIN
+            INSERT INTO tasks(id, team_id, number, title, description, status, created_by, created_at, updated_at)
+            VALUES('other', NEW.team_id, NEW.number + 1, 'Other', '', 'todo', 'lead', NEW.created_at, NEW.updated_at);
+            END;");
+        submit(&mut h);
+        assert!(h.state().dialog.is_none());
+        let tasks = h.state().store.tasks(TEAM).unwrap();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].status, TaskStatus::Todo);
+        assert_eq!(tasks[1].title, "My draft");
+        assert_eq!(tasks[1].status, TaskStatus::InProgress);
+        assert_eq!(tasks[2].id, "other");
+        assert_eq!(tasks[2].status, TaskStatus::Todo);
+    }
+}
