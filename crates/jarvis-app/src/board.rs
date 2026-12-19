@@ -80,22 +80,29 @@ pub fn board(app: &mut JarvisApp, ui: &mut egui::Ui, tv: &crate::state::TeamView
                             ui.label(RichText::new(status.label()).strong().size(14.0));
                             ui.label(small(tasks.len().to_string()));
                         });
-                        // Keep the last row reachable after a large trackpad gesture.
-                        ui.spacing_mut().scroll.kinetic.rubber_band = false;
                         let out = egui::ScrollArea::vertical().id_salt(("col", &id, ci)).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
                             visible_cards(ui, viewport, &tasks, |ui, t| {
-                                let drag_id = egui::Id::unique(("task", &t.id));
-                                ui.dnd_drag_source(drag_id, DragTask(t.id.clone()), |ui| {
-                                    // Keyed on the column too, so a moved card lands with a small drop-in.
-                                    let landed = crate::motion::enter(ui, egui::Id::unique(("card", &t.id, ci)), 0, 8.0, |ui| card(ui, t, ci));
-                                    if let Some(action) = landed {
-                                        match action {
-                                            CardAction::Open => open = Some(t.clone()),
-                                            CardAction::Left => moved = Some((t.id.clone(), TaskStatus::ALL[ci - 1])),
-                                            CardAction::Right => moved = Some((t.id.clone(), TaskStatus::ALL[ci + 1])),
-                                        }
-                                    }
+                                // Give the card one hit target. A drag-only overlay masks clicks
+                                // on both the title and the arrow buttons underneath it.
+                                let tile = ui.scope_builder(egui::UiBuilder::new().sense(Sense::click_and_drag()), |ui| {
+                                    crate::motion::enter(ui, egui::Id::unique(("card", &t.id, ci)), 0, 8.0, |ui| card(ui, t, ci))
                                 });
+                                let target = tile.response;
+                                theme::accessible(ui, &target, egui::Role::Button, &format!("Uppgift {}: {}, {}", t.number, t.title, t.status.label()), target.rect, theme::R_SM);
+                                if target.drag_started() {
+                                    target.dnd_set_drag_payload(DragTask(t.id.clone()));
+                                }
+                                if target.dragged() {
+                                    drag_preview(ui, &target, t);
+                                }
+                                let clicked = target.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Klicka för att öppna, dra för att flytta").clicked();
+                                match tile.inner {
+                                    Some(CardAction::Left) => moved = Some((t.id.clone(), TaskStatus::ALL[ci - 1])),
+                                    Some(CardAction::Right) => moved = Some((t.id.clone(), TaskStatus::ALL[ci + 1])),
+                                    None if clicked => open = Some(t.clone()),
+                                    None => {}
+                                }
                             });
                         });
                         // More cards below: the column fades out at the bottom so it reads as scrollable.
@@ -179,12 +186,25 @@ fn visible_cards(
         heights.rows[index] = (ui.cursor().top() - start).max(1.);
     }
     let extent = heights.rows.iter().sum::<f32>() - ui.spacing().item_spacing.y;
-    ui.set_min_height(extent.max(0.));
+    // set_min_height measures from the current cursor. Adding the whole
+    // column there would count the rows above the viewport twice.
+    ui.expand_to_include_y(origin + extent.max(0.));
     ui.data_mut(|d| d.insert_temp(key, heights));
 }
 
+fn drag_preview(ui: &egui::Ui, target: &egui::Response, task: &Task) {
+    let Some(pointer) = target.interact_pointer_pos() else { return };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, target.id));
+    let label = format!("#{}  {}", task.number, jarvis_core::supervisor::one_line(&task.title, 38));
+    let text = painter.layout_no_wrap(label, medium(14.), pal().ink);
+    let rect = egui::Rect::from_center_size(pointer, text.size() + vec2(24., 20.));
+    painter.rect_filled(rect, theme::R_SM, pal().raised);
+    painter.rect_stroke(rect, theme::R_SM, Stroke::new(1., task_color(task.status)), egui::StrokeKind::Inside);
+    painter.galley(rect.min + vec2(12., 10.), text, pal().ink);
+}
+
 enum CardAction {
-    Open,
     Left,
     Right,
 }
@@ -201,7 +221,7 @@ fn card(ui: &mut egui::Ui, t: &Task, col: usize) -> Option<CardAction> {
     // A card that just moved keeps a darker edge for a moment, so the eye finds it.
     let age = (now_ms() - t.updated_at) as f32;
     let fresh = if (0.0..2500.0).contains(&age) { 1.0 - age / 2500.0 } else { 0.0 };
-    let resp = egui::Frame::new()
+    egui::Frame::new()
         .fill(pal().raised)
         .stroke(Stroke::new(1.0, theme::mix(pal().rule, task_color(t.status), fresh)))
         .corner_radius(CornerRadius::same(theme::R_SM))
@@ -238,11 +258,6 @@ fn card(ui: &mut egui::Ui, t: &Task, col: usize) -> Option<CardAction> {
             });
             ui.add(egui::Label::new(RichText::new(&t.title).font(medium(14.)).color(pal().ink)).wrap());
         });
-    let open = resp.response.interact(Sense::click());
-    theme::accessible(ui, &open, egui::Role::Button, &format!("Uppgift {}: {}, {}", t.number, t.title, t.status.label()), open.rect, theme::R_SM);
-    if action.is_none() && open.on_hover_text("Klicka för att öppna, dra för att flytta").clicked() {
-        action = Some(CardAction::Open);
-    }
     action
 }
 

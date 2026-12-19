@@ -406,6 +406,32 @@ fn desktop_large_history_does_not_duplicate_the_board_on_every_frame() {
 }
 
 #[test]
+fn desktop_board_drag_keeps_the_card_closed_and_moves_only_the_selected_task() {
+    let env = seed();
+    let mut h = harness(&env);
+    h.state_mut().go(Route::Team(env.team_id.clone()));
+    h.state_mut().layout.tab = TeamTab::Tasks;
+    h.run_steps(28);
+    let from = h.get_by_label("Split world streaming").rect().center();
+    let to = h.get_by_label("Review input buffering PR").rect().center();
+    h.hover_at(from);
+    h.step();
+    h.drag_at(from);
+    h.step();
+    h.hover_at(from + egui::vec2(-20., 0.));
+    h.step();
+    h.hover_at(to);
+    h.step();
+    h.drop_at(to);
+    settle(&mut h);
+    assert!(h.state().dialog.is_none());
+    let tasks = store(&env).tasks(&env.team_id).unwrap();
+    let status = |title| tasks.iter().find(|t| t.title == title).unwrap().status;
+    assert_eq!(status("Split world streaming"), TaskStatus::Review);
+    assert_eq!(status("Fix desync on reconnect"), TaskStatus::Done);
+}
+
+#[test]
 fn desktop_board_clicks_on_the_title_open_the_correct_card() {
     let env = seed();
     let mut h = harness(&env);
