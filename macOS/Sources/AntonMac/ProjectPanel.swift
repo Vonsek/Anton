@@ -70,18 +70,11 @@ struct ProjectPanel: View {
                             Label(words("The server returned an unexpected response."), systemImage: "exclamationmark.triangle")
                         }
                     } else {
-                        if let totals = info.goal {
-                            Text(words("Whole project board")).fontWeight(.semibold)
-                            meter("Marked as done", totals.done, totals.total, palette.copper)
-                        }
                         Text(words("No milestones yet")).foregroundStyle(.secondary)
-                        ForEach(info.tasks, id: \.number) { task in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(verbatim: task.title)
-                                Text([words.status(task.status), task.who].compactMap { $0 }.joined(separator: " · "))
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
+                    }
+                    if let board = ProjectBoard(info) {
+                        Divider()
+                        localBoard(board, hasLinkedGoal: info.roadmap != nil)
                     }
                     Divider()
                     Text(words("Team")).font(.headline)
@@ -106,6 +99,53 @@ struct ProjectPanel: View {
             }
             .padding(20).frame(maxWidth: .infinity, alignment: .leading)
         }.background(palette.rail)
+    }
+
+    private func localBoard(_ board: ProjectBoard, hasLinkedGoal: Bool) -> some View {
+        LazyVStack(alignment: .leading, spacing: 13) {
+            Text(words(board.summary == .unavailable ? "Tasks" : "Whole project board")).font(.headline)
+            switch board.summary {
+            case .reported(let totals):
+                if totals.total == 0 {
+                    Text(words("No tasks yet")).foregroundStyle(.secondary)
+                } else if hasLinkedGoal {
+                    // A fourth goal track would imply that these counts share
+                    // the linked goal's evidence and denominator.
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(words("Marked as done")).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        fraction(totals.done, totals.total).fontWeight(.semibold)
+                    }
+                    .animation(reduced ? nil : .smooth(duration: 0.32), value: totals)
+                } else {
+                    meter("Marked as done", totals.done, totals.total, palette.copper)
+                }
+            case .inconsistent:
+                Label(words("The server returned an unexpected response."), systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(palette.copper)
+            case .unavailable:
+                EmptyView()
+            }
+            ForEach(board.open, id: \.number) { task in boardRow(task) }
+            if !board.recent.isEmpty {
+                Text(words(board.summary == .unavailable ? "Done" : "Completed in the last 24 hours"))
+                    .font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 4)
+                ForEach(board.recent, id: \.number) { task in boardRow(task) }
+            }
+        }
+    }
+
+    private func boardRow(_ task: TaskItem) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 9) {
+            Text(verbatim: "#\(task.number)").font(.caption.monospacedDigit())
+                .foregroundStyle(task.status == "done" ? palette.mint : palette.copper)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: task.title).fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: [words.status(task.status), task.who].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     @ViewBuilder private func roadmap(_ goal: NamedRoadmap, _ progress: RoadmapProgress) -> some View {

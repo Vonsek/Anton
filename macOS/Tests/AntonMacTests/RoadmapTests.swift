@@ -78,6 +78,36 @@ final class RoadmapTests: XCTestCase {
         }
     }
 
+    func testBoardUsesTheHostTotalAndKeepsRecentCompletionsSeparate() throws {
+        let detail = try decode(boardAndGoal)
+        let board = try XCTUnwrap(ProjectBoard(detail))
+        guard case .reported(let total) = board.summary else { return XCTFail("Missing the host totals") }
+        XCTAssertEqual(total.total, 192)
+        XCTAssertEqual(total.done, 190)
+        XCTAssertEqual(board.open.map(\.number), [3, 6])
+        XCTAssertEqual(board.open.last?.who, "Operator")
+        XCTAssertEqual(board.recent.map(\.number), [7])
+        let linked = try XCTUnwrap(detail.roadmap)
+        XCTAssertEqual(linked.total, 2)
+        XCTAssertEqual(linked.done, 1)
+    }
+
+    func testPartialOrMalformedBoardsNeverInferTotalsFromTheVisibleRows() throws {
+        var legacy = try decode(boardAndGoal)
+        legacy.goal = nil
+        let board = try XCTUnwrap(ProjectBoard(legacy))
+        XCTAssertEqual(board.summary, .unavailable)
+        XCTAssertEqual(board.open.count, 2)
+        legacy.tasks = []
+        XCTAssertNil(ProjectBoard(legacy))
+        for value in ["-1", "189", "193", String(Int.max)] {
+            let input = boardAndGoal.replacingOccurrences(of: #""total":192"#, with: #""total":\#(value)"#)
+            let invalid = try XCTUnwrap(ProjectBoard(decode(input)))
+            XCTAssertEqual(invalid.summary, .inconsistent)
+            XCTAssertEqual(invalid.recent.map(\.number), [7])
+        }
+    }
+
     private func decode(_ source: String) throws -> TeamDetail {
         try Response.decode(TeamDetail.self, status: 200, body: Data(source.utf8))
     }
