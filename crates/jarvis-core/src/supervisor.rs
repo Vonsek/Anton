@@ -4072,6 +4072,8 @@ fn sanitize(s: &str) -> String {
 mod recovery_tests;
 #[cfg(test)]
 mod review_lab_tests;
+#[cfg(test)]
+mod shutdown_tests;
 
 #[cfg(test)]
 mod workspace_tests;
