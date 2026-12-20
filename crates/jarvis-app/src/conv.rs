@@ -902,3 +902,137 @@ mod arrival_tests {
         assert!(arrivals.active.is_empty());
     }
 }
+
+#[cfg(test)]
+mod live_arrivals {
+    use super::*;
+    use crate::{app::Route, state::TeamView};
+    use egui_kittest::{kittest::Queryable, Harness};
+    use jarvis_core::{assistant, supervisor::Supervisor};
+    use std::sync::Arc;
+
+    const PROJECT: &str = "project";
+    const DIRECT: &str = assistant::ID;
+
+    fn rows(app: &mut JarvisApp) -> &mut Vec<Message> {
+        let view = match &mut app.snap.assistant {
+            Some(view) => view,
+            None => &mut app.snap.teams[0],
+        };
+        Arc::make_mut(&mut view.messages)
+    }
+
+    fn painted_top(h: &Harness<'_, JarvisApp>, body: &str) -> f32 {
+        h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == body
+                && s.clip_rect.intersects(t.visual_bounding_rect()) => Some(t.pos.y),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{body} disappeared from the viewport"))
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Change { Append, Grow, ReadHistory }
+
+    fn observe(team: &'static str, change: Change) {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = Supervisor::new(
+            dir.path().join("jarvis.db"), dir.path().into(), "fixture".into(), Arc::new(|_| None),
+        );
+        let mut app = JarvisApp::headless(&egui::Context::default(), dir.path().into(), sup).unwrap();
+        let direct = team == DIRECT;
+        let lead = if direct { "Anton" } else { "lead" };
+        let row = |index: usize| Message {
+            id: index.to_string(), team_id: team.into(), from: lead.into(), to: USER.into(),
+            created_at: 1_700_000_000_000, text: format!("Live row {index}"),
+        };
+        let view = TeamView {
+            team: Some(Team {
+                id: team.into(), name: "Fixture".into(), description: String::new(),
+                project_path: dir.path().display().to_string(), permission_mode: PermissionMode::Ask,
+                isolate_plugins: false, created_at: 1_700_000_000_000,
+            }),
+            members: vec![Member::new(team, lead, !direct)],
+            messages: Arc::new((0..128).map(row).collect()),
+            ..Default::default()
+        };
+        if direct {
+            app.snap.assistant = Some(view);
+        } else {
+            app.snap.teams.push(view);
+            app.go(Route::Team(team.into()));
+        }
+        // The retiring row is taller than its replacement. A one-frame error in
+        // the window offset produces a visible jump in the opposite direction.
+        rows(&mut app)[96].text.push_str("\nA\nB\nC");
+        let mut h = Harness::builder()
+            .with_size(vec2(1100., 850.))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(move |ui, app: &mut JarvisApp| {
+                if direct {
+                    crate::home::home(app, ui);
+                } else {
+                    let view = app.snap.teams[0].clone();
+                    crate::chat::chat(app, ui, &view);
+                }
+            }, app);
+        let step = |h: &mut Harness<'_, JarvisApp>, frame: u32| {
+            h.input_mut().time = Some(2. + f64::from(frame) / 120.);
+            h.step();
+        };
+        for frame in 0..64 {
+            step(&mut h, frame);
+        }
+        let reading = change == Change::ReadHistory;
+        let tracked = if reading {
+            h.get_by_label_contains("Live row 96").scroll_to_me();
+            for frame in 64..80 {
+                step(&mut h, frame);
+            }
+            "Live row 96\nA\nB\nC"
+        } else {
+            "Live row 126"
+        };
+        let start = painted_top(&h, tracked);
+        let (mut y, mut peak, mut reverse, mut moving) = (start, 0_f32, 0_f32, 0);
+        if change != Change::Grow {
+            rows(h.state_mut()).push(row(128));
+        }
+        for frame in 80..160 {
+            // Simulate snapshots that grow the same assistant message in place.
+            if change != Change::Append && matches!(frame, 80 | 88 | 96) {
+                rows(h.state_mut()).last_mut().unwrap().text.push_str("\nFirst part\nSecond part");
+            }
+            step(&mut h, frame);
+            let next = painted_top(&h, tracked);
+            peak = peak.max((next - y).abs());
+            reverse = reverse.max(next - y);
+            moving += usize::from(next != y);
+            y = next;
+        }
+        let distance = start - y;
+        eprintln!("{team}/{change:?} at 120 Hz: travel {distance}, peak {peak}, reverse {reverse}, {moving} moving frames");
+        if reading {
+            assert!(distance.abs() <= 1. && peak <= 1.);
+        } else {
+            assert!(distance > 35., "did not follow the latest reply");
+            assert!(reverse <= 1., "the retained row flashed up and bounced back");
+            assert!(peak < distance * 0.2 && moving >= 8, "the transcript jumped in whole lines");
+            let last = h.get_by_label_contains(if change == Change::Grow { "Live row 127" } else { "Live row 128" });
+            assert!(last.rect().bottom() <= 850.);
+        }
+    }
+
+    #[test]
+    fn direct_append() { observe(DIRECT, Change::Append); }
+    #[test]
+    fn team_append() { observe(PROJECT, Change::Append); }
+    #[test]
+    fn direct_growing_reply() { observe(DIRECT, Change::Grow); }
+    #[test]
+    fn team_growing_reply() { observe(PROJECT, Change::Grow); }
+    #[test]
+    fn reader_stays_on_first_loaded_message() {
+        observe(DIRECT, Change::ReadHistory);
+        observe(PROJECT, Change::ReadHistory);
+    }
+}
