@@ -1805,6 +1805,57 @@ fn check_rejected_delivery(argument_prompt: bool) {
 }
 
 #[test]
+fn argument_worker_with_failed_pid_storage_is_held_for_explicit_retry() {
+    let env = setup("echo", &[("dev", "receipt")]);
+    let mut store = Store::open(&env.db).unwrap();
+    let mut worker = store.member_by_name(&env.team, "dev").unwrap().unwrap();
+    worker.provider = Provider::OpenCode;
+    store.update_member(&worker).unwrap();
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let msg = store.send_message(&env.team, "lead", "dev", "dispatch the fixture").unwrap();
+    let writer = rusqlite::Connection::open(&env.db).unwrap();
+    writer.execute_batch(
+        "CREATE TRIGGER reject_pid BEFORE INSERT ON runtime WHEN NEW.pid IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'fixture PID rejected'); END;"
+    ).unwrap();
+    env.sup.tick().unwrap();
+    let rt = store.runtime(&worker.id);
+    assert_eq!(rt.status, RunStatus::Error);
+    assert!(rt.last_error.unwrap().contains("fixture PID rejected"));
+    assert!(rt.pid.is_none());
+    assert!(store.pending_inbox(&worker.id).unwrap().is_empty(), "a launched worker may have acted");
+    writer.execute_batch("DROP TRIGGER reject_pid").unwrap();
+    env.sup.resume(&worker.id).unwrap();
+    env.sup.resume(&worker.id).unwrap();
+    let retry = store.pending_inbox(&worker.id).unwrap();
+    assert_eq!(retry.len(), 1);
+    assert_eq!(retry[0].id, msg.id);
+}
+
+#[test]
+fn missing_argument_worker_leaves_the_original_request_pending() {
+    let mut env = setup("echo", &[("dev", "receipt")]);
+    let mut store = Store::open(&env.db).unwrap();
+    let mut worker = store.member_by_name(&env.team, "dev").unwrap().unwrap();
+    worker.provider = Provider::OpenCode;
+    store.update_member(&worker).unwrap();
+    let missing = env._dir.path().join("not-an-installed-test-worker");
+    env.sup = Supervisor::new(
+        env.db.clone(), env._dir.path().join("data"), PathBuf::from("mcp-not-used"),
+        Arc::new(move |_| Some(CliCommand::plain(missing.clone()))),
+    );
+    env.sup.launch(&env.team, LaunchOptions::default()).unwrap();
+    let msg = store.send_message(&env.team, "lead", "dev", "dispatch the fixture").unwrap();
+    env.sup.tick().unwrap();
+    let rt = store.runtime(&worker.id);
+    assert_eq!(rt.status, RunStatus::Error);
+    assert!(rt.pid.is_none());
+    let pending = store.pending_inbox(&worker.id).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, msg.id);
+}
+
+#[test]
 fn managed_retry_waits_for_budget_then_verifies_one_real_turn() {
     use jarvis_core::org::{self, OrgBudget, RunLedgerStatus};
     let env = setup("echo", &[("dev", "overload-once")]);
