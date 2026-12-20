@@ -1703,7 +1703,7 @@ mod tests {
         assert_eq!(e.store.pending_inbox(&lead.id).unwrap().len(), 1);
         let dir = jarvis_core::uploads::uploads_dir(e._tmp.path(), &e.team);
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
-        let next = upload("notes_.txt", "421faa30-2738-41da-99ef-a815c5d0caac");
+        let next = upload("notes_.txt", &uuid::Uuid::new_v4().to_string());
         assert_ne!(first["path"], next["path"], "a fresh selection was silently merged");
     }
 
