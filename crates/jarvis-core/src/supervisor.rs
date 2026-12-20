@@ -1540,7 +1540,7 @@ impl Supervisor {
         if self.last_learn_sys_ms.compare_exchange(prev, now, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return;
         }
-        let tel = self.resource_status().telemetry;
+        let tel = self.resources.lock().unwrap().telemetry_snapshot();
         let k_free = snap
             .drives
             .iter()
@@ -3060,7 +3060,7 @@ impl Supervisor {
             read_only: false,
             is_lead: m.is_lead,
         };
-        let start_tel = self.resource_status().telemetry;
+        let start_tel = self.resources.lock().unwrap().telemetry_snapshot();
         let learn_ctx = LearnTurnCtx {
             team_id: team.id.clone(),
             member_id: m.id.clone(),
@@ -3312,7 +3312,7 @@ impl Supervisor {
             let head_after = crate::org::read_git_head_readonly(Path::new(&project_path));
             let latest_session = st.runtime(&member.id).session_id;
             let was_cancelled = cancelled.load(Ordering::SeqCst);
-            let end_tel = sup.resource_status().telemetry;
+            let end_tel = sup.resources.lock().unwrap().telemetry_snapshot();
             let write_turn = |outcome: &str, error_kind: Option<&str>, retries: i64| {
                 let ev = learn_ctx.event(outcome, error_kind, retries, turn_in, turn_out, turn_cost, &end_tel);
                 write_learn_event(&sup.data_dir, Some(&st), Some(&team_id), ev);
@@ -3672,7 +3672,7 @@ impl Supervisor {
         let quick_effort = spec.effort;
         let usage_mode = prefs.usage_mode;
         let learn_started = Instant::now();
-        let learn_start_tel = self.resource_status().telemetry;
+        let learn_start_tel = self.resources.lock().unwrap().telemetry_snapshot();
         let learn_quota = learn_quota_pct(s, lead.provider, lead.account_id.as_deref());
         let learn_guard_wait = Some(learn_start_tel.queue_wait_ms as i64);
         // Fail closed: a quick answer never spawns without its required config.
@@ -3802,7 +3802,7 @@ impl Supervisor {
                 return;
             }
             let Ok(st) = Store::open(&sup.db) else { return };
-            let end_tel = sup.resource_status().telemetry;
+            let end_tel = sup.resources.lock().unwrap().telemetry_snapshot();
             let write_quick = |outcome: &str, error_kind: Option<&str>| {
                 let mut ev = jarvis_learning::LearnEvent {
                     ts: now_ms(),

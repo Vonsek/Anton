@@ -320,6 +320,10 @@ pub struct ResourceAllocator {
     history: VecDeque<HistoryEntry>,
     next_seq: u64,
     job_object_active: bool,
+    #[cfg(test)]
+    admission_checks: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    status_snapshots: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for ResourceAllocator {
@@ -347,6 +351,10 @@ impl ResourceAllocator {
             history: VecDeque::with_capacity(MAX_HISTORY),
             next_seq: 1,
             job_object_active: false,
+            #[cfg(test)]
+            admission_checks: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            status_snapshots: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -549,6 +557,8 @@ impl ResourceAllocator {
     }
 
     fn can_admit(&self, class: JobClass) -> Result<(), String> {
+        #[cfg(test)]
+        self.admission_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let b = self.mode.budget();
         match class.slot_kind() {
             SlotKind::Chat => {
@@ -882,7 +892,13 @@ impl ResourceAllocator {
         &self.history
     }
 
+    pub(crate) fn telemetry_snapshot(&self) -> TelemetrySnapshot {
+        self.status().telemetry
+    }
+
     pub fn status(&self) -> ResourceStatus {
+        #[cfg(test)]
+        self.status_snapshots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut active: Vec<JobLease> = self.active.values().cloned().collect();
         active.sort_by_key(|a| a.granted_at_ms);
         ResourceStatus {
@@ -1464,6 +1480,118 @@ mod tests {
             let promoted = queue.release(&running.id,release);
             assert_eq!(promoted[0].team,first);
         }
+    }
+
+    #[test]
+    fn many_team_releases_bound_admission_checks_for_saturated_slots() {
+        use std::sync::atomic::Ordering;
+
+        let mut alloc = ResourceAllocator::new(ResourceMode::Balanced);
+        let AcquireOutcome::Granted(running) = alloc.request("existing", "qa", JobClass::Tests, "test", 1_000)
+            else { panic!("initial heavy job") };
+        let mut browsing = Vec::new();
+        for i in 0..alloc.mode().budget().max_light {
+            let AcquireOutcome::Granted(job) =
+                alloc.request("existing", format!("web-{i}"), JobClass::Browser, "browse", 1_000)
+                else { panic!("initial light job") };
+            browsing.push(job.id);
+        }
+        let mut turns = Vec::new();
+        for team in 0..16 {
+            let name = format!("team-{team}");
+            for worker in 0..16 {
+                for class in [JobClass::Indexing, JobClass::Browser] {
+                    let result = alloc.request(&name, format!("worker-{worker}"), class, "work", 1_001);
+                    assert!(matches!(result, AcquireOutcome::Queued { .. }));
+                }
+            }
+            for lead in 0..4 {
+                turns.push(alloc.acquire_turn(&name, format!("chat-{lead}"), JobClass::Chat, "reply", 1_002));
+            }
+        }
+        let count = turns.len();
+        alloc.admission_checks.store(0, Ordering::Relaxed);
+        let start = std::time::Instant::now();
+        for turn in turns {
+            assert!(alloc.release(&turn.id, 1_003).is_empty());
+        }
+        let elapsed = start.elapsed();
+        let checks = alloc.admission_checks.load(Ordering::Relaxed);
+        println!("16 teams, 512 waiting jobs, {count} turn releases: {checks} admission checks in {elapsed:?}");
+        assert_eq!(alloc.queued.len(), 512);
+        assert!(checks <= 2 * count, "every blocked job repeated the same budget check");
+        let heavy = alloc.release(&running.id, 1_004);
+        let light = alloc.release(&browsing[0], 1_005);
+        for (promoted, class) in [(heavy, JobClass::Indexing), (light, JobClass::Browser)] {
+            assert_eq!(promoted.len(), 1);
+            assert_eq!(promoted[0].class, class);
+            assert_eq!(promoted[0].team, "team-0");
+            assert_eq!(promoted[0].member, "worker-0");
+        }
+    }
+
+    #[test]
+    fn many_team_mode_expansion_gives_new_slots_to_waiting_jobs_first() {
+        let mut alloc = ResourceAllocator::new(ResourceMode::Balanced);
+        let now = now_ms();
+        assert!(matches!(alloc.request("existing", "dev", JobClass::Tests, "run", now),
+            AcquireOutcome::Granted(_)));
+        for team in 0..16 {
+            let reply = alloc.request(format!("team-{team}"), "worker", JobClass::Tests, "test", now);
+            assert!(matches!(reply, AcquireOutcome::Queued { .. }));
+        }
+        let first = alloc.queued[0].id.clone();
+        alloc.set_mode(ResourceMode::Performance);
+        let late = alloc.claim_or_request("new", "worker", JobClass::Tests, "test", now_ms());
+        assert!(matches!(late, AcquireOutcome::Queued { position: 16, .. }),
+            "a newcomer took the extra slot ahead of the waiting teams: {late:?}");
+        let AcquireOutcome::Granted(claimed) =
+            alloc.claim_or_request("team-0", "worker", JobClass::Tests, "test", now_ms())
+            else { panic!("oldest request did not get the new slot") };
+        assert_eq!(claimed.id, first);
+        assert_eq!(claimed.build_threads, ResourceMode::Performance.budget().build_threads);
+        assert_eq!(alloc.active.len(), 2);
+        assert_eq!(alloc.queued.len(), 16);
+    }
+
+    #[test]
+    fn turn_telemetry_avoids_full_status_snapshots_across_parallel_teams() {
+        use std::sync::{atomic::Ordering, Mutex};
+
+        let mut alloc = ResourceAllocator::new(ResourceMode::Balanced);
+        let expected = calm_telemetry(1_000);
+        alloc.update_telemetry(expected.clone());
+        alloc.request("existing", "job", JobClass::Tests, "test", 1_000);
+        for team in 0..16 {
+            let name = format!("team-{team}");
+            for worker in 0..8 {
+                alloc.acquire_turn(&name, format!("worker-{worker}"), JobClass::NetworkWait, "model", 1_001);
+            }
+            for job in 0..32 {
+                alloc.request(&name, format!("test-{job}"), JobClass::Tests, "test", 1_002);
+            }
+        }
+        assert_eq!(alloc.active.len(), 129);
+        assert_eq!(alloc.queued.len(), 512);
+
+        let resources = Mutex::new(alloc);
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _team in 0..16 {
+                scope.spawn(|| {
+                    // Eight workers per team read telemetry at turn start and finish.
+                    for _ in 0..16 {
+                        let sample = resources.lock().unwrap().telemetry_snapshot();
+                        assert_eq!(sample, expected);
+                    }
+                });
+            }
+        });
+        let elapsed = start.elapsed();
+        let alloc = resources.into_inner().unwrap();
+        let snapshots = alloc.status_snapshots.load(Ordering::Relaxed);
+        println!("16 parallel teams, 256 telemetry reads: {snapshots} full status snapshots in {elapsed:?}");
+        assert_eq!(snapshots, 0, "telemetry readers cloned and sorted unrelated work");
     }
 
     #[test]
