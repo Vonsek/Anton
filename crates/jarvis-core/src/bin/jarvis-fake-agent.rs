@@ -86,6 +86,34 @@ fn main() {
             println!(r#"{{"type":"result","is_error":true,"result":"maximum context length is 1048576 tokens, requested 1050343","usage":{{}}}}"#);
             std::process::exit(1);
         }
+        "damaged-stream" => {
+            use std::io::Write;
+            // Decoding lossily would turn this damaged line into a valid tool event.
+            let mut rows = serde_json::to_vec(&serde_json::json!({
+                "type":"assistant","message":{"content":[{
+                    "type":"tool_use","name":"mcp__jarvis__approve",
+                    "input":{"tool_use_id":last,"description":"damaged-frame~"}
+                }]}
+            })).unwrap();
+            let marker = rows.iter().position(|b| *b == b'~').unwrap();
+            rows[marker] = 0xff;
+            rows.push(b'\n');
+            // Neither the valid prefix nor the valid suffix of a broken line is a report.
+            let partial = br#"{"type":"result","result":"damaged-frame","usage":{"input_tokens":500}}"#;
+            rows.extend_from_slice(partial);
+            rows.extend_from_slice(b"\xff\n\xff");
+            rows.extend_from_slice(partial);
+            rows.push(b'\n');
+            let failure = prompt.contains("damaged-before-error");
+            let result = serde_json::json!({
+                "type":"result","is_error":failure,
+                "result":if failure { "model overloaded" } else { "Export checked" },
+                "total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5}
+            });
+            writeln!(rows, "{result}").unwrap();
+            std::io::stdout().write_all(&rows).unwrap();
+            return;
+        }
         "billed-steps" => {
             use std::io::Write;
             // Each completed OpenCode step reports usage before the next step starts.

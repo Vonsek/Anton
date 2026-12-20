@@ -2302,3 +2302,61 @@ fn monthly_spend_survives_a_rejected_runtime_counter_write() {
     ).unwrap();
     assert_eq!(spend, (15, 0.001));
 }
+
+#[test]
+fn damaged_stdout_keeps_one_valid_charge_without_applying_partial_events() {
+    use jarvis_core::org::{self, RunLedgerStatus};
+    let env = setup("damaged-stream", &[]);
+    let store = Store::open(&env.db).unwrap();
+    let lead = store.lead(&env.team).unwrap();
+    let permission = store.create_permission(&env.team, &lead.name, "Read", "{}").unwrap();
+    env.sup.use_single_voice();
+    env.sup.launch(&env.team, LaunchOptions {
+        brief: Some(permission.id.clone()),
+        ..Default::default()
+    }).unwrap();
+    wait_for(&env, "worker finished after the malformed bytes", |s| {
+        !env.sup.is_running(&lead.id) && s.runtime(&lead.id).turns == 1
+    });
+    let runs = org::list_runs_for_team(&store, &env.team, 10).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunLedgerStatus::Completed);
+    assert_eq!(store.permission(&permission.id).unwrap().state, PermissionState::Pending);
+    let logs = store.recent_logs(&env.team, 50).unwrap();
+    assert!(!logs.iter().any(|log| log.kind == LogKind::Tool || log.text.contains("damaged-frame")));
+    let usage = store.turn_usage(&env.team, 10).unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!((usage[0].input_tokens, usage[0].output_tokens), (10, 5));
+    let db = rusqlite::Connection::open(&env.db).unwrap();
+    let spend: (i64, f64) = db.query_row(
+        "SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(cost_usd),0.0) FROM spend",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(spend, (15, 0.001));
+    let messages = store.owner_messages(&env.team, None, 10).unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1].to, USER);
+    assert_eq!(messages[1].text, "Export checked");
+}
+
+#[test]
+fn damaged_stdout_before_an_error_blocks_automatic_replay_of_uncertain_work() {
+    use jarvis_core::org::{self, RunLedgerStatus};
+    let env = setup("damaged-stream", &[]);
+    let store = Store::open(&env.db).unwrap();
+    let lead = store.lead(&env.team).unwrap();
+    env.sup.use_single_voice();
+    env.sup.launch(&env.team, LaunchOptions {
+        brief: Some("damaged-before-error".into()),
+        ..Default::default()
+    }).unwrap();
+    wait_for(&env, "worker stopped after damaged output", |s| {
+        !env.sup.is_running(&lead.id) && !s.turn_usage(&env.team, 1).unwrap().is_empty()
+    });
+    env.sup.tick().unwrap();
+    let runs = org::list_runs_for_team(&store, &env.team, 10).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunLedgerStatus::Failed);
+    assert_eq!(store.runtime(&lead.id).status, RunStatus::Error);
+    assert!(store.pending_inbox(&lead.id).unwrap().is_empty());
+}
