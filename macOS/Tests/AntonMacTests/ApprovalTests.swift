@@ -62,15 +62,18 @@ final class ApprovalTests: XCTestCase {
         let second = try XCTUnwrap(model.approval)
         XCTAssertEqual(first.id, second.id)
         XCTAssertNotEqual(first, second, "The first PC's button cannot authorize an identical request on the next PC")
+        await model.decide(first, allow: true)
         let writes = await host.decisions
         XCTAssertTrue(writes.isEmpty)
+        XCTAssertEqual(model.approval, second)
     }
 
     @MainActor
     func testApprovalMustBelongToTheChatInBothSnapshotAndProjectDetail() async throws {
         let misplaced = #"{"kind":"approve","team":"home","perm":\#(project)}"#
         let incomplete = need(#"{"team":"home","tool":"Preview"}"#)
-        let host = ApprovalHost(needs: [misplaced, incomplete], project: [home, project])
+        let unidentified = need(#"{"team":"home","id":"blank","tool":" "}"#)
+        let host = ApprovalHost(needs: [misplaced, incomplete, unidentified], project: [home, project])
         let model = Workspace(vault: MemoryVault(), transport: host)
         await model.pair(link)
         XCTAssertNil(model.approval)
@@ -79,5 +82,76 @@ final class ApprovalTests: XCTestCase {
         XCTAssertEqual(model.approval?.id, "other")
         let writes = await host.decisions
         XCTAssertTrue(writes.isEmpty)
+    }
+
+    private struct Decision: Decodable, Equatable {
+        let id: String
+        let allow: Bool
+    }
+
+    private func sent(_ host: ApprovalHost) async throws -> [Decision] {
+        let requests = await host.decisions
+        return try requests.map { request in
+            try JSONDecoder().decode(Decision.self, from: XCTUnwrap(request.httpBody))
+        }
+    }
+
+    @MainActor
+    func testAcceptedDecisionAdvancesPastARepeatedSnapshotWithoutReplaying() async throws {
+        let next = home.replacingOccurrences(of: "choice", with: "next")
+        let host = ApprovalHost(needs: [need(home), need(next)])
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        let first = try XCTUnwrap(model.approval)
+        await model.refresh()
+        await model.decide(first, allow: true)
+        let second = try XCTUnwrap(model.approval)
+        XCTAssertEqual(second.id, "next")
+        XCTAssertTrue(model.chatsNeedingAttention.contains(.jarvis))
+        await model.decide(first, allow: false)
+        XCTAssertEqual(model.approval, second)
+        await model.decide(second, allow: false)
+        await model.refresh()
+        XCTAssertNil(model.approval)
+        XCTAssertTrue(model.chatsNeedingAttention.isEmpty)
+        let writes = try await sent(host)
+        XCTAssertEqual(writes, [Decision(id: "choice", allow: true), Decision(id: "next", allow: false)])
+    }
+
+    @MainActor
+    func testChangedDetailsAndChatSwitchInvalidateTheEarlierButton() async throws {
+        let host = ApprovalHost(needs: [need(home)])
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        let first = try XCTUnwrap(model.approval)
+        await host.present([need(home.replacingOccurrences(of: "draft", with: "plan"))])
+        await model.refresh()
+        let changed = try XCTUnwrap(model.approval)
+        XCTAssertNotEqual(first, changed)
+        await model.decide(first, allow: true)
+        await model.open(.team("p"))
+        await model.decide(changed, allow: false)
+        let writes = await host.decisions
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    @MainActor
+    func testRejectedProjectDecisionCanBeRetriedManually() async throws {
+        let host = ApprovalHost(needs: [need(project)], project: [project])
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        let prompt = try XCTUnwrap(model.approval)
+        await host.acceptDecisions(false)
+        await model.decide(prompt, allow: false)
+        XCTAssertNotNil(model.alert)
+        XCTAssertEqual(model.approval, prompt)
+        await host.acceptDecisions(true)
+        await model.decide(prompt, allow: false)
+        XCTAssertNil(model.alert)
+        XCTAssertNil(model.approval)
+        XCTAssertTrue(model.chatsNeedingAttention.isEmpty)
+        let writes = try await sent(host)
+        XCTAssertEqual(writes, Array(repeating: Decision(id: "other", allow: false), count: 2))
     }
 }

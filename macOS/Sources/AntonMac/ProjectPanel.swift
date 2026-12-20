@@ -2,15 +2,15 @@ import SwiftUI
 import JarvisKit
 
 struct PermissionView: View {
-    let permission: Permission
+    let request: Workspace.Approval
     @ObservedObject var model: Workspace
     @Environment(\.words) var words
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(words("Waiting for approval"), systemImage: "hand.raised").font(.headline)
-            Text(verbatim: permission.tool).fontWeight(.medium)
-            Text(verbatim: permission.detail).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: request.permission.tool).fontWeight(.medium)
+            Text(verbatim: request.permission.detail).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             HStack {
                 Button(words("Allow")) { decide(true) }.buttonStyle(.borderedProminent)
                 Button(words("Deny")) { decide(false) }
@@ -20,8 +20,7 @@ struct PermissionView: View {
     }
 
     private func decide(_ allowed: Bool) {
-        let id = permission.id
-        Task { await model.perform { $0.decide(permission: id, allow: allowed) } }
+        Task { await model.decide(request, allow: allowed) }
     }
 }
 

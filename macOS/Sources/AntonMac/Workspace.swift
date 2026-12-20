@@ -116,18 +116,46 @@ final class Workspace: ObservableObject {
         return issue
     }
 
+    struct Approval: Equatable {
+        fileprivate let host: UUID
+        fileprivate let chat: ChatID
+        let permission: Permission
+        var id: String { permission.id }
+    }
+
+    private var answered = Set<String>()
+
+    private func validPermission(_ request: Permission?, for team: String) -> Bool {
+        guard let request, !team.isEmpty, request.team == team else { return false }
+        return !request.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !request.tool.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var chatsNeedingAttention: Set<ChatID> {
         let home = state.teamID(for: .jarvis)
         return Set(state.urgentNeeds.compactMap { need -> ChatID? in
-            guard !need.team.isEmpty, need.permission != nil || pendingIssue(need) != nil else { return nil }
+            let decision = need.kind == .approve && validPermission(need.permission, for: need.team)
+            guard decision || pendingIssue(need) != nil else { return nil }
             return need.team == home ? .jarvis : .team(need.team)
         })
     }
 
-    var approval: Permission? {
-        let id = state.teamID(for: chat)
-        return state.permissions(for: chat).first
-            ?? state.urgentNeeds.first(where: { $0.team == id && $0.permission != nil })?.permission
+    var approval: Approval? {
+        guard let team = state.teamID(for: chat) else { return nil }
+        let request = state.permissions(for: chat).first { validPermission($0, for: team) }
+            ?? state.urgentNeeds.first {
+                $0.kind == .approve && $0.team == team && validPermission($0.permission, for: team)
+            }?.permission
+        guard let request else { return nil }
+        return Approval(host: generation, chat: chat, permission: request)
+    }
+
+    func decide(_ request: Approval, allow: Bool) async {
+        guard approval == request else { return }
+        await runControl({ $0.decide(permission: request.id, allow: allow) }) {
+            answered.insert(request.id)
+            _ = reduce(.decided(permissionID: request.id))
+        }
     }
 
     var directInterruption: Interruption? {
@@ -270,6 +298,7 @@ final class Workspace: ObservableObject {
         requested = [:]
         unconfirmed = [:]
         resumed = []
+        answered = []
         pendingResource = nil
         resourceIssue = nil
         working = false
@@ -486,6 +515,13 @@ final class Workspace: ObservableObject {
                 resumed.formIntersection(snapshot.needs.compactMap { Interruption($0, host: generation) })
             }
             if let project { _ = reduce(.detailLoaded(project, at: now)) }
+            if !answered.isEmpty {
+                // Both endpoints can briefly repeat an acknowledged request.
+                // Keep its ID only while one of them still lists it.
+                let listed = snapshot.needs.compactMap { $0.permission?.id } + (project?.perms.map(\.id) ?? [])
+                answered.formIntersection(listed)
+                for id in answered { _ = reduce(.decided(permissionID: id)) }
+            }
         } catch {
             guard poll == request, !Task.isCancelled else { return }
             let problem = error as? JarvisError ?? .offline("")

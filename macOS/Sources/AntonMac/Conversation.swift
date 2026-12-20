@@ -88,7 +88,7 @@ struct Conversation: View {
     var body: some View {
         VStack(spacing: 0) {
             if let request = model.approval {
-                PermissionView(permission: request, model: model).padding(.bottom, 10)
+                PermissionView(request: request, model: model).padding(.bottom, 10)
             } else if let issue = model.directInterruption {
                 HStack(spacing: 12) {
                     Image(systemName: "exclamationmark.circle.fill")
