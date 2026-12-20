@@ -4,10 +4,13 @@ import SwiftUI
 import XCTest
 @testable import AntonMac
 
-private struct RoadmapHost: HostTransport {
+private actor RoadmapHost: HostTransport {
     let project: String
+    private(set) var requests = [URLRequest]()
+    init(project: String) { self.project = project }
 
     func load(_ request: URLRequest) async throws -> (Int, Data) {
+        requests.append(request)
         switch request.url?.path {
         case "/api/state":
             return (200, Data(#"{"jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true}],"jarvis":[]}"#.utf8))
@@ -38,6 +41,42 @@ final class RoadmapTests: XCTestCase {
          {"id":"s8","team":"Saknas","number":9,"title":"Uppgiften är inte tillgänglig","owner":null,"status":"missing","tested_revision":null,"running":false}]}
      ]}}
     """
+
+    private let boardAndGoal = """
+    {"id":"p","name":"Atlas","launched":true,"roadmap_error":false,
+     "goal":{"total":192,"done":190,"working":1,"planned":0,"review":1,"percent":99},
+     "tasks":[
+        {"n":3,"title":"Review","status":"review","who":"QA"},
+        {"n":6,"title":"Prepare manifests","status":"inprogress","who":"Operator"},
+        {"n":7,"title":"File the report","status":"done","who":"Builder"}],
+     "roadmap":{"title":"First flight","total":2,"done":1,"milestones":[
+       {"title":"Final checks","done":1,"acceptance":"Ready for the test crew","tasks":[
+         {"id":"s1","team":"Harbor","number":1,"title":"Flight path","owner":"Planner","status":"done","tested_revision":"abc","running":false},
+         {"id":"s2","team":"Atlas","number":3,"title":"Review","owner":"QA","status":"review","tested_revision":null,"running":false}]}
+     ]}}
+    """
+
+    @MainActor
+    func testLinkedGoalKeepsWholeBoardTotalsOtherWorkAndRecentFinishesVisible() async throws {
+        let baseline = try await render(boardAndGoal)
+        let again = try await render(boardAndGoal)
+        XCTAssertTrue(baseline == again, "The board must have a stable initial frame")
+        for (old, next, reason) in [
+            ("Flight path", "Runway map", "The linked goal must remain visible"),
+            ("Prepare manifests", "Prepare supplies", "Active work outside this goal disappeared"),
+            ("Operator", "Dispatcher", "The current worker disappeared"),
+            ("File the report", "Submit the report", "Recent completions disappeared"),
+            (#""total":192,"done":190"#, #""total":196,"done":194"#, "The project board lost its whole-history denominator"),
+        ] {
+            let frame = try await render(boardAndGoal.replacingOccurrences(of: old, with: next))
+            XCTAssertTrue(baseline != frame, reason)
+        }
+        if let folder = ProcessInfo.processInfo.environment["ANTON_SCREENSHOTS"] {
+            let output = URL(fileURLWithPath: folder, isDirectory: true)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try baseline.write(to: output.appendingPathComponent("roadmap-board.png"), options: .atomic)
+        }
+    }
 
     private func decode(_ source: String) throws -> TeamDetail {
         try Response.decode(TeamDetail.self, status: 200, body: Data(source.utf8))
@@ -167,7 +206,8 @@ final class RoadmapTests: XCTestCase {
     @MainActor
     private func render(_ source: String, scheme: ColorScheme = .dark, language: String = "en") async throws -> Data {
         _ = NSApplication.shared
-        let model = Workspace(vault: MemoryVault(), transport: RoadmapHost(project: source))
+        let host = RoadmapHost(project: source)
+        let model = Workspace(vault: MemoryVault(), transport: host)
         await model.pair("https://pc.example.test/?k=" + String(repeating: "a", count: 64))
         await model.open(.team("p"))
         XCTAssertNotNil(model.state.detail?.roadmap)
@@ -193,6 +233,8 @@ final class RoadmapTests: XCTestCase {
         let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: box))
         root.cacheDisplay(in: box, to: bitmap)
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let requests = await host.requests
+        XCTAssertTrue(requests.allSatisfy { $0.httpMethod == "GET" }, "Inspecting a project must be read-only")
         XCTAssertGreaterThan(png.count, 15_000)
         return png
     }
