@@ -63,6 +63,8 @@ struct Desktop: View {
     @State private var inspector = false
     @State private var confirm = false
     @State private var settings = false
+    @State private var showSearch = false
+    @State private var searchTerm = ""
     private var palette: Palette { Palette(dark: scheme == .dark) }
 
     var body: some View {
@@ -94,6 +96,15 @@ struct Desktop: View {
         .tint(palette.copper)
         .animation(reduced ? nil : .smooth(duration: 0.34), value: model.paired)
         .animation(reduced ? nil : .smooth(duration: 0.3), value: inspector)
+        .onChange(of: model.paired) { _, connected in
+            if !connected { showSearch = false; searchTerm = "" }
+        }
+        .sheet(isPresented: $showSearch, onDismiss: {
+            searchTerm = ""
+            model.closeSearch()
+        }) {
+            ConversationSearchView(model: model, presented: $showSearch, query: $searchTerm)
+        }
         .sheet(isPresented: $settings) {
             VStack(alignment: .leading, spacing: 22) {
                 HStack {
@@ -125,6 +136,16 @@ struct Desktop: View {
                 Horizon(phase: model.state.snapshot?.jarvisSummary?.phase).frame(width: 52, height: 42)
                 Text("Anton").font(.system(size: 24, weight: .semibold)).tracking(-0.9)
             }.padding(.top, 21).padding(.leading, 3)
+            Button { showSearch = true } label: {
+                Label(words("Search conversations"), systemImage: "magnifyingglass")
+                    .lineLimit(2).multilineTextAlignment(.leading)
+                    .padding(.horizontal, 12).padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(palette.raised, in: .rect(cornerRadius: 10))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).keyboardShortcut("k", modifiers: .command)
+            .help(words("Search conversations") + " (⌘K)")
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     chatButton(.jarvis, name: "Anton", busy: model.state.snapshot?.jarvisSummary?.leadBusy ?? false,

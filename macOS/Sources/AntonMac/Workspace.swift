@@ -256,6 +256,7 @@ final class Workspace: ObservableObject {
     }
 
     func disconnect() {
+        closeSearch()
         showLatest()
         generation = UUID()
         poll = nil
@@ -287,11 +288,97 @@ final class Workspace: ObservableObject {
 
     func open(_ choice: ChatID) async {
         guard service != nil else { return }
+        closeSearch()
         showLatest()
         navigation = UUID()
         poll = nil
         _ = reduce(.openChat(choice))
         await refresh()
+    }
+
+    @Published private(set) var searchHits = [ConversationMatch]()
+    @Published private(set) var searching = false
+    @Published private(set) var searchIssue: String?
+    private var searchRequest: UUID?
+
+    func closeSearch() {
+        searchRequest = nil
+        searchHits = []
+        searching = false
+        searchIssue = nil
+    }
+
+    func searchConversations(_ query: String) async {
+        guard !Task.isCancelled else { return }
+        closeSearch()
+        let phrase = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !phrase.isEmpty else { return }
+        guard let service, online else { searchIssue = "Offline"; return }
+        let request = UUID()
+        searchRequest = request
+        searching = true
+        defer { if searchRequest == request { searching = false } }
+        do {
+            try await Task.sleep(for: .milliseconds(220))
+            guard searchRequest == request else { return }
+            let result = try await service.decode(SearchPage.self, service.api.search(phrase))
+            guard searchRequest == request, !Task.isCancelled, let snapshot = state.snapshot else { return }
+            searchHits = result.matches(in: snapshot)
+        } catch {
+            guard searchRequest == request, !Task.isCancelled else { return }
+            searchFailed(error)
+        }
+    }
+
+    private func searchFailed(_ error: Error) {
+        switch error as? JarvisError {
+        case .unauthorized?, .switchedOff?:
+            fail(error, fallback: "The connection was refused. Check your settings on Windows.")
+        case .decoding?: searchIssue = "The server returned an unexpected response."
+        default: searchIssue = "The Windows PC could not perform this action."
+        }
+    }
+
+    func openSearchHit(_ hit: ConversationMatch) async -> Bool {
+        guard let service, let request = searchRequest, !searching, !working, online,
+              searchHits.contains(hit), hit.hostTeam == state.teamID(for: hit.chat) else { return false }
+        let hostTeam = hit.hostTeam
+        searching = true
+        searchIssue = nil
+        defer { if searchRequest == request { searching = false } }
+        do {
+            var detail: TeamDetail?
+            if let id = hit.chat.teamID {
+                guard let project = state.snapshot?.team(id), !project.isJarvis, id != state.snapshot?.jarvisTeam else {
+                    searchIssue = "The project is no longer available."
+                    return false
+                }
+                let loaded = try await service.decode(TeamDetail.self, service.api.team(id))
+                guard searchRequest == request, !Task.isCancelled else { return false }
+                guard loaded.id == id else { throw JarvisError.decoding }
+                detail = loaded
+            }
+            let page = try await service.decode(HistoryPage.self, service.api.history(team: hostTeam, until: hit.boundary))
+            guard searchRequest == request, !Task.isCancelled, !working,
+                  state.teamID(for: hit.chat) == hostTeam else { return false }
+            let lead = detail?.members.first(where: { $0.isLead && !$0.name.isEmpty })?.name ?? "lead"
+            let records = try page.rows(for: hit.chat, hostTeam: hostTeam, until: hit.boundary, lead: lead)
+
+            // Open only after validating the exact hit. Showing the live chat
+            // first could acknowledge unread replies newer than this result.
+            poll = nil
+            paging = nil
+            navigation = UUID()
+            previous = EarlierPage(until: hit.boundary, newer: [], rows: records)
+            _ = reduce(.openChat(hit.chat))
+            if let detail { _ = reduce(.detailLoaded(detail, at: now)) }
+            closeSearch()
+            return true
+        } catch {
+            guard searchRequest == request, !Task.isCancelled else { return false }
+            searchFailed(error)
+            return false
+        }
     }
 
     func showLatest() {

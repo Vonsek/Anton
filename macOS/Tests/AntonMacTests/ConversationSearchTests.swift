@@ -4,6 +4,65 @@ import SwiftUI
 import XCTest
 @testable import AntonMac
 
+private actor SearchHost: HostTransport {
+    private(set) var requests = [URLRequest]()
+    private var gate: CheckedContinuation<Void, Never>?
+    private var heldPath: String?
+    private var heldStatus = 200
+    private var badPage = false
+    func wrongBoundary() { badPage = true }
+    func hold(_ path: String, status: Int = 200) { heldPath = path; heldStatus = status }
+    func release() { gate?.resume(); gate = nil }
+    var waiting: Bool { gate != nil }
+
+    func load(_ request: URLRequest) async throws -> (Int, Data) {
+        requests.append(request)
+        let path = request.url?.path
+        if let heldPath, path == heldPath {
+            let code = heldStatus
+            self.heldPath = nil
+            await withCheckedContinuation { gate = $0 }
+            if code != 200 { return (code, Data()) }
+        }
+        let response: String
+        switch path {
+        case "/api/state":
+            response = """
+            {"teams":[{"id":"home","jarvis":true,"name":"Private"},{"id":"p","name":"Atlas","launched":true,"unread":1}],
+             "jarvis_team":"home","jarvis":[{"id":"now","from":"assistant","to":"user","text":"Latest","at":500}],
+             "supports_read_through":true}
+            """
+        case "/api/search" where request.url?.query == "q=fail": return (503, Data())
+        case "/api/search" where request.url?.query == "q=old":
+            response = #"{"hits":[{"id":"old","team":"jarvis","text":"Expired","at":1}]}"#
+        case "/api/search":
+            response = """
+            {"hits":[
+             {"id":"hit","team":"jarvis","team_name":"Private","from":"Reviewer","text":"Flight briefing","at":300},
+             {"id":"hit","team":"p","team_name":"Cached title","from":"Lead","text":"Flight checks","at":250},
+             {"id":"hit","team":"p","text":"Duplicate","at":250},
+             {"id":"internal","team":"home","text":"Hidden","at":220},
+             {"id":"gone","team":"missing","text":"Removed","at":210},
+             {"id":"","team":"p","text":"No boundary","at":200}]}
+            """
+        case "/api/team":
+            response = """
+            {"id":"p","name":"Atlas","launched":true,"members":[{"id":"member","name":"Pilot","lead":true}],
+             "messages":[{"id":"new","from":"Pilot","to":"user","text":"Recent","at":510}]}
+            """
+        case "/api/history":
+            let team = request.url?.query?.hasPrefix("team=p&") == true ? "p" : "home"
+            let id = badPage ? "not-the-hit" : "hit"
+            response = """
+            {"team":"\(team)","messages":[{"id":"earlier","from":"user","to":"Pilot","text":"Earlier","at":100},
+                {"id":"\(id)","from":"lead","to":"user","text":"Flight","at":\(team == "p" ? 250 : 300)}]}
+            """
+        default: return (404, Data())
+        }
+        return (200, Data(response.utf8))
+    }
+}
+
 final class ConversationSearchTests: XCTestCase {
     private let link = "https://pc.example.test/?k=" + String(repeating: "a", count: 64)
 
@@ -44,5 +103,159 @@ final class ConversationSearchTests: XCTestCase {
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         XCTAssertGreaterThan(png.count, 1_500)
         return png
+    }
+
+    @MainActor
+    func testSearchUsesExactHostBoundariesAndNeverMarksNewerRowsRead() async throws {
+        let host = SearchHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.draft.text = "Keep the main draft"
+        await model.searchConversations("   ")
+        await model.searchConversations("  flyg & å?  ")
+        XCTAssertEqual(model.searchHits.map(\.title), ["Anton", "Atlas"])
+        XCTAssertEqual(model.searchHits.map(\.preview), ["Flight briefing", "Flight checks"])
+        let project = try XCTUnwrap(model.searchHits.last)
+        let opened = await model.openSearchHit(project)
+        XCTAssertTrue(opened)
+        XCTAssertEqual(model.chat, .team("p"))
+        XCTAssertEqual(model.lines.map(\.id), ["earlier", "hit"])
+        XCTAssertNil(model.latestReplyID)
+        await model.readVisible("new", in: .team("p"))
+        model.draft.text = "Keep the project draft"
+        await model.searchConversations("Flight")
+        let main = try XCTUnwrap(model.searchHits.first)
+        let returned = await model.openSearchHit(main)
+        XCTAssertTrue(returned)
+        XCTAssertEqual(model.chat, .jarvis)
+        XCTAssertEqual(model.pageID, "hit")
+        XCTAssertEqual(model.draft.text, "Keep the main draft")
+        model.showLatest()
+        XCTAssertEqual(model.lines.map(\.id), ["now"])
+        await model.open(.team("p"))
+        XCTAssertEqual(model.draft.text, "Keep the project draft")
+        let all = await host.requests
+        let queries = all.filter { $0.url?.path == "/api/search" }.compactMap { $0.url?.query }
+        XCTAssertEqual(queries, ["q=flyg%20%26%20%C3%A5%3F", "q=Flight"])
+        let pages = all.filter { $0.url?.path == "/api/history" }.compactMap { $0.url?.query }
+        XCTAssertEqual(pages, ["team=p&until=hit", "team=home&until=hit"])
+        XCTAssertFalse(all.contains { $0.httpMethod == "POST" })
+    }
+
+    @MainActor
+    func testLateSearchAndWrongHistoryCannotDisplaceTheCurrentChat() async throws {
+        let host = SearchHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await host.hold("/api/search")
+        let first = Task { await model.searchConversations("old") }
+        for _ in 0..<300 {
+            if await host.waiting { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await host.waiting
+        await model.searchConversations("Flight")
+        await host.release()
+        await first.value
+        XCTAssertTrue(waiting)
+        XCTAssertEqual(model.searchHits.map(\.title), ["Anton", "Atlas"])
+        let hit = try XCTUnwrap(model.searchHits.last)
+        await host.wrongBoundary()
+        let opened = await model.openSearchHit(hit)
+        XCTAssertFalse(opened)
+        XCTAssertNotNil(model.searchIssue)
+        XCTAssertEqual(model.chat, .jarvis)
+        XCTAssertFalse(model.readingHistory)
+    }
+
+    @MainActor
+    func testPreviousHostCannotPublishSearchResultsOrOpenHistoryAfterPairingAgain() async throws {
+        for route in ["/api/search", "/api/history"] {
+            let host = SearchHost()
+            let model = Workspace(vault: MemoryVault(), transport: host)
+            await model.pair(link)
+            await model.searchConversations("Flight")
+            let hit = try XCTUnwrap(model.searchHits.last)
+            await host.hold(route, status: route == "/api/search" ? 200 : 401)
+            let pending = Task {
+                if route == "/api/search" { await model.searchConversations("old") }
+                else { _ = await model.openSearchHit(hit) }
+            }
+            for _ in 0..<300 {
+                if await host.waiting { break }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let waiting = await host.waiting
+            model.disconnect()
+            await model.pair(link.replacingOccurrences(of: "pc.", with: "second."))
+            await host.release()
+            await pending.value
+            XCTAssertTrue(waiting)
+            XCTAssertTrue(model.searchHits.isEmpty)
+            let opened = await model.openSearchHit(hit)
+            XCTAssertFalse(opened)
+            XCTAssertEqual(model.host, "second.example.test")
+            XCTAssertEqual(model.chat, .jarvis)
+            XCTAssertNil(model.alert)
+            XCTAssertNil(model.searchIssue)
+            let all = await host.requests
+            XCTAssertFalse(all.contains { $0.url?.host == "second.example.test" && $0.url?.path != "/api/state" })
+        }
+    }
+
+    @MainActor
+    func testFailedAndRepeatedSearchInvalidateEveryOldButton() async throws {
+        let host = SearchHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.searchConversations("Flight")
+        let old = try XCTUnwrap(model.searchHits.last)
+        await model.searchConversations("fail")
+        XCTAssertTrue(model.searchHits.isEmpty)
+        XCTAssertNotNil(model.searchIssue)
+        await model.searchConversations("Flight")
+        XCTAssertNil(model.searchIssue)
+        let stale = await model.openSearchHit(old)
+        XCTAssertFalse(stale)
+        let active = try XCTUnwrap(model.searchHits.first)
+        model.closeSearch()
+        let afterClose = await model.openSearchHit(active)
+        XCTAssertFalse(afterClose)
+        let requests = await host.requests
+        XCTAssertFalse(requests.contains { $0.url?.path == "/api/history" })
+    }
+
+    @MainActor
+    func testSearchSheetDisplaysTheTwoDistinctChats() async throws {
+        _ = NSApplication.shared
+        let host = SearchHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        let sheet = ConversationSearchView(model: model, presented: .constant(true), query: .constant("Flight"))
+            .environment(\.colorScheme, .dark).environment(\.words, Words("en"))
+        let box = CGRect(x: 0, y: 0, width: 530, height: 260)
+        let root = NSHostingView(rootView: sheet.frame(width: box.width, height: box.height).background(Palette(dark: true).surface))
+        let window = NSWindow(contentRect: box, styleMask: .borderless, backing: .buffered, defer: false)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.contentView = root
+        defer { window.contentView = nil }
+        root.frame = box
+        root.layoutSubtreeIfNeeded()
+        for _ in 0..<300 {
+            if !model.searchHits.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(model.searchHits.count, 2)
+        root.layoutSubtreeIfNeeded()
+        root.displayIfNeeded()
+        let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: box))
+        root.cacheDisplay(in: box, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(png.count, 5_000)
+        if let folder = ProcessInfo.processInfo.environment["ANTON_SCREENSHOTS"] {
+            let output = URL(fileURLWithPath: folder, isDirectory: true)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try png.write(to: output.appendingPathComponent("conversation-search.png"), options: .atomic)
+        }
     }
 }
