@@ -368,7 +368,11 @@ impl ResourceAllocator {
         }
         self.mode = mode;
         self.recompute_threads();
-        self.record("mode", format!("Läge ändrat till {}", mode.label()), now_ms());
+        let now = now_ms();
+        self.record("mode", format!("Läge ändrat till {}", mode.label()), now);
+        // Reserve any newly available slots before a later request can skip the queue.
+        self.remove_expired_reservations(now);
+        self.drain_queue(now);
     }
 
     pub fn set_job_object_active(&mut self, active: bool) {
@@ -556,11 +560,11 @@ impl ResourceAllocator {
         local + ext
     }
 
-    fn can_admit(&self, class: JobClass) -> Result<(), String> {
+    fn can_admit(&self, kind: SlotKind) -> Result<(), String> {
         #[cfg(test)]
         self.admission_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let b = self.mode.budget();
-        match class.slot_kind() {
+        match kind {
             SlotKind::Chat => {
                 // Reserved chat is a guaranteed minimum, never a cap: lead turns and quick answers
                 // across all teams are never refused or queued.
@@ -690,7 +694,7 @@ impl ResourceAllocator {
             let requested_at_ms = self.unclaimed.remove(&id).expect("reserved job");
             let mut lease = self.active.remove(&id).expect("reserved lease");
             lease.label = label.to_string();
-            if let Err(reason) = self.can_admit(class) {
+            if let Err(reason) = self.can_admit(class.slot_kind()) {
                 self.queued.push_back(JobRequest {
                     id: id.clone(),
                     team: lease.team,
@@ -714,7 +718,7 @@ impl ResourceAllocator {
             .position(|q| q.team == team && q.member == member && q.class == class)
         {
             self.queued[pos].label = label.to_string();
-            match self.can_admit(class) {
+            match self.can_admit(class.slot_kind()) {
                 Ok(()) => {
                     let req = self.queued.remove(pos).unwrap();
                     let lease = self.grant(req, now, true);
@@ -749,7 +753,7 @@ impl ResourceAllocator {
             label: label.into(),
             requested_at_ms: now,
         };
-        match self.can_admit(class) {
+        match self.can_admit(class.slot_kind()) {
             Ok(()) => {
                 let lease = self.grant(req, now, true);
                 AcquireOutcome::Granted(lease)
@@ -863,12 +867,17 @@ impl ResourceAllocator {
         for target_kind in [SlotKind::Chat, SlotKind::Light, SlotKind::Heavy] {
             let mut i = 0;
             while i < self.queued.len() {
-                if self.queued[i].class.slot_kind() == target_kind && self.can_admit(self.queued[i].class).is_ok() {
-                    let req = self.queued.remove(i).unwrap();
-                    granted.push(self.grant(req, now, false));
-                } else {
+                if self.queued[i].class.slot_kind() != target_kind {
                     i += 1;
+                    continue;
                 }
+                // Every request for the same kind shares the same budget and blockers.
+                // Once blocked, move on to the next independent kind.
+                if self.can_admit(target_kind).is_err() {
+                    break;
+                }
+                let req = self.queued.remove(i).unwrap();
+                granted.push(self.grant(req, now, false));
             }
         }
         granted
@@ -892,8 +901,9 @@ impl ResourceAllocator {
         &self.history
     }
 
+    /// Turn accounting needs only the latest measurement while holding the allocator lock.
     pub(crate) fn telemetry_snapshot(&self) -> TelemetrySnapshot {
-        self.status().telemetry
+        self.telemetry.clone()
     }
 
     pub fn status(&self) -> ResourceStatus {
