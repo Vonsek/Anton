@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import JarvisKit
 import SwiftUI
 import XCTest
@@ -60,6 +61,19 @@ private actor SearchHost: HostTransport {
         default: return (404, Data())
         }
         return (200, Data(response.utf8))
+    }
+}
+
+private final class SearchInput: ObservableObject {
+    @Published var text = ""
+}
+
+private struct SearchWindow: View {
+    let model: Workspace
+    @ObservedObject var input: SearchInput
+
+    var body: some View {
+        ConversationSearchView(model: model, presented: .constant(true), query: $input.text)
     }
 }
 
@@ -231,20 +245,34 @@ final class ConversationSearchTests: XCTestCase {
         let host = SearchHost()
         let model = Workspace(vault: MemoryVault(), transport: host)
         await model.pair(link)
-        let sheet = ConversationSearchView(model: model, presented: .constant(true), query: .constant("Flight"))
+        let input = SearchInput()
+        let sheet = SearchWindow(model: model, input: input)
             .environment(\.colorScheme, .dark).environment(\.words, Words("en"))
         let box = CGRect(x: 0, y: 0, width: 530, height: 260)
         let root = NSHostingView(rootView: sheet.frame(width: box.width, height: box.height).background(Palette(dark: true).surface))
         let window = NSWindow(contentRect: box, styleMask: .borderless, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = root
-        defer { window.contentView = nil }
+        // A cached off-screen layout does not exercise the sheet's lifecycle.
+        // Present an empty field first, then change its binding as typing does.
+        window.orderFront(nil)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        XCTAssertTrue(window.isVisible)
         root.frame = box
         root.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
+        input.text = "Flight"
         for _ in 0..<300 {
             if !model.searchHits.isEmpty { break }
             try await Task.sleep(for: .milliseconds(5))
         }
+        let queries = await host.requests.filter { $0.url?.path == "/api/search" }
+        XCTAssertEqual(queries.compactMap { $0.url?.query }, ["q=Flight"])
+        XCTAssertNil(model.searchIssue)
+        XCTAssertFalse(model.searching)
         XCTAssertEqual(model.searchHits.count, 2)
         root.layoutSubtreeIfNeeded()
         root.displayIfNeeded()
