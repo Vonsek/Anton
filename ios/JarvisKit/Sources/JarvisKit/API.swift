@@ -97,6 +97,14 @@ public struct API: Sendable {
         post("api/retry", RetryBody(member: member, at: at))
     }
 
+    public func setResourceMode(_ mode: HostResources.Mode) -> URLRequest {
+        post("api/resource-mode", ["mode": mode.rawValue])
+    }
+
+    public func setHeavyWorkPaused(_ paused: Bool) -> URLRequest {
+        post(paused ? "api/pause-heavy" : "api/resume-heavy", [String: String]())
+    }
+
     public func start(team: String) -> URLRequest {
         post("api/start", TeamBody(team: team))
     }

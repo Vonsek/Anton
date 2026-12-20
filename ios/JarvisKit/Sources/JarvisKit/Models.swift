@@ -191,6 +191,23 @@ public struct FeedItem: Decodable, Equatable, Sendable {
     }
 }
 
+/// Optional owner controls on the Windows host. A capacity limit or an
+/// automatic pause cannot be cleared with the owner's Resume button.
+public struct HostResources: Decodable, Equatable, Sendable {
+    public enum Mode: String, Decodable, Sendable { case quiet, balanced, performance }
+    public enum Availability: Equatable, Sendable { case ready, waiting, paused }
+
+    public let mode: Mode
+    public let pausedHeavy: Bool
+    public let pauseHeavyRequested: Bool
+    public let admitHeavy: Bool
+
+    public var availability: Availability {
+        if pausedHeavy { return .paused }
+        return pauseHeavyRequested || !admitHeavy ? .waiting : .ready
+    }
+}
+
 /// `GET /api/state`: everything the chat list needs in one poll.
 public struct JarvisState: Decodable, Equatable, Sendable {
     public var teams: [TeamSummary]
@@ -200,10 +217,11 @@ public struct JarvisState: Decodable, Equatable, Sendable {
     public var jarvis: [ChatLine]
     public var jarvisTeam: String?
     public var supportsReadThrough: Bool
+    public var resources: HostResources?
     public var firstName: String?
     public var now: Int64
 
-    enum CodingKeys: String, CodingKey { case teams, needs, feed, jarvis, jarvisTeam, firstName, now, supportsReadThrough }
+    enum CodingKeys: String, CodingKey { case teams, needs, feed, jarvis, jarvisTeam, firstName, now, supportsReadThrough, resources }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -213,6 +231,7 @@ public struct JarvisState: Decodable, Equatable, Sendable {
         jarvis = c.value(.jarvis, [])
         jarvisTeam = c.value(.jarvisTeam, nil as String?)
         supportsReadThrough = c.value(.supportsReadThrough, false)
+        resources = c.value(.resources, nil as HostResources?)
         firstName = c.value(.firstName, nil as String?)
         now = c.value(.now, 0)
     }

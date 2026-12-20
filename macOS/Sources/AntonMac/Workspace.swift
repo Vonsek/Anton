@@ -141,6 +141,73 @@ final class Workspace: ObservableObject {
         }
     }
 
+    struct ResourceControls: Equatable {
+        fileprivate let host: UUID
+        let settings: HostResources
+    }
+
+    enum ResourceChange {
+        case mode(HostResources.Mode)
+        case ownerPause(Bool)
+
+        fileprivate func matches(_ settings: HostResources) -> Bool {
+            switch self {
+            case .mode(let mode): return settings.mode == mode
+            case .ownerPause(let paused): return settings.pausedHeavy == paused
+            }
+        }
+
+        fileprivate func request(_ api: API) -> URLRequest {
+            switch self {
+            case .mode(let mode): return api.setResourceMode(mode)
+            case .ownerPause(let paused): return api.setHeavyWorkPaused(paused)
+            }
+        }
+    }
+
+    private struct ResourceReceipt {
+        let original: ResourceControls
+        let change: ResourceChange
+        let after: Int64
+    }
+
+    @Published private var pendingResource: ResourceReceipt?
+    @Published private(set) var resourceIssue: String?
+
+    var resourceControls: ResourceControls? {
+        if let pendingResource { return pendingResource.original }
+        guard let snapshot = state.snapshot, snapshot.now > 0, let settings = snapshot.resources else { return nil }
+        return ResourceControls(host: generation, settings: settings)
+    }
+
+    var awaitingResources: Bool { pendingResource != nil }
+    var canChangeResources: Bool {
+        online && state.failures == 0 && !working && !awaitingResources && resourceControls != nil
+    }
+
+    func changeResources(_ change: ResourceChange, from displayed: ResourceControls) async {
+        guard canChangeResources, displayed == resourceControls, !change.matches(displayed.settings),
+              let timestamp = state.snapshot?.now else { return }
+        resourceIssue = nil
+        await runControl(change.request) {
+            pendingResource = ResourceReceipt(original: displayed, change: change, after: timestamp)
+        }
+        guard displayed.host == generation else { return }
+        if let alert { resourceIssue = alert }
+    }
+
+    // An accepted POST can arrive before Windows publishes the new state.
+    // Keep the last confirmed settings until a newer dashboard reports it.
+    private func confirmResources(_ snapshot: JarvisState) {
+        guard let receipt = pendingResource, snapshot.now > receipt.after else { return }
+        pendingResource = nil
+        guard let settings = snapshot.resources, receipt.change.matches(settings) else {
+            resourceIssue = "The server returned an unexpected response."
+            return
+        }
+        resourceIssue = nil
+    }
+
     private func reduce(_ action: AppAction) -> [Effect] {
         var next = state
         let effects = AppReducer.reduce(&next, action, automaticReads: false)
@@ -198,6 +265,8 @@ final class Workspace: ObservableObject {
         requested = [:]
         unconfirmed = [:]
         resumed = []
+        pendingResource = nil
+        resourceIssue = nil
         working = false
         alert = nil
         _ = reduce(.unpaired)
@@ -320,6 +389,7 @@ final class Workspace: ObservableObject {
                 project = detail
             }
             _ = reduce(.stateLoaded(snapshot, at: now))
+            confirmResources(snapshot)
             if !resumed.isEmpty {
                 // A successful retry can precede the next Windows status update.
                 resumed.formIntersection(snapshot.needs.compactMap { Interruption($0, host: generation) })

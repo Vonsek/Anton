@@ -104,6 +104,7 @@ struct Desktop: View {
                 LanguagePicker()
                 Divider()
                 Label(model.host, systemImage: "desktopcomputer").textSelection(.enabled)
+                ResourceSettingsView(model: model)
                 Button(words("Disconnect"), role: .destructive) { confirm = true }
                     .confirmationDialog(words("Disconnect this Mac?"), isPresented: $confirm, titleVisibility: .visible) {
                         Button(words("Disconnect"), role: .destructive) {
