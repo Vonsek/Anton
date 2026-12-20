@@ -66,11 +66,54 @@ final class AttachmentDisplayTests: XCTestCase {
     }
 
     @MainActor
+    func testRemovingThenAddingACaptionKeepsTheOriginalFiles() async throws {
+        let host = AttachmentHost("Review these\n" + files)
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.edit(try XCTUnwrap(model.lines.first))
+        model.draft.text = ""
+        XCTAssertTrue(model.canSend)
+        await model.send()
+        XCTAssertNil(model.alert)
+        let fileOnly = try XCTUnwrap(model.lines.first)
+        XCTAssertEqual(fileOnly.text, files)
+        XCTAssertEqual(Draft(text: "Thanks", reply: fileOnly).message, "> map.pdf flight notes.txt\n\nThanks")
+        model.edit(fileOnly)
+        XCTAssertEqual(model.draft.text, "")
+        model.draft.text = "Review approved"
+        await model.send()
+        XCTAssertNil(model.alert)
+        XCTAssertEqual(model.lines.first?.text, "Review approved\n" + files)
+        let writes = await host.changes
+        XCTAssertEqual(writes.count, 2)
+    }
+
+    @MainActor
+    func testExamplesInAssistantTextAndTheCaptionArePreserved() async throws {
+        let literal = "Bifogad fil: project notes"
+        let original = literal + "\n" + files
+        let model = Workspace(vault: MemoryVault(), transport: AttachmentHost(original))
+        await model.pair(link)
+        var line = try XCTUnwrap(model.lines.first)
+        let content = MessageContent(line)
+        XCTAssertEqual(content.caption, literal)
+        XCTAssertEqual(content.visibleText, "\(literal)\nmap.pdf\nflight notes.txt")
+        XCTAssertEqual(content.replacingCaption(literal), original)
+        line.isMine = false
+        XCTAssertEqual(MessageContent(line).visibleText, original)
+        XCTAssertTrue(MessageContent(line).filenames.isEmpty)
+    }
+
+    @MainActor
     func testOrdinaryMarkerLikeTextStaysInTheEditor() async throws {
         for literal in [
             "Bifogad fil: project notes",
             "Bifogad fil: uploads/home/notes.txt",
             "Bifogad fil: uploads/home/mobile-not-a-receipt-notes.txt",
+            "Bifogad fil: uploads/home/mobile-0123456789abcdef0123456789abcdeg-name.txt",
+            "Bifogad fil: uploads/home/1750000000000-",
+            "Bifogad fil: see uploads/home/1750000000000-map.pdf",
+            "Bifogad fil: uploads/other team/1750000000000-map.pdf",
             "Example\n\(files)\nEnd of example",
             "Example Bifogad fil: uploads/home/1750000000000-map.pdf"
         ] {

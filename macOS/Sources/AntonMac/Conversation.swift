@@ -201,7 +201,8 @@ struct Conversation: View {
     }
 
     private func message(_ line: ThreadLine) -> some View {
-        HStack(alignment: .top, spacing: 0) {
+        let content = MessageContent(line)
+        return HStack(alignment: .top, spacing: 0) {
             if line.isMine { Spacer(minLength: 46) }
             VStack(alignment: line.isMine ? .trailing : .leading, spacing: 7) {
                 if !line.isMine {
@@ -212,10 +213,23 @@ struct Conversation: View {
                         Text(verbatim: model.title).font(.headline)
                     }
                 }
-                MessageBody(text: line.text, mine: line.isMine)
-                    .padding(.horizontal, line.isMine ? 16 : 0).padding(.vertical, line.isMine ? 11 : 0)
-                    .background(line.isMine ? palette.line : .clear, in: .rect(cornerRadius: 17))
-                    .opacity(line.isPending ? 0.64 : 1)
+                VStack(alignment: .leading, spacing: 7) {
+                    if !content.caption.isEmpty {
+                        MessageBody(text: content.caption, mine: line.isMine)
+                    }
+                    ForEach(content.filenames.indices, id: \.self) { index in
+                        HStack(spacing: 6) {
+                            Image(systemName: "paperclip").foregroundStyle(.secondary)
+                            Text(verbatim: content.filenames[index])
+                                .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        }
+                        .font(.callout).padding(.horizontal, 9).padding(.vertical, 5)
+                        .background(palette.raised, in: .rect(cornerRadius: 9))
+                    }
+                }
+                .padding(.horizontal, line.isMine ? 16 : 0).padding(.vertical, line.isMine ? 11 : 0)
+                .background(line.isMine ? palette.line : .clear, in: .rect(cornerRadius: 17))
+                .opacity(line.isPending ? 0.64 : 1)
                 HStack(spacing: 13) {
                     Text(Date(timeIntervalSince1970: TimeInterval(line.at) / 1000), style: .time)
                         .font(.caption.monospacedDigit())
@@ -229,7 +243,7 @@ struct Conversation: View {
                         }
                         Button {
                             NSPasteboard.general.clearContents()
-                            if !NSPasteboard.general.setString(line.text, forType: .string) { model.alert = "Copy failed" }
+                            if !NSPasteboard.general.setString(content.visibleText, forType: .string) { model.alert = "Copy failed" }
                         } label: { Image(systemName: "doc.on.doc") }
                             .help(words("Copy")).accessibilityLabel(words("Copy"))
                     }
@@ -246,9 +260,10 @@ struct Conversation: View {
                 preview(file.lastPathComponent, action: words("Remove attachment")) { model.draft.file = nil }
             }
             if let reply = model.draft.reply {
-                preview(reply.text, action: words("Cancel")) { model.draft.reply = nil }
-            } else if model.draft.editing != nil {
-                preview(words("Edit"), action: words("Cancel")) { model.cancelEdit() }
+                preview(MessageContent(reply).visibleText, action: words("Cancel")) { model.draft.reply = nil }
+            } else if let editing = model.draft.editing {
+                let names = MessageContent(editing).filenames
+                preview(([words("Edit")] + names).joined(separator: " · "), action: words("Cancel")) { model.cancelEdit() }
             }
             HStack(alignment: .bottom, spacing: 11) {
                 Button { files = true } label: { Image(systemName: "paperclip").font(.title3).frame(width: 30, height: 34) }

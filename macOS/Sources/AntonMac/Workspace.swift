@@ -10,13 +10,17 @@ struct Draft: Equatable {
 
     var message: String {
         let body = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let editing { return MessageContent(editing).replacingCaption(body) }
         guard let reply else { return body }
-        let quote = reply.text.split(whereSeparator: \.isNewline).joined(separator: " ").prefix(230)
+        let quote = MessageContent(reply).visibleText
+            .split(whereSeparator: \.isNewline).joined(separator: " ").prefix(230)
         return "> \(quote)\n\n" + body
     }
 
     var hasContent: Bool {
-        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || file != nil
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || file != nil { return true }
+        guard let editing else { return false }
+        return !MessageContent(editing).filenames.isEmpty
     }
 }
 
@@ -497,7 +501,7 @@ final class Workspace: ObservableObject {
     func edit(_ line: ThreadLine) {
         guard line.isMine, !line.isPending, line.messageID != nil, !working else { return }
         if draft.editing == nil { beforeEdit[chat] = draft }
-        draft = Draft(text: line.text, editing: line)
+        draft = Draft(text: MessageContent(line).caption, editing: line)
     }
 
     func cancelEdit() {
