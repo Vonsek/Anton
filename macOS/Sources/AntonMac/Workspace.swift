@@ -81,10 +81,33 @@ final class Workspace: ObservableObject {
     var draft: Draft {
         get { drafts[chat]?.contents ?? Draft() }
         set {
-            guard drafts[chat]?.contents != newValue else { return }
+            guard paired, drafts[chat]?.contents != newValue else { return }
             drafts[chat] = DraftRevision(contents: newValue)
         }
     }
+
+    // A native picker may finish after a disconnect or a chat switch.
+    // Bind both its file and its errors to the draft that opened it.
+    struct AttachmentDestination: Equatable {
+        fileprivate let host: UUID
+        fileprivate let navigation: UUID
+        fileprivate let chat: ChatID
+        fileprivate let revision: UUID?
+    }
+
+    var attachmentDestination: AttachmentDestination? {
+        guard paired, !working, draft.editing == nil else { return nil }
+        return AttachmentDestination(host: generation, navigation: navigation, chat: chat, revision: drafts[chat]?.id)
+    }
+
+    func finishAttachment(_ result: Result<URL, Error>, for destination: AttachmentDestination) {
+        guard attachmentDestination == destination else { return }
+        switch result {
+        case .success(let file): draft.file = file
+        case .failure: alert = "Could not read the file. Choose a file smaller than 50 MB."
+        }
+    }
+
     var canType: Bool { !working || draft.editing == nil }
     var canSend: Bool {
         online && !working && draft.hasContent && !state.isLoading(chat)

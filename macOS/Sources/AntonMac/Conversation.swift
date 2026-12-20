@@ -79,6 +79,7 @@ struct Conversation: View {
     @Environment(\.accessibilityReduceMotion) var reduced
     @FocusState private var typing: Bool
     @State private var files = false
+    @State private var fileDestination: Workspace.AttachmentDestination?
     @State private var follow = true
     private var palette: Palette { Palette(dark: scheme == .dark) }
     private var selected: TeamSummary? {
@@ -151,10 +152,9 @@ struct Conversation: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onChange(of: model.chat) { _, _ in follow = true; typing = true }
         .fileImporter(isPresented: $files, allowedContentTypes: [.data]) { result in
-            switch result {
-            case .success(let url): model.draft.file = url
-            case .failure: model.alert = "Could not read the file. Choose a file smaller than 50 MB."
-            }
+            guard let destination = fileDestination else { return }
+            fileDestination = nil
+            model.finishAttachment(result, for: destination)
         }
     }
 
@@ -266,8 +266,12 @@ struct Conversation: View {
                 preview(([words("Edit")] + names).joined(separator: " · "), action: words("Cancel")) { model.cancelEdit() }
             }
             HStack(alignment: .bottom, spacing: 11) {
-                Button { files = true } label: { Image(systemName: "paperclip").font(.title3).frame(width: 30, height: 34) }
-                    .buttonStyle(.plain).disabled(model.working || model.draft.editing != nil).foregroundStyle(.secondary)
+                Button {
+                    guard let destination = model.attachmentDestination else { return }
+                    fileDestination = destination
+                    files = true
+                } label: { Image(systemName: "paperclip").font(.title3).frame(width: 30, height: 34) }
+                    .buttonStyle(.plain).disabled(model.attachmentDestination == nil).foregroundStyle(.secondary)
                     .help(words("Attach file")).accessibilityLabel(words("Attach file"))
                 TextField(words("Write a message"), text: $model.draft.text, axis: .vertical)
                     .focused($typing).textFieldStyle(.plain).font(.system(size: 16)).lineLimit(1...7)
