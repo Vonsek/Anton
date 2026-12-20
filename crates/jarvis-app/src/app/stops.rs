@@ -141,3 +141,73 @@ impl JarvisApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{Route, TeamTab};
+    use egui_kittest::kittest::Queryable;
+    use jarvis_core::delegation;
+    use jarvis_core::model::{new_id, now_ms, Member, PermissionMode, RunStatus, Team};
+    use jarvis_core::providers::CliCommand;
+    use jarvis_core::store::Store;
+    use jarvis_core::supervisor::LaunchOptions;
+    use std::sync::Arc;
+
+    #[test]
+    fn closing_after_team_stop_keeps_owner_intent_behind_a_pending_interrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let sup = Supervisor::new(db.clone(), dir.path().into(), "fixture".into(),
+            Arc::new(|_| Some(CliCommand::plain("fake-cli"))));
+        let mut app = JarvisApp::headless(&egui::Context::default(), dir.path().into(), sup).unwrap();
+        let team = Team {
+            id: new_id(), name: "Stop fixture".into(), description: String::new(),
+            project_path: dir.path().display().to_string(), created_at: now_ms(),
+            permission_mode: PermissionMode::Ask, isolate_plugins: true,
+        };
+        let mut lead = Member::new(&team.id, "lead", true);
+        lead.model = "fixture".into();
+        app.store.create_team(&team, std::slice::from_ref(&lead)).unwrap();
+        app.sup.launch(&team.id, LaunchOptions::default()).unwrap();
+        let inbox = app.store.send_owner_message(&team.id, "lead", "Keep this request").unwrap();
+        app.store.update_runtime(&lead.id, |rt| rt.status = RunStatus::Working).unwrap();
+        assert!(delegation::can_auto_start(&app.store, &team.id).unwrap());
+        app.refresh();
+        app.go(Route::Team(team.id.clone()));
+        app.layout.tab = TeamTab::Agents;
+        let mut window = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1500.0, 920.0))
+            .with_context_setup(crate::theme::install)
+            .build_ui_state(|ui, app: &mut JarvisApp| app.frame(ui), app);
+        let ctx = window.ctx.clone();
+        window.state_mut().start_snapshot_reader(&ctx).unwrap();
+        window.run_steps(8);
+
+        // Hold the real interrupt worker in SQLite until both controls have been pressed.
+        let writer = rusqlite::Connection::open(&db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        window.get_by_label("Avbryt").click();
+        window.step();
+        assert!(matches!(&window.state().stops.pending[&team.id].active,
+            Request::Turns(ids) if ids.contains(&lead.id)));
+        let pos = window.get_by_label("\u{E46C}  Stoppa").rect().center();
+        window.hover_at(pos);
+        window.drag_at(pos);
+        window.step();
+        // Queue only the release. A synthetic pointer-leave would render an extra frame.
+        window.input_mut().events.push(egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE,
+        });
+        window.step();
+        writer.execute_batch("ROLLBACK").unwrap();
+        eframe::App::on_exit(window.state_mut(), None);
+        drop(window);
+
+        let reopened = Store::open(&db).unwrap();
+        assert!(delegation::is_owner_stopped(&reopened, &team.id), "the queued full stop disappeared on exit");
+        assert!(!delegation::can_auto_start(&reopened, &team.id).unwrap());
+        assert_eq!(reopened.runtime(&lead.id).status, RunStatus::Offline);
+        assert_eq!(reopened.pending_inbox(&lead.id).unwrap()[0].id, inbox.id);
+    }
+}
