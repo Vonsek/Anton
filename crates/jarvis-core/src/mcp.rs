@@ -226,6 +226,7 @@ fn tools_for(ctx: &McpContext, store: &Store) -> Value {
             tools.extend(crate::control::schemas(ctx.team_id == crate::assistant::ID, caller.is_lead));
             if crate::memory::private::direct(&caller) {
                 tools.push(private_notes::schema());
+                tools.extend(private_notes::context_schema(&caller));
             }
             if crate::review_proof::automatic::selected(store, &caller).unwrap_or(false) {
                 tools.push(crate::review_proof::automatic::schema());
@@ -728,6 +729,15 @@ fn approve(ctx: &McpContext, store: &mut Store, args: &Value) -> Result<Value> {
 
 /// Handles one JSON-RPC request. Returns `None` for notifications.
 pub fn handle_request(ctx: &McpContext, store: &mut Store, req: &Value) -> Option<Value> {
+    handle_request_for_session(ctx, store, req, None)
+}
+
+fn handle_request_for_session(
+    ctx: &McpContext,
+    store: &mut Store,
+    req: &Value,
+    session: Option<&str>,
+) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let id = id?; // notifications have no id
@@ -751,7 +761,15 @@ pub fn handle_request(ctx: &McpContext, store: &mut Store, req: &Value) -> Optio
         "tools/call" => {
             let name = req["params"]["name"].as_str().unwrap_or("");
             let args = req["params"].get("arguments").cloned().unwrap_or(json!({}));
-            call_tool(ctx, store, name, &args)
+            if name == private_notes::CONTEXT_TOOL {
+                // Only the transport supplies a session. Never accept one from tool arguments.
+                match private_notes::fetch_context(store, ctx, session, &args) {
+                    Ok(notes) => text_result(notes, false),
+                    Err(_) => text_result("Private notes are unavailable for this request.", true),
+                }
+            } else {
+                call_tool(ctx, store, name, &args)
+            }
         }
         "resources/list" => json!({"resources": []}),
         "prompts/list" => json!({"prompts": []}),
@@ -1048,7 +1066,7 @@ pub fn serve(ctx: McpContext) -> Result<()> {
         }
         authenticate(&store, &ctx, &secret)?;
         let resp = match serde_json::from_str::<Value>(&line) {
-            Ok(req) => handle_request(&ctx, &mut store, &req),
+            Ok(req) => handle_request_for_session(&ctx, &mut store, &req, Some(&secret)),
             Err(e) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}})),
         };
         if let Some(r) = resp {

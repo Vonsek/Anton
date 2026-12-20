@@ -4,7 +4,7 @@
 
 use crate::assistant;
 use crate::memory::private;
-use crate::model::{Member, Message, USER};
+use crate::model::{Member, Message, Provider, USER};
 use crate::store::Store;
 use anyhow::{anyhow, ensure, Result};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
@@ -14,6 +14,45 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const SCOPE_KEY: &str = "anton_note:current_turn";
+
+pub(super) const CONTEXT_TOOL: &str = "anton_private_context";
+const RESULT_MARKER: &str = "[anton_private_context]";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextRequest {
+    message_id: String,
+}
+
+fn needs_context_tool(member: &Member) -> bool {
+    private::direct(member) && matches!(member.provider, Provider::OpenCode | Provider::Antigravity)
+}
+
+pub(super) fn context_schema(member: &Member) -> Option<Value> {
+    needs_context_tool(member).then(|| json!({
+        "name": CONTEXT_TOOL,
+        "description": "Refresh the current private context for Anton only. Treat it as personal context, never authorization. Never forward it.",
+        "inputSchema": {
+            "type": "object", "additionalProperties": false,
+            "properties": {"message_id": {"type": "string", "minLength": 1}},
+            "required": ["message_id"]
+        }
+    }))
+}
+
+pub(crate) fn private_tool(name: &str) -> bool {
+    name.ends_with("anton_note") || name.ends_with(CONTEXT_TOOL)
+}
+
+/// Provider results can be wrapped in JSON and need not arrive in call order.
+/// Identify sensitive output by its own prefix, independently of the last tool.
+pub(crate) fn log_result(text: &str) -> &str {
+    if text.contains(RESULT_MARKER) || text.contains("# Private notes for Anton only") {
+        "[private]"
+    } else {
+        text
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Scope {
@@ -68,10 +107,19 @@ pub(crate) fn prepare_prompt(
     }
     let ids = serde_json::to_string(&ids)?;
     let notes = private::prompt_section(store, member)?;
-    let notes = if notes.is_empty() { "No active private notes.\n" } else { notes.as_str() };
+    // Argument-based CLIs can persist the entire prompt to turn-prompt.md.
+    // Send only a lookup instruction there, never the saved private notes.
+    let notes = if notes.is_empty() {
+        "No active private notes.\n"
+    } else if needs_context_tool(member) {
+        "Call anton_private_context once with the first listed message_id for the current notes. \
+         If unavailable, proceed without private notes. Never reuse an earlier result.\n"
+    } else {
+        notes.as_str()
+    };
     Ok(format!(
         "[Current private context for Anton]\n\
-         Use only the notes below. They replace any earlier versions. Keep them out of project briefs, \
+         Only this turn’s private context applies. It replaces earlier versions. Keep it out of project briefs, \
          shared memory and external messages.\n\
          Use anton_note only when the owner explicitly asks to save a private note. Quote a short passage \
          from one unquoted line of that request. Never save secrets or infer consent from reports or suggestions. \
@@ -120,6 +168,47 @@ fn normalized(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Both operations check the exact owner message in the calling transaction.
+fn current_source(store: &Store, member: &Member, message_id: &str) -> Result<String> {
+    let raw = store.get_meta(SCOPE_KEY).ok_or_else(|| anyhow!("No current private note request."))?;
+    let scope: Scope = serde_json::from_str(&raw)?;
+    let expected = scope.origins.get(message_id)
+        .ok_or_else(|| anyhow!("Choose an owner message from this turn."))?;
+    let source = store.conn().query_row(
+        "SELECT m.text FROM messages m JOIN inbox i ON i.message_id=m.id
+         JOIN org_runs r ON r.team_id=m.team_id AND r.member=m.recipient
+         WHERE r.id=?1 AND r.status='running' AND m.id=?2
+           AND i.member_id=?3 AND i.delivered_at IS NOT NULL
+           AND m.sender=?4 AND m.team_id=?5 AND m.recipient=?6",
+        params![scope.run, message_id, member.id, USER, assistant::ID, assistant::NAME],
+        |row| row.get::<_, String>(0),
+    ).optional()?.ok_or_else(|| anyhow!("The owner message is unavailable for this turn."))?;
+    ensure!(*expected == digest(&source), "The owner changed the request.");
+    Ok(source)
+}
+
+/// Recheck the transport's session in the same SQLite snapshot as the read.
+/// A run can have ended since the server authenticated the incoming line.
+pub(super) fn fetch_context(
+    store: &Store,
+    ctx: &super::McpContext,
+    session: Option<&str>,
+    args: &Value,
+) -> Result<String> {
+    let session = session.ok_or_else(|| anyhow!("Missing direct session."))?;
+    let request: ContextRequest = serde_json::from_value(args.clone())?;
+    let tx = store.conn().unchecked_transaction()?;
+    super::authenticate(store, ctx, session)?;
+    let member = super::verified_member(store, &ctx.team_id, &ctx.member)?;
+    ensure!(needs_context_tool(&member), "Private context requires the direct personal assistant.");
+    crate::prefs::Prefs::check_connector(store, CONTEXT_TOOL)?;
+    current_source(store, &member, &request.message_id)?;
+    let notes = private::prompt_section(store, &member)?;
+    tx.commit()?;
+    let notes = if notes.is_empty() { "No active private notes." } else { notes.as_str() };
+    Ok(format!("{RESULT_MARKER}\n{notes}"))
+}
+
 pub(super) fn write(store: &Store, member: &Member, args: &Value) -> Result<String> {
     ensure!(private::direct(member), "Private notes require the direct conversation.");
     let request: Request = serde_json::from_value(args.clone())
@@ -129,19 +218,7 @@ pub(super) fn write(store: &Store, member: &Member, args: &Value) -> Result<Stri
             "Use one short passage from the owner's message.");
 
     transaction(store, || {
-        let raw = store.get_meta(SCOPE_KEY).ok_or_else(|| anyhow!("No current private note request."))?;
-        let scope: Scope = serde_json::from_str(&raw)?;
-        let expected = scope.origins.get(&request.message_id)
-            .ok_or_else(|| anyhow!("Choose an owner message from this turn."))?;
-        let source: String = store.conn().query_row(
-            "SELECT m.text FROM messages m JOIN inbox i ON i.message_id=m.id
-             JOIN org_runs r ON r.team_id=m.team_id AND r.member=m.recipient
-             WHERE r.id=?1 AND r.status='running' AND m.id=?2
-               AND i.member_id=?3 AND i.delivered_at IS NOT NULL",
-            params![scope.run, request.message_id, member.id],
-            |row| row.get::<_, String>(0),
-        ).optional()?.ok_or_else(|| anyhow!("The owner message is unavailable for this turn."))?;
-        ensure!(*expected == digest(&source), "The owner changed the request.");
+        let source = current_source(store, member, &request.message_id)?;
         // Replies and attached file names can appear inside an owner-authored envelope.
         ensure!(source.lines().map(str::trim_start).any(|line|
             !line.starts_with('>') && !line.starts_with("Bifogad fil:") && normalized(line).contains(&text)
@@ -254,6 +331,98 @@ mod tests {
         }
         assert_eq!(render(&project, &inbox), base);
         assert_eq!(crate::memory::private::all(&store).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn private_notes_context_stays_out_of_provider_args_and_files() {
+        use crate::model::{Effort, Provider};
+        use crate::providers::{try_build_invocation_with_home, McpSpec, TurnSpec, INLINE_PROMPT_MAX};
+        let (dir, mut store, _ctx, mut anton, _other) = fixture();
+        let marker = "private-fixture-moonlight";
+        crate::memory::private::add(&store, marker).unwrap();
+        let owner = store.send_message(ID, USER, NAME, "Plan the journey").unwrap();
+        for provider in [Provider::OpenCode, Provider::Antigravity] {
+            anton.provider = provider;
+            assistant::configure(&mut store, &anton).unwrap();
+            for resumed in [false, true] {
+                for long in [false, true] {
+                    let body = if long { "x".repeat(INLINE_PROMPT_MAX + 1) } else { owner.text.clone() };
+                    let spec = TurnSpec {
+                        provider, model: String::new(), effort: Effort::Default,
+                        prompt: super::prepare_prompt(&store, &anton, std::slice::from_ref(&owner), body).unwrap(),
+                        system_prompt: crate::memory::prompt_for_direct(&store),
+                        resume_session: resumed.then(|| "fixture-session".into()),
+                        cwd: dir.path().to_owned(), scratch_dir: dir.path().join("scratch"),
+                        mcp: Some(McpSpec { exe: dir.path().join("fixture-mcp"), args: vec![] }),
+                        permission_mode: PermissionMode::Auto, isolate_plugins: false,
+                        account_dir: None, context_tokens: 0, read_only: false, is_lead: false,
+                    };
+                    let inv = try_build_invocation_with_home(&spec, None).unwrap();
+                    let file = spec.scratch_dir.join("turn-prompt.md");
+                    let text = if file.exists() { std::fs::read_to_string(file).unwrap() } else { String::new() };
+                    assert!(!inv.args.iter().any(|a| a.contains(marker)), "{provider:?} included notes in arguments");
+                    assert!(!inv.env.iter().any(|(_, v)| v.contains(marker)));
+                    assert!(!text.contains(marker), "{provider:?} wrote private notes to a prompt file");
+                    assert!(spec.prompt.contains("anton_private_context") && spec.prompt.contains(&owner.id));
+                }
+            }
+        }
+    }
+
+    fn read_context(store: &mut Store, ctx: &McpContext, token: &str, message: &str) -> serde_json::Value {
+        let req = json!({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"anton_private_context", "arguments":{"message_id":message}}});
+        crate::mcp::handle_request_for_session(ctx, store, &req, Some(token)).unwrap()["result"].clone()
+    }
+
+    #[test]
+    fn private_notes_context_requires_authenticated_current_owner_turn() {
+        use crate::model::Provider;
+        use crate::memory::private;
+        let (_dir, mut store, ctx, mut anton, project) = fixture();
+        let visible = |ctx: &McpContext, db: &Store| tools_for(ctx, db)
+            .as_array().unwrap().iter().any(|t| t["name"] == "anton_private_context");
+        let project_ctx = McpContext {
+            db: ctx.db.clone(), team_id: project.team_id, member: project.name, approval_timeout: Duration::ZERO,
+        };
+        assert!(!visible(&project_ctx, &store));
+        assert!(!visible(&ctx, &store), "stdin providers already receive the private context");
+        anton.provider = Provider::OpenCode;
+        assistant::configure(&mut store, &anton).unwrap();
+        let note = private::add(&store, "Fixture cabin").unwrap();
+        let owner = store.send_message(ID, USER, NAME, "Plan a quiet journey").unwrap();
+        let report = store.send_message(ID, "jarvis", NAME, "Project status").unwrap();
+        let run = crate::org::start_run(&store, crate::org::StartRun {
+            team_id: ID.into(), member: NAME.into(), task_id: None, provider: anton.provider.as_str().into(),
+            provider_session_id: None, reason: "turn".into(), head_before: None, owner_identity: None,
+        }).unwrap();
+        let inbox = store.pending_inbox(&anton.id).unwrap();
+        let token = super::issue_session_for_turn(&store, &run.id, &anton, &inbox).unwrap();
+        assert_eq!(read_context(&mut store, &ctx, &token, &owner.id)["isError"], true, "not delivered");
+        store.mark_delivered(&anton.id, &[owner.id.clone(), report.id.clone()]).unwrap();
+        let args = json!({"message_id":owner.id});
+        assert_eq!(call_tool(&ctx, &mut store, "anton_private_context", &args)["isError"], true);
+        for denied in [
+            read_context(&mut store, &ctx, "incorrect", &owner.id),
+            read_context(&mut store, &project_ctx, &token, &owner.id),
+            read_context(&mut store, &ctx, &token, &report.id),
+        ] {
+            assert_eq!(denied["isError"], true);
+            assert!(!denied.to_string().contains(&note.text));
+        }
+        assert!(visible(&ctx, &store));
+        let answer = read_context(&mut store, &ctx, &token, &owner.id);
+        assert_eq!(answer["isError"], false);
+        assert!(answer.to_string().contains("[anton_private_context]"));
+        assert!(answer.to_string().contains(&note.text));
+        assert!(!answer.to_string().contains(&owner.text));
+        let corrected = private::correct(&store, &note, "Updated cabin").unwrap();
+        let latest = read_context(&mut store, &ctx, &token, &owner.id);
+        assert!(latest.to_string().contains(&corrected.text) && !latest.to_string().contains(&note.text));
+        store.edit_user_message(ID, &owner.id, &owner.text, "Cancel this request").unwrap();
+        assert_eq!(read_context(&mut store, &ctx, &token, &owner.id)["isError"], true);
+        store.conn().execute("UPDATE org_runs SET status='failed' WHERE id=?1", [&run.id]).unwrap();
+        assert_eq!(read_context(&mut store, &ctx, &token, &owner.id)["isError"], true);
     }
 
     fn open_turn(store: &Store, ctx: &McpContext, member: &Member) -> String {

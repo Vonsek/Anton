@@ -3938,7 +3938,11 @@ impl Supervisor {
             }
             AgentEvent::Tool { name, detail } => {
                 // The input can contain an entire private note. Never mirror it into activity or logs.
-                let detail = if name.ends_with("anton_note") { "[private]" } else { detail.as_str() };
+                let detail = if crate::mcp::private_notes::private_tool(name) {
+                    "[private]"
+                } else {
+                    detail.as_str()
+                };
                 // The summary of a send_message call is its `to` field.
                 if name.contains("send_message")
                     && (detail.eq_ignore_ascii_case(USER) || detail.eq_ignore_ascii_case(EVERYONE))
@@ -3954,7 +3958,7 @@ impl Supervisor {
             AgentEvent::ToolResult { text, is_error } => {
                 let kind = if *is_error { LogKind::Error } else { LogKind::ToolResult };
                 if !text.trim().is_empty() {
-                    st.add_log(team_id, &m.name, kind, text)?;
+                    st.add_log(team_id, &m.name, kind, crate::mcp::private_notes::log_result(text))?;
                 }
             }
             AgentEvent::Usage { input, output, cost_usd } => {
@@ -4067,14 +4071,55 @@ fn sanitize(s: &str) -> String {
 #[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
-mod workspace_tests;
+mod review_lab_tests;
 
 #[cfg(test)]
-mod review_lab_tests;
+mod workspace_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_notes_context_tool_output_is_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("notes.db");
+        let mut store = Store::open(&db).unwrap();
+        let team = crate::assistant::ensure(&mut store, dir.path()).unwrap();
+        let mut anton = store.member_by_name(&team.id, crate::assistant::NAME).unwrap().unwrap();
+        let sup = Supervisor::new(db, dir.path().to_owned(), "fixture".into(), Arc::new(|_| None));
+        let output = "[anton_private_context]\n- Private fixture journey";
+        let lines = [
+            (Provider::OpenCode, serde_json::json!({"type":"tool_use","part":{
+                "tool":"jarvis_anton_private_context",
+                "state":{"status":"completed","input":{"message_id":"fixture-source"},"output":output}
+            }})),
+            (Provider::Antigravity, serde_json::json!({"event":"step_update","step_update":{
+                "state":"DONE","step_type":"tool","tool_name":"call_mcp_tool",
+                "tool_info":{"parameters":{"ToolName":"anton_private_context"},
+                             "output":[{"type":"text","text":output}]}
+            }})),
+        ];
+        for (provider, line) in lines {
+            anton.provider = provider;
+            let events = providers::parse_line(provider, &line.to_string());
+            assert!(events.iter().any(|e| matches!(e, AgentEvent::ToolResult { text, .. }
+                if text.contains("Private fixture journey"))));
+            for event in events {
+                sup.apply_event(&store, &team.id, &anton, "fixture", &event,
+                    &mut None, &mut None, &mut false, &mut 0, &mut 0, &mut 0.0).unwrap();
+            }
+            for log in store.recent_logs(&team.id, 10).unwrap() {
+                assert!(!log.text.contains("Private fixture journey"));
+                assert!(!log.text.contains("fixture-source"));
+            }
+            assert!(!store.runtime(&anton.id).activity.contains("fixture-source"));
+        }
+        let other = AgentEvent::ToolResult { text: "Ordinary result".into(), is_error: false };
+        sup.apply_event(&store, &team.id, &anton, "fixture", &other,
+            &mut None, &mut None, &mut false, &mut 0, &mut 0, &mut 0.0).unwrap();
+        assert_eq!(store.recent_logs(&team.id, 1).unwrap()[0].text, "Ordinary result");
+    }
 
     #[test]
     fn private_notes_stay_out_of_tool_logs_and_live_activity() {
