@@ -211,6 +211,36 @@ struct Animation {
     scale: f32,
 }
 
+impl Animation {
+    fn new(ctx: &Context, now: f64, target: Color32, small: bool, paper: Color32, reduced: bool) -> Self {
+        let (first, next) = samples(0, target, small, paper, reduced);
+        Animation {
+            handle: ctx.load_texture("Glöd", first, TextureOptions::LINEAR),
+            next: next.map(|image| ctx.load_texture("Glöd +1", image, TextureOptions::LINEAR)),
+            paper,
+            transition: Tint::new(target),
+            time: now, phase: 0.0, index: 0, tint: target, scale: 1.0,
+        }
+    }
+
+    fn refresh(&mut self, ctx: &Context, index: usize, tint: Color32, small: bool, paper: Color32, reduced: bool) {
+        let refresh = tint != self.tint || small != (self.handle.resolution()[0] < WIDTH)
+            || self.paper != paper || self.next.is_none() != reduced;
+        if index != self.index || refresh {
+            let (first, next) = samples(index, tint, small, paper, reduced);
+            self.handle.set(first, TextureOptions::LINEAR);
+            match (self.next.as_mut(), next) {
+                (Some(texture), Some(image)) => texture.set(image, TextureOptions::LINEAR),
+                (None, Some(image)) => self.next = Some(ctx.load_texture("Glöd +1", image, TextureOptions::LINEAR)),
+                (_, None) => self.next = None,
+            }
+            self.index = index;
+            self.tint = tint;
+            self.paper = paper;
+        }
+    }
+}
+
 fn key() -> Id { Id::unique("anton-glod") }
 
 pub fn update(app: &mut JarvisApp, ctx: &Context) -> &'static str {
@@ -220,35 +250,14 @@ pub fn update(app: &mut JarvisApp, ctx: &Context) -> &'static str {
     let reduced = motion::reduced();
     let paper = theme::pal().page;
     let now = ctx.input(|i| i.time);
-    let mut anim = ctx.data(|d| d.get_temp::<Animation>(key())).unwrap_or_else(|| {
-        let (first, next) = samples(0, target, small, paper, reduced);
-        Animation {
-            handle: ctx.load_texture("Glöd", first, TextureOptions::LINEAR),
-            next: next.map(|image| ctx.load_texture("Glöd +1", image, TextureOptions::LINEAR)),
-            paper,
-            transition: Tint::new(target),
-            time: now, phase: 0.0, index: 0, tint: target, scale: 1.0,
-        }
-    });
+    let mut anim = ctx.data(|d| d.get_temp::<Animation>(key()))
+        .unwrap_or_else(|| Animation::new(ctx, now, target, small, paper, reduced));
     let dt = (now - anim.time).clamp(0.0,0.12);
     anim.time = now;
     anim.phase = if reduced { 0.0 } else { advance(anim.phase, speed, dt) };
     let index = anim.phase as usize;
     let tint = anim.transition.advance(target, dt, reduced);
-    let refresh = tint != anim.tint || small != (anim.handle.resolution()[0] < WIDTH)
-        || anim.paper != paper || anim.next.is_none() != reduced;
-    if index != anim.index || refresh {
-        let (first, next) = samples(index, tint, small, paper, reduced);
-        anim.handle.set(first, TextureOptions::LINEAR);
-        match (anim.next.as_mut(), next) {
-            (Some(texture), Some(image)) => texture.set(image, TextureOptions::LINEAR),
-            (None, Some(image)) => anim.next = Some(ctx.load_texture("Glöd +1", image, TextureOptions::LINEAR)),
-            (_, None) => anim.next = None,
-        }
-        anim.index = index;
-        anim.tint = tint;
-        anim.paper = paper;
-    }
+    anim.refresh(ctx, index, tint, small, paper, reduced);
     anim.scale = if reduced {
         1.0
     } else {
@@ -477,6 +486,112 @@ mod tests {
             matches!(&s.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == id)
         }).count();
         assert_eq!(count, 1, "off-screen avatars should not produce meshes");
+    }
+
+    // Replay the actual texture deltas. A byte count alone cannot detect
+    // stale pixels left on screen by a partial update.
+    #[derive(Default)]
+    struct Display {
+        images: std::collections::HashMap<egui::TextureId, ColorImage>,
+    }
+
+    impl Display {
+        fn capture(&mut self, ctx: &Context, anim: &Animation) -> (usize, usize) {
+            let mut deltas = ctx.tex_manager().write().take_delta();
+            let updates = std::mem::take(&mut deltas.set);
+            for &id in &deltas.free {
+                self.images.remove(&id);
+            }
+            deltas.clear();
+            let mut count = 0;
+            let mut bytes = 0;
+            for (id, changes) in updates {
+                if id != anim.handle.id() && Some(id) != anim.next.as_ref().map(TextureHandle::id) {
+                    continue;
+                }
+                for change in changes {
+                    let egui::ImageData::Color(image) = change.image;
+                    count += 1;
+                    bytes += image.pixels().len() * 4;
+                    if let Some([x, y]) = change.pos {
+                        let dest = self.images.get_mut(&id).expect("first upload must be complete");
+                        let width = dest.width();
+                        for (row, pixels) in image.pixels().chunks_exact(image.width()).enumerate() {
+                            let start = (y + row) * width + x;
+                            dest.pixels_mut()[start..start + pixels.len()].copy_from_slice(pixels);
+                        }
+                    } else {
+                        self.images.insert(id, (*image).clone());
+                    }
+                }
+            }
+            (count, bytes)
+        }
+
+        fn assert_pixels(&self, anim: &Animation, small: bool, reduced: bool) {
+            let (first, next) = samples(anim.index, anim.tint, small, anim.paper, reduced);
+            assert!(self.images[&anim.handle.id()] == first, "first frame {} differs", anim.index);
+            assert_eq!(anim.next.is_none(), reduced);
+            if let Some(second) = next {
+                let id = anim.next.as_ref().unwrap().id();
+                assert!(self.images[&id] == second, "next frame after {} differs", anim.index);
+            }
+        }
+    }
+
+    #[test]
+    fn glod_texture_updates_preserve_pixels_across_wrap_and_speed_changes() {
+        let ctx = Context::default();
+        let mut display = Display::default();
+        let idle = Activity::Ready.appearance().1;
+        let mut anim = Animation::new(&ctx, 0.0, idle, false, theme::DARK.page, false);
+        assert_eq!(display.capture(&ctx, &anim), (2, WIDTH * HEIGHT * 8));
+        display.assert_pixels(&anim, false, false);
+        for (phase, dt, activity, small, reduced, dark, expected) in [
+            (0.0, 1.0 / 120.0, Activity::Ready, false, false, true, 0),
+            (0.9, 1.0 / 120.0, Activity::Ready, false, false, true, 1),
+            (1.8, 1.0 / 120.0, Activity::Build, false, false, false, 2),
+            (157.0, 0.06, Activity::Build, false, false, false, COUNT - 1),
+            (159.9, 1.0 / 120.0, Activity::Build, false, false, false, 0),
+            (0.0, 0.0, Activity::Listen, false, true, false, 0),
+            (0.0, 0.0, Activity::Listen, false, false, false, 0),
+            (0.0, 0.0, Activity::Listen, true, false, false, 0),
+            (0.9, 1.0 / 120.0, Activity::Wait, true, false, true, 1),
+            (0.0, 0.0, Activity::Test, true, true, false, 0),
+            (0.0, 0.0, Activity::Test, false, true, false, 0),
+        ] {
+            let (_, tint, speed) = activity.appearance();
+            let index = advance(phase, speed, dt) as usize;
+            assert_eq!(index, expected);
+            let page = if dark { theme::DARK.page } else { theme::LIGHT.page };
+            anim.refresh(&ctx, index, tint, small, page, reduced);
+            let (calls, _) = display.capture(&ctx, &anim);
+            assert!(calls <= 2);
+            assert_eq!(anim.index, index);
+            display.assert_pixels(&anim, small, reduced);
+        }
+    }
+
+    #[test]
+    fn glod_texture_updates_skip_unchanged_pixels() {
+        let ctx = Context::default();
+        let mut display = Display::default();
+        for small in [false, true] {
+            let tint = Activity::Ready.appearance().1;
+            let paper = theme::DARK.page;
+            let mut anim = Animation::new(&ctx, 0.0, tint, small, paper, false);
+            let (_, full) = display.capture(&ctx, &anim);
+            let mut uploaded = 0;
+            for index in 1..=24 {
+                anim.refresh(&ctx, index, tint, small, paper, false);
+                let (calls, bytes) = display.capture(&ctx, &anim);
+                assert_eq!(calls, 2);
+                uploaded += bytes;
+            }
+            display.assert_pixels(&anim, small, false);
+            eprintln!("small={small} uploaded {uploaded} of {} bytes", full * 24);
+            assert!(uploaded < full * 24, "unchanged outer pixels were uploaded again");
+        }
     }
 
     #[test]
