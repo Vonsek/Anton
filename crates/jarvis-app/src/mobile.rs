@@ -1641,6 +1641,120 @@ mod tests {
         assert_eq!(messages.iter().filter(|m| m.to == USER).count(), 1);
     }
 
+    fn keyed_upload(e: &Env, team: &str, name: &str, key: &str, body: &[u8]) -> Result<ureq::Response, ureq::Error> {
+        ureq::post(&format!("{}/api/upload?team={team}&name={name}", e.base))
+            .set("X-Jarvis-Key", &e.token)
+            .set("X-Anton-Upload-ID", key)
+            .send_bytes(body)
+    }
+
+    #[test]
+    fn phone_upload_identity_lost_ack_keeps_one_attachment_and_one_turn() {
+        let e = env();
+        let upload_id = uuid::Uuid::new_v4().to_string();
+        let key = upload_id.as_str();
+        let upload = |name: &str, key: &str| -> Value {
+            keyed_upload(&e, &e.team, name, key, b"notes").unwrap().into_json().unwrap()
+        };
+        let send_id = uuid::Uuid::new_v4().to_string();
+        let say = |file: &Value| -> Value {
+            ureq::post(&format!("{}/api/say", e.base))
+                .set("X-Jarvis-Key", &e.token)
+                .set("Idempotency-Key", &send_id)
+                .send_string(&json!({"team":e.team,"text":"Review","files":[file["path"]]}).to_string())
+                .unwrap().into_json().unwrap()
+        };
+        let first = upload("notes%3F.txt", key);
+        let sent = say(&first);
+        let compact = key.replace('-', "").to_uppercase();
+        let replay = upload("picked%2Fnotes_.txt", &compact);
+        assert_eq!(first["path"], replay["path"], "replaying a file changed the delivery payload");
+        assert_eq!(first["name"], "notes_.txt");
+        assert_eq!(first["upload_id"], key);
+        assert_eq!(replay["upload_id"], compact);
+        assert_eq!(say(&replay)["message_id"], sent["message_id"]);
+        let lead = e.store.lead(&e.team).unwrap();
+        assert_eq!(e.store.pending_inbox(&lead.id).unwrap().len(), 1);
+        let dir = jarvis_core::uploads::uploads_dir(e._tmp.path(), &e.team);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+        let next = upload("notes_.txt", "421faa30-2738-41da-99ef-a815c5d0caac");
+        assert_ne!(first["path"], next["path"], "a fresh selection was silently merged");
+    }
+
+    #[test]
+    fn phone_upload_identity_rejects_rebinding_and_changed_files() {
+        let e = env();
+        let upload_id = uuid::Uuid::new_v4().to_string();
+        let key = upload_id.as_str();
+        let first: Value = keyed_upload(&e, &e.team, "a.bin", key, b"abc").unwrap().into_json().unwrap();
+        let stored = PathBuf::from(first["path"].as_str().unwrap());
+        for (team, name, bytes) in [
+            (e.team.as_str(), "a.bin", b"abd"), (e.team.as_str(), "b.bin", b"abc"),
+            ("jarvis", "a.bin", b"abc"),
+        ] {
+            assert_eq!(code(keyed_upload(&e, team, name, key, bytes)), 409);
+        }
+        assert_eq!(std::fs::read(&stored).unwrap(), b"abc");
+        std::fs::write(&stored, b"xyz").unwrap();
+        for body in [b"abc", b"xyz"] {
+            assert_eq!(code(keyed_upload(&e, &e.team, "a.bin", key, body)), 409);
+        }
+        assert_eq!(std::fs::read(stored).unwrap(), b"xyz");
+    }
+
+    #[test]
+    fn phone_upload_identity_invalid_headers_never_fall_back_to_legacy_copies() {
+        let e = env();
+        for key in ["no-id", "../files", "fffffffffffffffffffffffffffffffg"] {
+            assert_eq!(code(keyed_upload(&e, &e.team, "file.bin", key, b"abc")), 400);
+        }
+        assert!(!jarvis_core::uploads::uploads_dir(e._tmp.path(), &e.team).exists());
+        let legacy = || -> Value {
+            ureq::post(&format!("{}/api/upload?team={}&name=file.bin", e.base, e.team))
+                .set("X-Jarvis-Key", &e.token).send_bytes(b"abc").unwrap().into_json().unwrap()
+        };
+        let first = legacy();
+        assert!(first.get("upload_id").is_none());
+        assert_ne!(first["path"], legacy()["path"]);
+    }
+
+    #[test]
+    fn phone_upload_identity_two_transfer_workers_publish_one_file() {
+        let e = env();
+        // Exercise two real writers rather than serializing both requests
+        // through a single server's transfer queue.
+        let dir = e._tmp.path().to_path_buf();
+        let sup = Supervisor::new(dir.join("jarvis.db"), dir.clone(), dir.join("jarvis-mcp.exe"), Arc::new(|_| None));
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let second = format!("http://{}", server.server_addr().to_ip().unwrap());
+        let (server, worker) = serve(server, dir, sup);
+        let gate = std::sync::Barrier::new(2);
+        let token = &e.token;
+        let team = &e.team;
+        let first = &e.base;
+        let body = vec![37; 131_073];
+        let upload_id = uuid::Uuid::new_v4().to_string();
+        let send = |base: &str| {
+            gate.wait();
+            ureq::post(&format!("{base}/api/upload?team={team}&name=file.bin"))
+                .set("X-Jarvis-Key", token)
+                .set("X-Anton-Upload-ID", &upload_id)
+                .send_bytes(&body).map_err(|error| error.to_string())
+                .and_then(|r| r.into_json::<Value>().map_err(|error| error.to_string()))
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| send(&second));
+            (send(first), other.join().unwrap())
+        });
+        server.unblock();
+        worker.join().unwrap();
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a["path"], b["path"]);
+        assert_eq!(std::fs::read(a["path"].as_str().unwrap()).unwrap(), body);
+        let dir = jarvis_core::uploads::uploads_dir(e._tmp.path(), team);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
+
     fn begin_phone_upload(e: &Env) -> std::net::TcpStream {
         use std::io::Write;
         use std::time::Duration;
