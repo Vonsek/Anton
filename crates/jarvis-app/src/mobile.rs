@@ -1032,6 +1032,32 @@ mod tests {
     }
 
     #[test]
+    fn roadmap_and_board_follow_the_checkout_holder_until_release() {
+        let e = env();
+        let helper = Member::new(&e.team, "helper", false);
+        e.store.add_member(&helper).unwrap();
+        let task = e.store.create_task(&e.team, "Compile", "", Some("coder"), "lead").unwrap();
+        e.store.set_task_status(&task.id, TaskStatus::InProgress).unwrap();
+        jarvis_core::roadmap::execute(&e.store, "set_roadmap", &json!({
+            "team":e.team, "title":"Plan", "milestones":[{
+                "title":"Build", "acceptance":"Compiles", "tasks":[{"team":e.team,"number":task.number}]
+            }]
+        })).unwrap();
+        let check = |worker: &str| {
+            let detail: Value = ureq::get(&format!("{}/api/team?id={}", e.base, e.team))
+                .set("X-Jarvis-Key", &e.token).call().unwrap().into_json().unwrap();
+            assert_eq!(detail["roadmap"]["milestones"][0]["tasks"][0]["owner"], worker);
+            assert_eq!(detail["tasks"][0]["who"], worker);
+            assert_eq!(e.store.task(&task.id).unwrap().assignee.as_deref(), Some("coder"));
+        };
+        check("coder");
+        e.store.claim_task(&task.id, &helper.name, 60_000).unwrap();
+        check("helper");
+        assert!(e.store.release_task_checkout(&task.id, &helper.name).unwrap());
+        check("coder");
+    }
+
+    #[test]
     fn roadmap_preserves_steps_older_than_the_recent_feed() {
         let e=env();
         let task=e.store.create_task(&e.team,"Old","",None,"lead").unwrap();
