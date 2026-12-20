@@ -205,17 +205,30 @@ button:active{transform:scale(.97)}
 .goalmap .dial{position:relative;width:102px;height:102px;flex:none;display:grid;place-items:center;font-size:23px;font-weight:600;letter-spacing:-1px}
 .dial svg{position:absolute;inset:0;transform:rotate(-90deg);width:100%;height:100%}
 .goalmap small{color:var(--ink2);display:block;font-size:.81rem;line-height:1.55;margin-top:4px}
-.milestones{overflow-wrap:anywhere;border-bottom:1px solid var(--rule);margin-bottom:22px}.milestones>small{margin-bottom:20px}
-.goalmap .stage{margin-left:9px;padding:0 0 20px 24px;border-left:1px solid var(--rule)}
+.milestones{overflow-wrap:anywhere;border-bottom:1px solid var(--rule);margin-bottom:22px}
+.goal-meter{height:5px;margin:10px 0 24px;border-radius:4px;background:var(--rule);overflow:hidden}
+.goal-meter i{display:block;height:100%;border-radius:inherit;background:var(--accent);transform-origin:left;transform:scaleX(var(--fraction))}
+[dir=rtl] .goal-meter i{transform-origin:right}
+.goalmap .stage{margin-inline-start:9px;padding:0 0 20px;padding-inline-start:24px;border-inline-start:1px solid var(--rule)}
 .goalmap .stage:last-child{border-color:transparent}
 .stage h3{margin:0;position:relative;font-size:16px;display:flex;justify-content:space-between}
-.stage h3:before{content:"";position:absolute;left:-30px;top:6px;border-radius:100%;width:11px;height:11px;background:var(--tone);box-shadow:0 0 0 5px var(--page)}
+.stage h3:before{content:"";position:absolute;inset-inline-start:-30px;top:6px;border-radius:100%;width:11px;height:11px;background:var(--tone);box-shadow:0 0 0 5px var(--page)}
+.milestones summary{display:block;position:relative;cursor:pointer;min-height:44px;padding-inline-end:28px;list-style:none}
+.milestones summary::-webkit-details-marker{display:none}
+.milestones summary:after{content:"";position:absolute;inset-inline-end:5px;top:6px;width:8px;height:8px;border:solid var(--ink2);border-width:0 1.5px 1.5px 0;transform:rotate(45deg)}
+.milestones details[open] summary:after{transform:translateY(4px) rotate(225deg)}
+.milestones summary h3{display:grid;grid-template-columns:minmax(0,1fr) max-content;gap:4px 12px}
+.milestones summary h3 small{grid-column:1/-1;font-weight:400;margin:0}
+.milestones summary h3 span{font-variant-numeric:tabular-nums}
 .stage article{padding:10px 0;border-bottom:1px solid var(--rule);overflow-wrap:anywhere;font-size:15px}
 @media(prefers-reduced-motion:no-preference){
+ .milestones summary:after{transition:transform .2s ease}
  .dial .arc{animation:goalSweep .8s cubic-bezier(.2,.8,.2,1)}
+ .goal-meter i{animation:goalFill .8s cubic-bezier(.2,.8,.2,1)}
  .stage.live-stage h3:before{animation:goalPulse 2.4s ease-in-out infinite}
  @keyframes goalPulse{50%{box-shadow:0 0 0 6px var(--page),0 0 20px var(--tone)}}
- @keyframes goalSweep{from{stroke-dashoffset:100}}
+ @keyframes goalSweep{from{stroke-dashoffset:var(--previous,100)}}
+ @keyframes goalFill{from{transform:scaleX(var(--previous,0))}}
 }
 .msg small button,.respond button{background:none;color:inherit;font:inherit;border:0;padding:7px 8px;text-decoration:underline;text-underline-offset:3px}
 .respond{display:flex;align-items:center;font-size:.875rem;gap:6px;padding-bottom:.35rem}
@@ -948,11 +961,20 @@ function renderGoal() {
     : word('Not verified')+' · '+word('Deployment unconfirmed');
   const milestones = T?.roadmap_error ? `<p>${label('Milestones')} · ${label('Unavailable')}</p>` : !plan ? '' :
     `<div class="milestones"><strong>${esc(plan.title)}</strong><small>${label('Marked as done')} · ${plan.done}/${plan.total}</small>
+    ${plan.total > 0 ? `<div class="goal-meter" role="progressbar" aria-label="${esc(plan.title)} · ${label('Marked as done')}"
+      aria-valuenow="${plan.done}" aria-valuemax="${plan.total}"><i style="--fraction:${plan.done / plan.total}"></i></div>` : ''}
     ${plan.milestones.map(m=>{
-      const active=m.tasks.some(t=>t.status==='in_progress');
+      const count = status => m.tasks.filter(t => t.status === status).length;
+      const active = count('in_progress'), review = count('review'), missing = count('missing');
+      const state = [active && label('Working')+' '+active, review && label('In review')+' '+review,
+        missing && label('Unavailable')+' '+missing].filter(Boolean).join(' · ');
+      // Titles and task numbers repeat across projects. The linked identities
+      // survive reordering, owner changes and deleted tasks.
+      const key = JSON.stringify(m.tasks.map(t => t.id || [t.team,t.number]).sort());
       return `<section class="stage ${active?'live-stage':''}" style="--tone:var(--${m.done===m.tasks.length?'green':active?'accent':'gray'})">
-      <h3>${esc(m.title)}<span>${m.done}/${m.tasks.length}</span></h3><small>${esc(m.acceptance)}</small>
-      ${m.tasks.map(t=>`<article data-step="${esc(t.id)}">${esc(t.title)}<small>${esc(t.team)} #${t.number} · ${esc(t.owner||word('Unassigned'))} · ${esc(word(labels[t.status]||'Unavailable'))}</small><small>${esc(evidence(t))}</small></article>`).join('')}</section>`;
+      <details open data-stage="${esc(key)}"><summary><h3>${esc(m.title)}<span>${m.done}/${m.tasks.length}</span>
+      ${state ? `<small>${state}</small>` : ''}</h3></summary><small>${esc(m.acceptance)}</small>
+      ${m.tasks.map(t=>`<article data-step="${esc(t.id)}">${esc(t.title)}<small>${esc(t.team)} #${t.number} · ${esc(t.owner||word('Unassigned'))} · ${esc(word(labels[t.status]||'Unavailable'))}</small><small>${esc(evidence(t))}</small></article>`).join('')}</details></section>`;
     }).join('')}</div>`;
   const title = `<div class="chatview"><div class="chathead"><button class="back" data-a="goal-back" aria-label="${label('Back')}">${I.back}</button><span class="t"><div class="n">${esc(T?.name||word('Project'))}</div><div class="s">${label('Goals')} · ${label('Milestones')}</div></span></div>`;
   if (milestones && !g?.total) return title+'<div class="goalmap">'+milestones+'</div></div>';
@@ -1269,15 +1291,36 @@ function keepEditor(main, html, current) {
 // visible task anchored by ID, even if a different project uses its number.
 function goalScrollRestorer() {
   const map = $('.goalmap');
-  if (!map || map.scrollTop <= 0) return;
+  if (!map) return;
+  const arc = map.querySelector('.arc'), fill = map.querySelector('.goal-meter i');
+  const offsetBefore = arc && parseFloat(getComputedStyle(arc).strokeDashoffset);
+  const fractionBefore = fill && fill.getBoundingClientRect().width / fill.parentElement.getBoundingClientRect().width;
+  const closed = new Set(Array.from(map.querySelectorAll('details:not([open])'), el => el.dataset.stage));
+  const focused = document.activeElement?.closest('details[data-stage]')?.dataset.stage;
   const scroll = map.scrollTop;
   const top = map.getBoundingClientRect().top;
-  const row = Array.from(map.querySelectorAll('[data-step]')).find(item => item.getBoundingClientRect().bottom > top);
+  const row = scroll > 0 ? Array.from(map.querySelectorAll('details[open] [data-step]'))
+    .find(item => item.getBoundingClientRect().bottom > top) : null;
   const id = row?.dataset.step;
   const offset = row && row.getBoundingClientRect().top - top;
   return () => {
     const next = $('.goalmap');
     if (!next) return;
+    // Continue from the visible value, even when a poll arrives mid-animation.
+    // An owner or activity change alone must not restart either meter.
+    const resume = (element, before, target) => {
+      if (!Number.isFinite(before)) return;
+      if (Math.abs(before - target) < .0001) element.style.animation = 'none';
+      else element.style.setProperty('--previous', before);
+    };
+    const dial = next.querySelector('.arc'), bar = next.querySelector('.goal-meter i');
+    if (dial) resume(dial, offsetBefore, Number(dial.getAttribute('stroke-dashoffset')));
+    if (bar) resume(bar, fractionBefore, Number(bar.style.getPropertyValue('--fraction')));
+    for (const stage of next.querySelectorAll('details[data-stage]')) {
+      if (closed.has(stage.dataset.stage)) stage.open = false;
+      if (focused === stage.dataset.stage) stage.querySelector('summary').focus({preventScroll:true});
+    }
+    if (!scroll) return;
     const match = id && next.querySelector('[data-step="' + CSS.escape(id) + '"]');
     next.scrollTop = match
       ? next.scrollTop + match.getBoundingClientRect().top - next.getBoundingClientRect().top - offset
