@@ -38,6 +38,8 @@ final class Workspace: ObservableObject {
         let id: UUID
         let draft: Draft
         let files: [String]?
+        let file: UploadSource.Identity?
+        let uploadID: UUID?
     }
     private var unconfirmed: [ChatID: Delivery] = [:]
 
@@ -337,6 +339,49 @@ final class Workspace: ObservableObject {
         draft = beforeEdit.removeValue(forKey: chat) ?? Draft()
     }
 
+    private func prepareDelivery(_ contents: Draft, to target: ChatID, using service: Service, identity: UUID)
+        async throws -> (Delivery, DeliveryRecovery) {
+        let source: UploadSource?
+        if let file = contents.file {
+            source = try await service.readUpload(file)
+            guard identity == generation else { throw CancellationError() }
+        } else {
+            source = nil
+        }
+        let previous = unconfirmed[target].flatMap {
+            $0.draft == contents && $0.file == source?.identity ? $0 : nil
+        }
+
+        func plan(_ operation: DeliveryRecovery.Operation, text: String?, previousID: UUID? = nil) throws -> DeliveryRecovery {
+            try DeliveryRecovery(saved: vault.recoveryData, pairing: service.api.pairing, chat: target,
+                                 text: text, inMemoryID: previousID, operation: operation)
+        }
+        var paths = previous?.files
+        var uploadID = previous?.uploadID
+        if let source, previous == nil {
+            let upload = try plan(.upload(source.identity), text: nil)
+            vault.saveRecovery(upload.pending)
+            try Task.checkCancellation()
+            let receipt = try await service.upload(source, to: target, id: upload.id)
+            guard identity == generation else { throw CancellationError() }
+            if receipt.keyed {
+                uploadID = upload.id
+            } else if upload.retry {
+                // A host downgrade cannot turn a lost keyed response into a
+                // new delivery. Keep the original marker for a later retry.
+                let original = try plan(.attachment(upload.id), text: contents.message)
+                guard !original.retry else { throw JarvisError.decoding }
+            }
+            paths = [receipt.path]
+        }
+
+        let operation = uploadID.map(DeliveryRecovery.Operation.attachment) ?? .message
+        let text = paths == nil || uploadID != nil ? contents.message : nil
+        let recovery = try plan(operation, text: text, previousID: previous?.id)
+        let delivery = Delivery(id: recovery.id, draft: contents, files: paths, file: source?.identity, uploadID: uploadID)
+        return (delivery, recovery)
+    }
+
     func send() async {
         guard canSend, let service else { return }
         let target = chat, contents = draft, identity = generation
@@ -348,31 +393,20 @@ final class Workspace: ObservableObject {
             if let old = contents.editing, let id = old.messageID {
                 try await service.action(service.api.edit(target, id: id, expected: old.text, text: contents.message))
             } else {
-                let previous = unconfirmed[target].flatMap { $0.draft == contents ? $0 : nil }
+                let delivery: Delivery
                 let recovery: DeliveryRecovery
                 do {
-                    recovery = try DeliveryRecovery(saved: vault.recoveryData, pairing: service.api.pairing,
-                                                    chat: target, text: contents.file == nil ? contents.message : nil,
-                                                    inMemoryID: previous?.id)
+                    (delivery, recovery) = try await prepareDelivery(contents, to: target, using: service, identity: identity)
                 } catch let error as DecodingError {
                     // A corrupt cache cannot prove whether this is a replay.
                     // Keep the draft and require another explicit send.
+                    guard identity == generation else { return }
                     vault.saveRecovery(nil)
                     throw error
                 }
-                let delivery: Delivery
-                if let previous {
-                    delivery = previous
-                } else {
-                    unconfirmed[target] = nil
-                    var files: [String]?
-                    if let url = contents.file {
-                        files = [try await service.upload(url, to: target)]
-                        guard identity == generation else { return }
-                    }
-                    delivery = Delivery(id: recovery.id, draft: contents, files: files)
-                    unconfirmed[target] = delivery
-                }
+                guard identity == generation else { return }
+                try Task.checkCancellation()
+                unconfirmed[target] = delivery
                 vault.saveRecovery(recovery.pending)
                 // A failed reply can follow an accepted delivery. A manual retry
                 // may already be visible in Windows history, so never predict a

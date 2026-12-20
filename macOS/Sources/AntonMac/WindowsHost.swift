@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import JarvisKit
 import Security
@@ -112,8 +113,7 @@ struct Service: Sendable {
         return result
     }
 
-    func upload(_ file: URL, to chat: ChatID) async throws -> String {
-        struct Upload: Decodable { let ok: Bool; let path: String }
+    func readUpload(_ file: URL) async throws -> UploadSource {
         let access = file.startAccessingSecurityScopedResource()
         defer { if access { file.stopAccessingSecurityScopedResource() } }
         let limit = 50 * 1024 * 1024
@@ -125,10 +125,32 @@ struct Service: Sendable {
         try handle.close()
         guard let bytes, bytes.count == size else { throw FileProblem.invalid }
         try Task.checkCancellation()
-        let result = try await decode(Upload.self, api.upload(bytes, named: file.lastPathComponent, to: chat))
-        guard result.ok, !result.path.isEmpty else { throw JarvisError.decoding }
-        return result.path
+        return UploadSource(identity: .init(name: file.lastPathComponent, digest: Data(SHA256.hash(data: bytes))),
+                            bytes: bytes)
     }
+
+    func upload(_ file: UploadSource, to chat: ChatID, id: UUID) async throws -> (path: String, keyed: Bool) {
+        struct Upload: Decodable {
+            let ok: Bool
+            let path: String
+            let uploadId: String?
+        }
+        var request = api.upload(file.bytes, named: file.identity.name, to: chat)
+        request.setValue(id.uuidString, forHTTPHeaderField: "X-Anton-Upload-ID")
+        let result = try await decode(Upload.self, request)
+        guard result.ok, !result.path.isEmpty, result.uploadId == nil || result.uploadId == id.uuidString
+        else { throw JarvisError.decoding }
+        return (result.path, result.uploadId != nil)
+    }
+}
+
+struct UploadSource: Sendable {
+    struct Identity: Equatable, Sendable {
+        let name: String
+        let digest: Data
+    }
+    let identity: Identity
+    let bytes: Data
 }
 
 enum FileProblem: Error { case invalid }
