@@ -1968,10 +1968,12 @@ impl Supervisor {
         let _stop = transition.lock().map_err(|_| anyhow!("Teamets senaste start eller stopp avbröts."))?;
         let mut pids = Vec::new();
         let s = self.store()?;
-        s.set_meta(&crate::delegation::start_key(team_id), "")?;
         if owner_stopped {
             crate::delegation::set_owner_stopped(&s, team_id, true)?;
         }
+        // A queue cleanup error must not undo an explicit stop or leave a
+        // cancelled turn marked as working. Report it after the rest of teardown.
+        let clear_start = s.set_meta(&crate::delegation::start_key(team_id), "");
         let members = s.members(team_id)?;
         {
             let mut inner = self.inner.lock().unwrap();
@@ -2019,7 +2021,7 @@ impl Supervisor {
             self.resources.lock().unwrap().release_team(&team.name, now_ms());
         }
         s.add_log(team_id, "jarvis", LogKind::System, "Teamet stoppades")?;
-        Ok(())
+        clear_start
     }
 
     pub fn relaunch(&self, team_id: &str, opts: LaunchOptions) -> Result<LaunchReport> {
@@ -2028,8 +2030,29 @@ impl Supervisor {
     }
 
     pub fn stop_all(&self) {
-        for t in self.launched_teams() {
-            let _ = self.stop_inner(&t, false);
+        // Only this supervisor's scheduler owns these slots. Stop admission
+        // and signal all its turns before the first SQLite or process wait.
+        let (teams, pids) = {
+            let mut inner = self.inner.lock().unwrap();
+            let teams = inner.launched.drain().collect::<Vec<_>>();
+            let mut pids = Vec::new();
+            for (_, run) in inner.running.drain() {
+                run.cancelled.store(true, Ordering::SeqCst);
+                pids.extend(run.pid);
+            }
+            for (_, run) in inner.quick_running.drain() {
+                run.cancelled.store(true, Ordering::SeqCst);
+                pids.extend(run.pid);
+            }
+            (teams, pids)
+        };
+        for pid in pids {
+            kill_tree(pid);
+        }
+        for team_id in teams {
+            if let Err(error) = self.stop_inner(&team_id, false) {
+                eprintln!("jarvis: team shutdown cleanup failed: {error:#}");
+            }
         }
     }
 
