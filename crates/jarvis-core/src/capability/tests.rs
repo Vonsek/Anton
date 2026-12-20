@@ -82,12 +82,26 @@ fn supervisor_reports_only_an_active_or_blocked_capability_once() {
     store.update_task(&task).unwrap();
     run_once(&db);
     assert!(visible().is_empty(), "implemented only");
-    store.conn().execute("INSERT INTO org_verified_results(id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+    let record_pass = |revision: &str| {
+        store.conn().execute("INSERT INTO org_verified_results(id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
         VALUES(?1,?2,?3,'test',?4,'main','pass','ok','runner',10,'runner')",
-        rusqlite::params![new_id(),team.id,task.id,sha]).unwrap();
+        rusqlite::params![new_id(),team.id,task.id,revision]).unwrap();
+    };
+    record_pass(&sha);
     store.set_meta("release_commit", &sha).unwrap();
     run_once(&db);
     assert!(visible().is_empty(), "tested only");
+    git(&source, &["commit", "--allow-empty", "-m", "Update unrelated documents"]);
+    let candidate = git(&source, &["rev-parse", "HEAD"]);
+    crate::status::record_running_build(&store, &candidate).unwrap();
+    run_once(&db);
+    assert!(visible().is_empty(), "a different running revision consumed the owner notification");
+    git(&source, &["commit", "--allow-empty", "-m", "Verify #1 calendar support"]);
+    let verified = git(&source, &["rev-parse", "HEAD"]);
+    record_pass(&verified);
+    crate::status::record_running_build(&store, &sha).unwrap();
+    run_once(&db);
+    assert!(visible().is_empty(), "a rollback consumed the owner notification");
     store
         .conn()
         .execute(
@@ -96,7 +110,7 @@ fn supervisor_reports_only_an_active_or_blocked_capability_once() {
             rusqlite::params![team.id, other.id],
         )
         .unwrap();
-    crate::status::record_running_build(&store, &sha).unwrap();
+    crate::status::record_running_build(&store, &verified).unwrap();
     monitor::set_anton_paused(&store, true).unwrap();
     run_once(&db);
     assert!(visible().is_empty());

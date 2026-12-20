@@ -727,6 +727,55 @@ mod tests {
         assert_eq!(release(false, &main), Some(State::Implemented));
         assert_eq!(release(true, &main[..7]), Some(State::Tested));
         assert_eq!(release(true, &main), Some(State::Active));
+        let earlier = "b".repeat(40);
+        assert_eq!(
+            derive_state(true, Some(TaskStatus::Done), false, false,
+                Some(&earlier), true, Some(&main), Some(&main)),
+            Some(State::Tested),
+            "a passing test for an earlier revision cannot certify a new binary"
+        );
+    }
+
+    fn project_status_and_roadmap(anton_source: bool) -> (StatusInfo, bool) {
+        let (s, team, task, tmp) = team_and_task(TaskStatus::Done);
+        if anton_source {
+            let app = tmp.path().join("crates/jarvis-app");
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::write(app.join("Cargo.toml"), "").unwrap();
+        }
+        crate::roadmap::execute(&s, "set_roadmap", &serde_json::json!({
+            "team":team,"title":"Delivery","milestones":[
+                {"title":"Release","acceptance":"Check the running revision",
+                 "tasks":[{"team":team,"number":task.number}]}
+            ]
+        })).unwrap();
+        let rev = "f".repeat(40);
+        let git = fake_git(&rev, &log(&[(&rev, "Implement #1")]), "main");
+        s.conn().execute("INSERT INTO org_verified_results(
+            id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+            VALUES(?1,?2,?3,'test',?4,'main','pass','check','fixture',10,'runner')",
+            rusqlite::params![new_id(),team,task.id,rev]).unwrap();
+        record_running_build(&s, &rev.to_ascii_uppercase()).unwrap();
+        let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+        let map = crate::roadmap::read(&s, &team).unwrap().unwrap();
+        let step = &map.milestones[0].tasks[0];
+        assert_eq!(step.tested_revision.as_deref(), Some(rev.as_str()));
+        (info, step.running)
+    }
+
+    #[test]
+    fn running_revision_cannot_certify_an_unrelated_project() {
+        let (info, on_roadmap) = project_status_and_roadmap(false);
+        assert_eq!(info.state, State::Tested);
+        assert!(info.release_commit.is_none(), "the desktop stamp belongs to Anton");
+        assert!(!on_roadmap);
+    }
+
+    #[test]
+    fn running_revision_matches_the_same_full_hex_id_on_the_roadmap() {
+        let (info, on_roadmap) = project_status_and_roadmap(true);
+        assert_eq!(info.state, State::Active);
+        assert!(on_roadmap, "the roadmap and task status should agree on the same Git ID");
     }
 
     #[test]
@@ -734,7 +783,10 @@ mod tests {
         let main = "a".repeat(40);
         let impl_sha = "b".repeat(40);
         let older = "c".repeat(40);
-        let (s, team, task, _tmp) = team_and_task(TaskStatus::Done);
+        let (s, team, task, tmp) = team_and_task(TaskStatus::Done);
+        let app = tmp.path().join("crates/jarvis-app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "").unwrap();
         // Commit on main that references #1 (newest first).
         let main_log = log(&[(&main, "docs: later commit"), (&impl_sha, &format!("Implement status source #{}", task.number)), (&older, "old")]);
         let git = fake_git(&main, &main_log, "main\nstatus-source");
@@ -781,11 +833,24 @@ mod tests {
         assert_eq!(info.state, State::Tested, "older release build must not be active: {info:?}");
         assert_ne!(info.state, State::Active);
 
-        // Running build on the current main commit: active.
+        // The current main commit has not been tested for this task.
         s.set_meta("running_build_commit", &main).unwrap();
         let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+        assert_eq!(info.state, State::Tested, "a different binary inherited the pass: {info:?}");
+        assert_eq!(info.release_commit.as_deref(), Some(main.as_str()));
+        assert_eq!(info.tested_commit.as_deref(), Some(impl_sha.as_str()));
+
+        // A release from the exact tested main revision is active.
+        let exact = fake_git(&impl_sha, &log(&[(&impl_sha, "Implement #1")]), "main");
+        record_running_build(&s, &impl_sha).unwrap();
+        let info = status_of_with_git(&s, Some(&team), "#1", &exact).unwrap().unwrap();
         assert_eq!(info.state, State::Active, "{info:?}");
         assert!(info.describe().contains("active"), "{}", info.describe());
+        for rollback in [older.as_str(), "unknown"] {
+            record_running_build(&s, rollback).unwrap();
+            let info = status_of_with_git(&s, Some(&team), "#1", &exact).unwrap().unwrap();
+            assert_eq!(info.state, State::Tested, "rollback retained an active badge: {info:?}");
+        }
     }
 
     #[test]
