@@ -2075,8 +2075,7 @@ fn feature_map_covers_real_ui_labels_and_screenshots() {
     for editor in ["prefs_ui/private_notes.rs", "prefs_ui/shared_memory.rs"] {
         let source = std::fs::read_to_string(root.join("src").join(editor)).unwrap();
         app_source.push_str(source.split("#[cfg(test)]").next().unwrap());
-        app_source.push('
-');
+        app_source.push('\n');
     }
     app_source.push_str(&std::fs::read_to_string(root.join("mobile/index.html")).unwrap());
 
