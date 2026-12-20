@@ -25,7 +25,11 @@ final class Workspace: ObservableObject {
     @Published private(set) var state = AppState()
     @Published private(set) var service: Service?
     @Published private(set) var working = false
-    @Published private var drafts: [ChatID: Draft] = [:]
+    private struct DraftRevision {
+        let id = UUID()
+        let contents: Draft
+    }
+    @Published private var drafts: [ChatID: DraftRevision] = [:]
     @Published var alert: String?
     private let vault: LinkVault
     private let transport: HostTransport
@@ -71,9 +75,13 @@ final class Workspace: ObservableObject {
     var lines: [ThreadLine] { previous?.rows ?? state.lines(for: chat) }
     var title: String { Present.title(for: chat, state: state.snapshot, detail: state.detail) }
     var draft: Draft {
-        get { drafts[chat] ?? Draft() }
-        set { drafts[chat] = newValue }
+        get { drafts[chat]?.contents ?? Draft() }
+        set {
+            guard drafts[chat]?.contents != newValue else { return }
+            drafts[chat] = DraftRevision(contents: newValue)
+        }
     }
+    var canType: Bool { !working || draft.editing == nil }
     var canSend: Bool {
         online && !working && draft.hasContent && !state.isLoading(chat)
             && (chat == .jarvis || state.detail?.launched == true)
@@ -383,8 +391,8 @@ final class Workspace: ObservableObject {
     }
 
     func send() async {
-        guard canSend, let service else { return }
-        let target = chat, contents = draft, identity = generation
+        guard canSend, let service, let submitted = drafts[chat] else { return }
+        let target = chat, contents = submitted.contents, identity = generation
         let pending = UUID().uuidString
         working = true
         poll = nil
@@ -433,7 +441,10 @@ final class Workspace: ObservableObject {
             }
             guard identity == generation else { return }
             if chat == target { showLatest() }
-            if drafts[target] == contents { drafts[target] = beforeEdit.removeValue(forKey: target) }
+            // The owner can clear and retype identical words while Windows replies.
+            if drafts[target]?.id == submitted.id {
+                drafts[target] = beforeEdit.removeValue(forKey: target).map { DraftRevision(contents: $0) }
+            }
         } catch {
             guard identity == generation else { return }
             _ = reduce(.sendFailed(target, localID: pending))

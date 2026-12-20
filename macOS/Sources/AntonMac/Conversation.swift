@@ -252,11 +252,11 @@ struct Conversation: View {
             }
             HStack(alignment: .bottom, spacing: 11) {
                 Button { files = true } label: { Image(systemName: "paperclip").font(.title3).frame(width: 30, height: 34) }
-                    .buttonStyle(.plain).disabled(model.draft.editing != nil).foregroundStyle(.secondary)
+                    .buttonStyle(.plain).disabled(model.working || model.draft.editing != nil).foregroundStyle(.secondary)
                     .help(words("Attach file")).accessibilityLabel(words("Attach file"))
                 TextField(words("Write a message"), text: $model.draft.text, axis: .vertical)
                     .focused($typing).textFieldStyle(.plain).font(.system(size: 16)).lineLimit(1...7)
-                    .frame(minHeight: 34).onSubmit { submit() }
+                    .frame(minHeight: 34).disabled(!model.canType).onSubmit { submit() }
                 Button { submit() } label: {
                     Image(systemName: model.draft.editing == nil ? "arrow.up" : "checkmark")
                         .font(.system(size: 17, weight: .semibold)).foregroundStyle(scheme == .dark ? .black : .white)
@@ -269,14 +269,14 @@ struct Conversation: View {
         }
         .padding(11).background(palette.raised, in: .rect(cornerRadius: 23))
         .overlay(RoundedRectangle(cornerRadius: 23).stroke(typing ? palette.copper.opacity(0.7) : palette.line))
-        .shadow(color: .black.opacity(0.045), radius: 11, y: 4).disabled(model.working)
+        .shadow(color: .black.opacity(0.045), radius: 11, y: 4)
     }
 
     private func preview(_ text: String, action: String, clear: @escaping () -> Void) -> some View {
         HStack {
             Text(verbatim: text).lineLimit(1).foregroundStyle(.secondary)
             Spacer()
-            Button(action, action: clear).buttonStyle(.plain).foregroundStyle(palette.copper)
+            Button(action, action: clear).buttonStyle(.plain).foregroundStyle(palette.copper).disabled(model.working)
         }.padding(.horizontal, 9)
     }
 
