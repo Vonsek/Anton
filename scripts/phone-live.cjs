@@ -768,6 +768,127 @@ async function retryAfterReload(browser) {
   await page.close();
 }
 
+async function independentReloadTickets(browser) {
+  const {page, state, errors} = await phone(browser, 'en');
+  const text = 'Twin request';
+  const attempts = [], messages = [];
+  await page.route('**/api/team?*', route => route.fulfill({json:{
+    id:'one', name:'Project', members:[], perms:[], messages,
+  }}));
+  await page.route('**/api/say', async route => {
+    const {team} = route.request().postDataJSON();
+    const id = team || 'personal';
+    const ticket = await route.request().headerValue('Idempotency-Key');
+    attempts.push({id,ticket});
+    if (attempts.length <= 2) {
+      const log = team ? messages : state.jarvis;
+      log.push({id:'mine-' + id, from:'user', to:'lead', text, at:1});
+      log.push({id:'other-' + id, from:'user', to:'lead', text, at:1});
+      return route.abort('failed');
+    }
+    return route.fulfill({json:{ok:true,message_id:'mine-' + id}});
+  });
+  const post = async (project, verify) => {
+    const selector = project ? '[data-a="open"][data-team="one"]' : '.start[data-team="jarvis"]';
+    await page.click(selector, {timeout:4000});
+    const editor = page.locator('.compose textarea');
+    await editor.fill(text);
+    await page.locator('.send').click();
+    await page.waitForFunction(() => !document.querySelector('.send').disabled, null, {timeout:4000});
+    assert.equal(await editor.inputValue(), verify ? '' : text);
+    if (verify) {
+      const expected = project ? 'one' : 'personal';
+      await page.locator('.msg[data-id="mine-' + expected + '"] small')
+        .filter({hasText:'Sent'}).waitFor({timeout:4000});
+      assert.equal(await page.locator('.msg.me small').filter({hasText:'Sent'}).count(), 1);
+    }
+    await page.click('[data-a="back"]');
+  };
+  await post(true, false);
+  await post(false, false);
+  await page.reload();
+  await post(false, true);
+  await post(true, true);
+  assert.deepEqual(attempts.map(a => a.id), ['one','personal','personal','one']);
+  assert.ok(attempts.every(a => a.ticket));
+  assert.deepEqual(attempts[0], attempts[3]);
+  assert.deepEqual(attempts[1], attempts[2]);
+  assert.notEqual(attempts[0].ticket, attempts[1].ticket);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
+async function attachmentRetryAfterReload(browser) {
+  const {page, errors} = await phone(browser, 'en');
+  const files = new Map(), posts = new Map(), uploads = [], sends = [];
+  const name = 'personal-note.txt', text = 'Read my attachment';
+  let contents;
+  await page.route('**/api/upload?*', async route => {
+    const id = await route.request().headerValue('X-Anton-Upload-ID');
+    const key = id || 'legacy-' + uploads.length;
+    uploads.push(id);
+    const previous = files.get(key);
+    if (previous && previous.contents !== contents) {
+      return route.fulfill({status:409, json:{error:'Upload ID already used'}});
+    }
+    const path = previous?.path || 'private/store/' + files.size + '-' + name;
+    files.set(key, {path, contents});
+    if (uploads.length === 1) return route.abort('failed');
+    return route.fulfill({json:{ok:true, path, name, upload_id:id}});
+  });
+  await page.route('**/api/say', async route => {
+    const ticket = await route.request().headerValue('Idempotency-Key');
+    const body = route.request().postDataJSON();
+    sends.push(ticket);
+    if (posts.has(ticket)) assert.deepEqual(posts.get(ticket), body);
+    posts.set(ticket, body);
+    if (sends.length === 1 || sends.length === 3) return route.abort('failed');
+    return route.fulfill({json:{ok:true, message_id:'owner-' + posts.size}});
+  });
+  const choose = async data => {
+    contents = data;
+    await page.reload();
+    await page.click('.start[data-team="jarvis"]');
+    const chooser = page.waitForEvent('filechooser');
+    await page.locator('.att').click();
+    await (await chooser).setFiles({name, mimeType:'text/plain', buffer:Buffer.from(contents)});
+    await page.waitForFunction(() => document.querySelector('#toast.err, .chip'), null, {timeout:4000});
+    await page.waitForFunction(() => !document.querySelector('.send').disabled, null, {timeout:4000});
+  };
+  const submit = async () => {
+    assert.equal(await page.locator('.chip').count(), 1);
+    await page.locator('#in-jarvis').fill(text);
+    await page.locator('.send').click();
+    await page.waitForFunction(() => !document.querySelector('.send').disabled, null, {timeout:4000});
+  };
+  await choose('draft-A');
+  assert.equal(await page.locator('.chip').count(), 0);
+  await choose('draft-A');
+  assert.equal(files.size, 1, 'a lost upload acknowledgement stored the same attachment twice');
+  assert.match(uploads[0], /^[0-9a-f]{32}$/);
+  await submit();
+  const cached = await page.evaluate(() => JSON.stringify([window.localStorage, window.sessionStorage]));
+  for (const privateValue of [name, text, 'private/store', 'draft-A', '{{KEY}}']) {
+    assert.ok(!cached.includes(privateValue), 'attachment retry persisted private data');
+  }
+  await choose('draft-A');
+  await submit();
+  assert.equal(files.size, 1);
+  assert.equal(posts.size, 1, 'a reopened attachment repeated an accepted task');
+  assert.equal(sends[0], sends[1]);
+  assert.equal(await page.locator('.chip').count(), 0);
+  await choose('draft-A');
+  await submit();
+  assert.notEqual(uploads[2], uploads[3], 'an accepted file was reused for a new message');
+  await choose('draft-B');
+  await submit();
+  assert.notEqual(uploads[3], uploads[4], 'same file name and length hid a content change');
+  assert.equal(files.size, 3);
+  assert.equal(posts.size, 3);
+  assert.deepEqual(errors, []);
+  await page.close();
+}
+
 async function pageThroughHistory(browser) {
   const {page, state, errors, receipts} = await phone(browser, 'en');
   const all = Array.from({length:159}, (_, i) => ({
@@ -1000,6 +1121,10 @@ async function main() {
       console.log(engine.name(), 'offline and suspended microphones discarded old audio and sent only the next recording');
       await retryAfterReload(browser);
       console.log(engine.name(), 'a deliberate retry after reload used the exact delivery receipt');
+      await independentReloadTickets(browser);
+      console.log(engine.name(), 'simultaneous personal and project retries kept independent delivery tickets');
+      await attachmentRetryAfterReload(browser);
+      console.log(engine.name(), 'interrupted uploads and deliveries reused a file only for an identical retry');
       await pageThroughHistory(browser);
       console.log(engine.name(), 'earlier pages preserved the draft and read position');
       await retryDisplayedFailure(browser);

@@ -607,6 +607,7 @@ async function sendText(id, raw) {
 const unconfirmed = new Map(), sentRows = new Map();
 const retrySlot = chat => 'anton.pending.' + chat;
 const hexBytes = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+const newTicket = () => crypto.randomUUID?.().replace(/-/g, '') ?? hexBytes(crypto.getRandomValues(new Uint8Array(16)));
 async function retryDigest(key, serialized) {
   const bytes = new TextEncoder().encode(key + serialized);
   return hexBytes(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)));
@@ -615,7 +616,7 @@ async function postKey(chat, payload) {
   const serialized = JSON.stringify(payload);
   const previous = unconfirmed.get(chat);
   if (previous?.serialized === serialized) return previous.key;
-  let key = crypto.randomUUID?.().replace(/-/g, '') ?? hexBytes(crypto.getRandomValues(new Uint8Array(16)));
+  let key = newTicket();
   try {
     const storage = window.sessionStorage;
     if (storage && crypto.subtle) {
@@ -632,10 +633,50 @@ async function postKey(chat, payload) {
   return key;
 }
 
-function acknowledge(chat, receipt) {
+// A reopened upload must resolve to the original Windows path so /say can
+// recognize the same delivery. Keep only opaque tickets in this tab.
+const uploadTickets = new Map(), uploadingSlots = new Set();
+function uploadTicket(slot) {
+  if (uploadTickets.has(slot)) return uploadTickets.get(slot);
+  let id = newTicket();
+  try {
+    const saved = window.sessionStorage?.getItem(slot);
+    if (/^[0-9a-f]{32}$/.test(saved)) id = saved;
+    else window.sessionStorage?.setItem(slot, id);
+  } catch (error) { console.warn('Cannot retain the upload ID across reloads', error.name); }
+  uploadTickets.set(slot, id);
+  return id;
+}
+
+async function reserveUpload(chat, file, signal) {
+  if (!crypto.subtle || typeof file.slice !== 'function' || file.size > 50 * 1024 * 1024) return null;
+  // Hash in small slices to avoid loading a second full attachment into memory.
+  const hashes = [], step = 1024 * 1024;
+  for (let offset = 0; offset < file.size; offset += step) {
+    if (signal.aborted) return null;
+    const bytes = await file.slice(offset, offset + step).arrayBuffer();
+    hashes.push(hexBytes(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))));
+  }
+  const digest = await retryDigest(uploadTicket('anton.upload.salt'), JSON.stringify([chat, file.name, file.size, hashes]));
+  if (signal.aborted) return null;
+  // Two identical attachments in one message still have separate identities.
+  let slot, i = 0;
+  do { slot = 'anton.upload.' + digest + '.' + i++; }
+  while (uploadingSlots.has(slot) || attached[chat]?.some(f => f.slot === slot));
+  uploadingSlots.add(slot);
+  return {slot, id:uploadTicket(slot)};
+}
+
+function acknowledge(chat, receipt, files) {
   unconfirmed.delete(chat);
   try { window.sessionStorage?.removeItem(retrySlot(chat)); }
   catch (error) { console.warn('Cannot remove the delivery ID', error.name); }
+  for (const file of files) {
+    if (!file.slot) continue;
+    uploadTickets.delete(file.slot);
+    try { window.sessionStorage?.removeItem(file.slot); }
+    catch (error) { console.warn('Cannot remove the upload ID', error.name); }
+  }
   // An older host can still confirm a delivery without returning a row ID.
   if (typeof receipt.message_id === 'string' && receipt.message_id) sentRows.set(chat, receipt.message_id);
   else sentRows.delete(chat);
@@ -647,7 +688,8 @@ async function send(id, textOverride) {
   if (posting.has(id)) return;
   const sel = selection.get(id);
   if (!sel?.edit && uploads.has(id)) { toast(word('Uploading…')); return; }
-  const paths = sel?.edit ? [] : (attached[id] || []).map(f => f.path);
+  const files = sel?.edit ? [] : [...(attached[id] || [])];
+  const paths = files.map(f => f.path);
   if (!text && !paths.length) { toast(word('Type a message or attach a file'), true); return; }
   const original = drafts[id], page = historyPage;
   // The next draft can have the same words as the one Windows is accepting.
@@ -670,9 +712,9 @@ async function send(id, textOverride) {
       const body = sel ? '> '+sel.quote+'\n\n'+text : text;
       const payload = {text:body,...(id==='jarvis'?{}:{team:id,to:'lead'}),...(paths.length?{files:paths}:{})};
       const receipt = await api('/api/say', payload, await postKey(id, payload));
-      acknowledge(id, receipt);
+      acknowledge(id, receipt, files);
       if (unchanged()) drafts[id] = '';
-      attached[id] = (attached[id] || []).filter(f=>!paths.includes(f.path));
+      attached[id] = (attached[id] || []).filter(f=>!files.includes(f));
       cancelMessage(id);
       if (page && historyPage === page && teamId === id) showLatest();
       if (id==='jarvis' && view==='list') await openChat(id);
@@ -1032,16 +1074,23 @@ $('#filepick').onchange = async e => {
     render();
     for (const f of picked) {
       if (batch.signal.aborted) break;
+      let ticket;
       try {
         toast(word('Attach file') + ' · ' + f.name + '…');
-        const j = await fetchReply('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers:{'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'}, body:f}, 120000, batch);
+        ticket = await reserveUpload(box, f, batch.signal);
         if (batch.signal.aborted) break;
-        if (j.ok !== true || typeof j.path !== 'string' || !j.path.trim()) {
+        const headers = {'X-Jarvis-Key':KEY,'Content-Type':'application/octet-stream'};
+        if (ticket) headers['X-Anton-Upload-ID'] = ticket.id;
+        const j = await fetchReply('/api/upload?team=' + encodeURIComponent(box) + '&name=' + encodeURIComponent(f.name), {method:'POST', headers, body:f}, 120000, batch);
+        if (batch.signal.aborted) break;
+        if (j.ok !== true || typeof j.path !== 'string' || !j.path.trim() ||
+            (j.upload_id !== undefined && j.upload_id !== ticket?.id)) {
           throw new Error(j.error || word('The server returned an unexpected response.'));
         }
-        (attached[box] = attached[box] || []).push({path: j.path, name: j.name || f.name});
+        (attached[box] = attached[box] || []).push({path: j.path, name: j.name || f.name, slot:ticket?.slot});
         toast(word('Done') + ' · ' + (j.name || f.name)); render();
       } catch (err) { toast(err.message, true); }
+      finally { if (ticket) uploadingSlots.delete(ticket.slot); }
     }
   } finally {
     active.delete(batch);
