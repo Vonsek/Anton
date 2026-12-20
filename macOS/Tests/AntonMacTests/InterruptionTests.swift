@@ -152,6 +152,63 @@ final class InterruptionTests: XCTestCase {
     }
 
     @MainActor
+    func testStopIsVisibleForProjectWorkersAndFollowsTheSelectedChat() async throws {
+        let host = ProjectWorkHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        let idle = try await image(model)
+        await host.show(worker: true)
+        await model.refresh()
+        XCTAssertEqual(model.state.detail?.members.last?.status, "working")
+        let working = try await image(model)
+        XCTAssertTrue(idle != working, "An idle lead must not hide an active worker's Stop button")
+        await model.open(.team("q"))
+        XCTAssertEqual(model.state.detail?.id, "q")
+        let other = try await image(model)
+        XCTAssertTrue(other == idle, "The selected project is idle")
+        await model.open(.team("p"))
+        let restored = try await image(model)
+        XCTAssertTrue(working == restored)
+        if let folder = ProcessInfo.processInfo.environment["ANTON_SCREENSHOTS"] {
+            let output = URL(fileURLWithPath: folder, isDirectory: true)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try working.write(to: output.appendingPathComponent("project-working.png"), options: .atomic)
+        }
+    }
+
+    @MainActor
+    func testApprovalWaitIsNotStoppableButIndependentWorkStillIs() async throws {
+        let host = ProjectWorkHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await host.show(worker: false, approval: true)
+        await model.pair(link)
+        await model.open(.team("p"))
+        XCTAssertEqual(model.approval?.id, "confirm")
+        let prompt = try await image(model)
+        // Windows counts a waiting lead as busy. Only "working" members
+        // can be interrupted, so flipping the summary must not add Stop.
+        await host.show(worker: false, approval: true, leadBusy: true)
+        await model.refresh()
+        let waiting = try await image(model)
+        XCTAssertTrue(waiting == prompt, "A pending decision alone has nothing to interrupt")
+        await host.show(worker: true, approval: true, leadBusy: true)
+        await model.refresh()
+        let mixed = try await image(model)
+        XCTAssertTrue(mixed != waiting, "An independent working member must remain stoppable")
+        await model.stopWork()
+        let interrupted = await host.stopped
+        XCTAssertEqual(interrupted, ["p-worker"])
+        XCTAssertEqual(model.approval?.id, "confirm")
+        if let folder = ProcessInfo.processInfo.environment["ANTON_SCREENSHOTS"] {
+            let output = URL(fileURLWithPath: folder, isDirectory: true)
+            try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+            try waiting.write(to: output.appendingPathComponent("project-waiting.png"), options: .atomic)
+            try mixed.write(to: output.appendingPathComponent("project-mixed.png"), options: .atomic)
+        }
+    }
+
+    @MainActor
     private func render(_ needs: [String]) async throws -> Data {
         _ = NSApplication.shared
         let model = Workspace(vault: MemoryVault(), transport: InterruptionHost(needs))
@@ -159,6 +216,12 @@ final class InterruptionTests: XCTestCase {
         XCTAssertEqual(model.chat, .jarvis)
         XCTAssertEqual(model.lines.map(\.text), ["Check the draft"])
         XCTAssertEqual(model.state.urgentNeeds.count, needs.count)
+        return try await image(model)
+    }
+
+    @MainActor
+    private func image(_ model: Workspace) async throws -> Data {
+        _ = NSApplication.shared
         let box = CGRect(x: 0, y: 0, width: 485, height: 360)
         let chat = Conversation(model: model)
             .environment(\.words, Words("en"))
@@ -180,5 +243,55 @@ final class InterruptionTests: XCTestCase {
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
         XCTAssertGreaterThan(png.count, 3_000)
         return png
+    }
+}
+
+/// A project lead can wait for approval while a separate member is active.
+private actor ProjectWorkHost: HostTransport {
+    private var waiting = false
+    private var working = false
+    private var leadBusy = false
+    private(set) var stopped = [String]()
+
+    func show(worker: Bool, approval: Bool = false, leadBusy: Bool = false) {
+        self.working = worker
+        self.waiting = approval
+        self.leadBusy = leadBusy
+    }
+
+    func load(_ request: URLRequest) async throws -> (Int, Data) {
+        let prompt = #"{"id":"confirm","team":"p","member":"p-lead","tool":"Preview","detail":"Open draft"}"#
+        let json: String
+        switch request.url?.path {
+        case "/api/state":
+            let approvals = waiting ? #"{"kind":"approve","perm":\#(prompt)}"# : ""
+            let count = (working ? 1 : 0) + (waiting ? 1 : 0)
+            json = """
+            {"teams":[{"id":"home","jarvis":true},
+             {"id":"p","name":"Atlas","launched":true,"lead_busy":\(leadBusy),"working":\(count)},
+             {"id":"q","name":"Harbor","launched":true,"lead_busy":false,"working":0}],
+             "jarvis_team":"home","needs":[\(approvals)],"jarvis":[]}
+            """
+        case "/api/team":
+            let selected = request.url?.query == "id=p"
+            guard selected || request.url?.query == "id=q" else { return (404, Data()) }
+            let team = selected ? "p" : "q"
+            let permissions = selected && waiting ? prompt : ""
+            let lead = selected && waiting ? "waiting" : "idle"
+            let member = selected && working ? "working" : "idle"
+            json = """
+            {"id":"\(team)","launched":true,"perms":[\(permissions)],
+             "members":[{"id":"\(team)-lead","lead":true,"status":"\(lead)","at":1000},
+                        {"id":"\(team)-worker","lead":false,"status":"\(member)","at":1100}],
+             "messages":[{"id":"question","from":"user","to":"lead","text":"Check the draft","at":55}]}
+            """
+        case "/api/interrupt":
+            struct Stop: Decodable { let member: String }
+            let value = try JSONDecoder().decode(Stop.self, from: request.httpBody ?? Data())
+            stopped.append(value.member)
+            json = #"{"ok":true}"#
+        default: return (404, Data())
+        }
+        return (200, Data(json.utf8))
     }
 }
