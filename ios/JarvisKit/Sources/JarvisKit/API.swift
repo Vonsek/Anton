@@ -36,6 +36,8 @@ public struct API: Sendable {
     }
 
     public static let keyHeader = "X-Jarvis-Key"
+    /// The host answers with errors in this language. Without it they are in Swedish.
+    public static let languageHeader = "X-Anton-Language"
 
     public func state() -> URLRequest {
         get("api/state")
@@ -178,7 +180,8 @@ public struct API: Sendable {
     }
 }
 
-/// What went wrong. `message` is a key in the shared language catalog.
+/// What went wrong. `message` is a key in the shared language catalog, or the
+/// reason from the host, which is already in the owner's language.
 public enum JarvisError: Error, Equatable, Sendable {
     /// 401: the key is wrong or was renewed on the PC.
     case unauthorized
@@ -199,7 +202,8 @@ public enum JarvisError: Error, Equatable, Sendable {
         switch self {
         case .unauthorized, .switchedOff: return "The connection was refused. Check your settings on Windows."
         case .busy: return "The computer is busy. Try again in a moment."
-        case .server, .badStatus, .refused: return "The Windows PC could not perform this action."
+        case .server(let reason), .refused(let reason): return reason
+        case .badStatus: return "The Windows PC could not perform this action."
         case .decoding: return "The server returned an unexpected response."
         case .offline(let text): return text
         }

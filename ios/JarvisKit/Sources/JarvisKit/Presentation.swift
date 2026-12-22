@@ -18,6 +18,14 @@ public struct ChatRow: Identifiable, Equatable, Sendable {
     public var live: LiveActivity? = nil
 }
 
+/// Threads that work in the same project folder.
+public struct ThreadGroup: Identifiable, Equatable, Sendable {
+    /// Nil for the threads without a project.
+    public let project: String?
+    public var rows: [ChatRow]
+    public var id: String { project ?? "" }
+}
+
 /// One bubble in a chat.
 public struct ThreadLine: Identifiable, Equatable, Sendable {
     public var id: String
@@ -82,6 +90,20 @@ public enum Present {
     /// Latest activity first. An empty thread was just created, so it leads the list.
     public static func threads(_ s: JarvisState) -> [ChatRow] {
         chatRows(s).filter(\.isThread).sorted { ($0.last?.at ?? .max) > ($1.last?.at ?? .max) }
+    }
+
+    /// Threads without a project first, then the project with the latest activity.
+    // ponytail: the host sends the folder's name only, so two folders with one name share a group.
+    public static func threadGroups(_ s: JarvisState) -> [ThreadGroup] {
+        var groups = [ThreadGroup]()
+        for row in threads(s) {
+            if let i = groups.firstIndex(where: { $0.project == row.project }) {
+                groups[i].rows.append(row)
+            } else {
+                groups.append(ThreadGroup(project: row.project, rows: [row]))
+            }
+        }
+        return groups.filter { $0.project == nil } + groups.filter { $0.project != nil }
     }
 
     /// Only what needs a yes or no; replies show up as unread chats instead.

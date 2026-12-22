@@ -449,6 +449,7 @@ final class Workspace: ObservableObject {
             alert = "The connection was refused. Check your settings on Windows."
         case .decoding?: alert = "The server returned an unexpected response."
         case .busy?: alert = JarvisError.busy.message
+        case .server(let reason)?, .refused(let reason)?: alert = reason
         default: alert = fallback
         }
     }

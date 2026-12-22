@@ -154,7 +154,8 @@ struct ChatView: View {
             if let request = desk.approval {
                 PermissionView(request: request, model: desk)
             } else if let issue = desk.directInterruption {
-                notice("Needs your attention", action: "Try again") { await desk.retry(issue) }
+                let reason = desk.state.urgentNeeds.first { desk.listedInterruption(for: $0) == issue }?.detail ?? ""
+                notice(reason.isEmpty ? "Needs your attention" : words.host(reason), action: "Try again") { await desk.retry(issue) }
             }
             if let live = words.live(chat, in: snapshot) {
                 HStack(spacing: 8) {
@@ -237,10 +238,14 @@ struct Bubble: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 if !content.caption.isEmpty {
-                    Text(line.isMine ? AttributedString(content.caption) : Self.render(content.caption))
-                        .font(.custom("Manrope-Medium", size: line.isMine ? 16 : 17, relativeTo: .body))
-                        .lineSpacing(line.isMine ? 1 : 4)
-                        .textSelection(.enabled)
+                    if line.isMine {
+                        Text(verbatim: content.caption)
+                            .font(.custom("Manrope-Medium", size: 16, relativeTo: .body))
+                            .lineSpacing(1)
+                            .textSelection(.enabled)
+                    } else {
+                        ReplyText(text: content.caption)
+                    }
                 }
                 ForEach(content.filenames.indices, id: \.self) { index in
                     Label {
@@ -260,9 +265,38 @@ struct Bubble: View {
         }
         .accessibilityElement(children: .combine)
     }
+}
 
-    /// Agents write light markdown (bold, code, links). Show it and keep line breaks.
-    static func render(_ text: String) -> AttributedString {
+/// Agents write light markdown. Show it and keep line breaks.
+private struct ReplyText: View {
+    let text: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(MessageBlock.parse(text).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .text(let text):
+                    Text(Self.render(text))
+                        .font(.custom("Manrope-Medium", size: 17, relativeTo: .body))
+                        .lineSpacing(4)
+                case .heading(let title):
+                    Text(Self.render(title))
+                        .font(.custom("Manrope-Medium", size: 19, relativeTo: .title3)).bold()
+                case .code(let code):
+                    ScrollView(.horizontal) {
+                        Text(verbatim: code).font(.callout.monospaced()).padding(10)
+                    }
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .background(ChatPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    // Code keeps its order when the app's language is written from the right.
+                    .environment(\.layoutDirection, .leftToRight)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private static func render(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }

@@ -14,7 +14,7 @@ struct NeedCard: View {
         VStack(alignment: .leading, spacing: 8) {
             if let request = desk.listedApproval(for: need) {
                 source(member: request.permission.member)
-                Text(verbatim: request.permission.tool).font(.headline)
+                Text(verbatim: words.host(request.permission.tool)).font(.headline)
                 if !request.permission.detail.isEmpty {
                     Text(verbatim: Permission.visible(request.permission.detail))
                         .font(.callout.monospaced())
@@ -29,24 +29,24 @@ struct NeedCard: View {
                         Task { await desk.decideListed(request, allow: false) }
                     } label: { Text(words("Deny")).frame(maxWidth: .infinity) }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel(words("Deny") + ", " + request.permission.tool)
+                    .accessibilityLabel(words("Deny") + ", " + words.host(request.permission.tool))
                     if request.permission.needsOpening {
                         Button { open(chat) } label: { Text(words("Show the whole request")).frame(maxWidth: .infinity) }
                             .buttonStyle(.borderedProminent)
-                            .accessibilityLabel(words("Show the whole request") + ", " + request.permission.tool)
+                            .accessibilityLabel(words("Show the whole request") + ", " + words.host(request.permission.tool))
                     } else {
                         Button {
                             Task { await desk.decideListed(request, allow: true) }
                         } label: { Text(words("Allow")).frame(maxWidth: .infinity) }
                         .buttonStyle(.borderedProminent)
-                        .accessibilityLabel(words("Allow") + ", " + request.permission.tool)
+                        .accessibilityLabel(words("Allow") + ", " + words.host(request.permission.tool))
                     }
                 }
                 .controlSize(.large)
                 .disabled(!desk.online || desk.working)
             } else if let issue = desk.listedInterruption(for: need) {
                 source(member: need.memberName)
-                Text(verbatim: need.detail).font(.headline)
+                Text(verbatim: words.host(need.detail)).font(.headline)
                 Button {
                     Task { await desk.retryListed(issue) }
                 } label: { Text(words("Try again")).frame(maxWidth: .infinity) }

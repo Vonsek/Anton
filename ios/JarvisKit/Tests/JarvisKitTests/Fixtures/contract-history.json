@@ -1,0 +1,26 @@
+{
+ "team": "anton-direct-1a2b3c4d5e6f",
+ "messages": [
+  {
+   "id": "b10000000001",
+   "to": "Anton",
+   "text": "Compare the tide tables for March.",
+   "at": 1766399910000,
+   "from": "@anton"
+  },
+  {
+   "id": "b10000000002",
+   "to": "user",
+   "text": "March matches the printed table. I am running the tests now.",
+   "at": 1766400060000,
+   "from": "Anton"
+  },
+  {
+   "id": "b10000000003",
+   "to": "Anton",
+   "text": "Include the spring tide too.",
+   "at": 1766400070000,
+   "from": "user"
+  }
+ ]
+}

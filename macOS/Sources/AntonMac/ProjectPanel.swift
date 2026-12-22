@@ -9,7 +9,7 @@ struct PermissionView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(words("Waiting for approval"), systemImage: "hand.raised").font(.headline)
-            Text(verbatim: request.permission.tool).fontWeight(.medium)
+            Text(verbatim: words.host(request.permission.tool)).fontWeight(.medium)
             Text(verbatim: Permission.visible(request.permission.detail))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if let full = request.permission.full { RequestText(text: Permission.visible(full)).id(request.id) }
@@ -111,7 +111,7 @@ struct ProjectPanel: View {
                                 Text(words.status(member.status)).font(.caption).foregroundStyle(.secondary)
                             }
                             if !member.activity.isEmpty {
-                                Text(verbatim: member.activity).foregroundStyle(.secondary).font(.callout).lineLimit(4)
+                                Text(verbatim: words.host(member.activity)).foregroundStyle(.secondary).font(.callout).lineLimit(4)
                             }
                             if member.status == "error" {
                                 Button(words("Try again")) {
@@ -237,7 +237,7 @@ struct ProjectPanel: View {
         let complete = task.status == "done"
         let symbol = item.missing ? "exclamationmark.triangle" : complete ? "checkmark.circle.fill" : "circle"
         // A removed project has a placeholder instead of its original name.
-        let source = item.missing && task.team == "Saknas" ? words("Task") : task.team
+        let source = task.teamMissing ?? (item.missing && task.team == "Saknas") ? words("Task") : task.team
         return HStack(alignment: .firstTextBaseline, spacing: 9) {
             Image(systemName: symbol).foregroundStyle(complete ? palette.mint : palette.copper)
             VStack(alignment: .leading, spacing: 3) {

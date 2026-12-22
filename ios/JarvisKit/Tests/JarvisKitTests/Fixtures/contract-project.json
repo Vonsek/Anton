@@ -1,0 +1,184 @@
+{
+ "id": "4d5e6f708192",
+ "name": "Lighthouse",
+ "launched": true,
+ "status": "waiting",
+ "headline": "2 väntar på ditt OK",
+ "quick_answering": false,
+ "live": {
+  "text": "builder väntar på ditt OK",
+  "short": "Väntar på ditt OK",
+  "kind": "waiting",
+  "key": "Waiting for your OK",
+  "object": null,
+  "member": "builder",
+  "waiting": true,
+  "started_at": 1766400070000,
+  "updated_at": 1766400196000,
+  "steps": 1,
+  "steps_more": false,
+  "recent": [
+   {
+    "kind": "read",
+    "key": "Reading {object}",
+    "object": "march.csv",
+    "text": "Läser march.csv",
+    "at": 1766400080000
+   }
+  ]
+ },
+ "last_turn": null,
+ "members": [
+  {
+   "id": "f10000000001",
+   "name": "lead",
+   "lead": true,
+   "status": "idle",
+   "at": 1766400140000,
+   "activity": "Redo",
+   "error": null,
+   "model": "sample-model"
+  },
+  {
+   "id": "f10000000002",
+   "name": "builder",
+   "lead": false,
+   "status": "waiting",
+   "at": 1766400160000,
+   "activity": "Kör kommando: cargo test",
+   "error": null,
+   "model": "sample-model"
+  },
+  {
+   "id": "5e6f708192a3",
+   "name": "tester",
+   "lead": false,
+   "status": "error",
+   "at": 1766400150000,
+   "activity": "",
+   "error": "Tog för lång tid och avbröts.",
+   "model": "sample-model"
+  }
+ ],
+ "messages": [
+  {
+   "id": "d10000000001",
+   "to": "lead",
+   "text": "Make the lamp turn.",
+   "at": 1766400130000,
+   "from": "user"
+  },
+  {
+   "id": "d1000000000a",
+   "to": "builder",
+   "text": "Start with the motor.",
+   "at": 1766400135000,
+   "from": "lead"
+  },
+  {
+   "id": "d10000000002",
+   "to": "user",
+   "text": "The lamp turns, but the test needs your approval.",
+   "at": 1766400140000,
+   "from": "lead"
+  }
+ ],
+ "tasks": [
+  {
+   "n": 1,
+   "title": "Turn the lamp",
+   "status": "inprogress",
+   "who": "builder"
+  },
+  {
+   "n": 2,
+   "title": "Paint the door",
+   "status": "done",
+   "who": null
+  }
+ ],
+ "goal": {
+  "total": 2,
+  "done": 1,
+  "working": 1,
+  "planned": 0,
+  "review": 0,
+  "percent": 50
+ },
+ "roadmap": {
+  "title": "First light",
+  "done": 1,
+  "total": 3,
+  "milestones": [
+   {
+    "title": "Working lamp",
+    "acceptance": "It turns for one minute",
+    "done": 1,
+    "tasks": [
+     {
+      "id": "0a0000000001",
+      "team": "Lighthouse",
+      "team_missing": false,
+      "number": 1,
+      "title": "Turn the lamp",
+      "owner": "builder",
+      "status": "in_progress",
+      "tested_revision": null,
+      "running": false
+     },
+     {
+      "id": "0a0000000002",
+      "team": "Lighthouse",
+      "team_missing": false,
+      "number": 2,
+      "title": "Paint the door",
+      "owner": null,
+      "status": "done",
+      "tested_revision": "0123456789abcdef0123456789abcdef01234567",
+      "running": true
+     },
+     {
+      "id": "0a0000000003",
+      "team": "Saknas",
+      "team_missing": true,
+      "number": 7,
+      "title": "Uppgiften är inte tillgänglig",
+      "owner": null,
+      "status": "missing",
+      "tested_revision": null,
+      "running": false
+     }
+    ]
+   }
+  ]
+ },
+ "roadmap_error": false,
+ "logs": [
+  {
+   "member": "tester",
+   "kind": "error",
+   "text": "Tog för lång tid och avbröts.",
+   "at": 1766400150000
+  }
+ ],
+ "perms": [
+  {
+   "id": "6f70819203a4",
+   "team": "4d5e6f708192",
+   "member": "builder",
+   "tool": "terminalen",
+   "detail": "cargo test",
+   "full": null,
+   "at": 1766400160000
+  },
+  {
+   "id": "708192a3b4c5",
+   "team": "4d5e6f708192",
+   "member": "builder",
+   "tool": "terminalen",
+   "detail": "python tools/lamp.py --speed 3",
+   "full": "{\n  \"command\": \"python tools/lamp.py --speed 3\",\n  \"description\": \"Turn the lamp for one minute\"\n}",
+   "at": 1766400170000
+  }
+ ]
+}

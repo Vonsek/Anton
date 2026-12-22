@@ -91,6 +91,20 @@ targets:
         NSLocalNetworkUsageDescription: "Anton connects to your own computer to show conversations and send messages."
         NSCameraUsageDescription: "The camera is only used to scan the QR code that Anton shows on your computer."
 
+  # Runs the app in the Simulator against scripts/sample-host.py.
+  AntonUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: Jarvis
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.antonlocal.app.uitests
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+
   AntonShare:
     type: app-extension
     platform: iOS
@@ -166,5 +180,7 @@ schemes:
     build:
       targets:
         Jarvis: all
+    test:
+      targets: [AntonUITests]
     archive:
       config: Release

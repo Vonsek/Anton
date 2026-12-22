@@ -254,7 +254,6 @@ public struct HostResources: Decodable, Equatable, Sendable {
     }
 }
 
-/// `GET /api/state`: everything the chat list needs in one poll.
 /// A folder the owner already uses. A new thread can work in it.
 public struct HostProject: Decodable, Equatable, Identifiable, Sendable {
     public var path: String
@@ -262,6 +261,7 @@ public struct HostProject: Decodable, Equatable, Identifiable, Sendable {
     public var id: String { path }
 }
 
+/// `GET /api/state`: everything the chat list needs in one poll.
 public struct JarvisState: Decodable, Equatable, Sendable {
     public var teams: [TeamSummary]
     /// Older hosts omit the list.
@@ -360,11 +360,12 @@ public struct LogItem: Decodable, Equatable, Sendable {
     }
 }
 
-/// `GET /api/team?id=…`: one team's chat and pending approvals.
 public struct NamedRoadmap: Decodable, Equatable, Sendable {
     public struct Step: Decodable, Equatable, Sendable {
         public let id: String?
         public let team, title, status: String
+        /// The linked project is gone, so `team` is a placeholder. Older hosts omit the field.
+        public let teamMissing: Bool?
         public let testedRevision: String?
         public let running: Bool?
         public let number: Int
@@ -385,6 +386,7 @@ public struct GoalProgress: Decodable, Equatable, Sendable {
     public let percent: Int?
 }
 
+/// `GET /api/team?id=…`: one team's chat and pending approvals.
 public struct TeamDetail: Decodable, Equatable, Sendable {
     public var roadmap: NamedRoadmap?
     public var roadmapError: Bool

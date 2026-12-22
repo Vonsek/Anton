@@ -123,6 +123,21 @@ class GlodResourcesTests(unittest.TestCase):
                 self.assertIn(asset, project)
 
 
+class SampleHostTests(unittest.TestCase):
+    def test_sample_host_serves_todays_examples_and_remembers_answers(self):
+        sample = load("sample-host")
+        host = sample.Host()
+        code, state = host.get("/api/state", {})
+        self.assertEqual(code, 200)
+        self.assertLess(abs(state["now"] - state["jarvis"][-1]["at"]), 60_000)
+        for team in host.teams:
+            self.assertIn(team, [t["id"] for t in state["teams"]])
+        host.post("/api/decide", {"id": "6f70819203a4", "allow": True})
+        self.assertEqual([p["id"] for p in host.teams["4d5e6f708192"]["perms"]], ["708192a3b4c5"])
+        _, reply = host.post("/api/say", {"text": "Hi"})
+        self.assertEqual(host.get("/api/state", {})[1]["jarvis"][-1]["id"], reply["message_id"])
+
+
 class MakeSourceTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
@@ -194,7 +209,7 @@ class CheckIpaTests(unittest.TestCase):
     def test_only_an_unsigned_arm64_device_build_passes(self):
         for exe, expected in [(macho(cpu=0x01000007), "arm64"), (macho(platform=7), "on a device"),
                               (macho(minimum=18 << 16), "expected iOS 17.0"), (macho(signed=True), "code signature"),
-                              (macho()[:40], "damaged"), (b"\xca\xfe\xba\xbe" + b"\0" * 60, "single-architecture")]:
+                              (macho() + b"<key>aps-environment</key>", "free account"), (macho()[:40], "damaged"), (b"\xca\xfe\xba\xbe" + b"\0" * 60, "single-architecture")]:
             with self.subTest(expected):
                 problems, _ = check_ipa.check(fake_ipa("exe.ipa", exe=exe))
                 self.assertTrue(any(expected in p for p in problems), problems)

@@ -136,15 +136,9 @@ struct ChatListView: View {
                 } header: { title("Needs your attention") }
             }
             if desk.supportsThreads {
+                let groups = desk.state.threadGroups
                 Section {
-                    ForEach(desk.state.threads) { row in
-                        link(row).swipeActions {
-                            if let id = row.id.teamID {
-                                Button(words("Archive"), systemImage: "archivebox") { Task { await desk.archiveThread(id) } }
-                                    .disabled(!desk.online || desk.working)
-                            }
-                        }
-                    }
+                    if let loose = groups.first(where: { $0.project == nil }) { threads(loose) }
                 } header: {
                     HStack {
                         title("Threads")
@@ -154,6 +148,14 @@ struct ChatListView: View {
                             .disabled(!desk.online || desk.working)
                     }
                     .textCase(nil)
+                }
+                ForEach(groups.filter { $0.project != nil }) { group in
+                    Section { threads(group) } header: {
+                        Label { Text(verbatim: group.id).lineLimit(1) } icon: { Image(systemName: "folder") }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .textCase(nil)
+                    }
                 }
             }
             let projects = desk.state.rows.filter { !$0.isJarvis && !$0.isThread }
@@ -170,6 +172,17 @@ struct ChatListView: View {
         .scrollContentBackground(.hidden)
         .background(ChatPalette.paper)
         .refreshable { await desk.refresh() }
+    }
+
+    private func threads(_ group: ThreadGroup) -> some View {
+        ForEach(group.rows) { row in
+            link(row).swipeActions {
+                if let id = row.id.teamID {
+                    Button(words("Archive"), systemImage: "archivebox") { Task { await desk.archiveThread(id) } }
+                        .disabled(!desk.online || desk.working)
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -325,10 +338,6 @@ struct ChatRowView: View {
                     if let last = row.last {
                         Ago(at: last.at).font(.caption).foregroundStyle(.secondary)
                     }
-                }
-                if let project = row.project {
-                    Label { Text(verbatim: project).lineLimit(1) } icon: { Image(systemName: "folder") }
-                        .font(.caption).foregroundStyle(.secondary)
                 }
                 HStack(alignment: .firstTextBaseline) {
                     Text(verbatim: words.preview(row))

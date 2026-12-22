@@ -1,0 +1,20 @@
+{
+ "hits": [
+  {
+   "id": "a10000000001",
+   "team": "jarvis",
+   "team_name": "Anton",
+   "text": "Can you check the tide tables?",
+   "at": 1766399900000,
+   "from": "Du"
+  },
+  {
+   "id": "b10000000003",
+   "team": "anton-direct-1a2b3c4d5e6f",
+   "team_name": "Compare the tide tables",
+   "text": "Include the spring tide too.",
+   "at": 1766400070000,
+   "from": "Du"
+  }
+ ]
+}

@@ -111,6 +111,8 @@ struct Service: Sendable {
     let transport: HostTransport
 
     func decode<T: Decodable>(_ type: T.Type, _ request: URLRequest) async throws -> T {
+        var request = request
+        request.setValue(UserDefaults.standard.string(forKey: "language") ?? "en", forHTTPHeaderField: API.languageHeader)
         // The same request, and so the same ID, is sent again to a full queue.
         for pause in [500, 2_000] {
             let (status, data) = try await transport.load(request)

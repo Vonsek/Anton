@@ -64,6 +64,15 @@ struct Words {
         return row[index]
     }
 
+    /// The host sends a few fixed phrases in Swedish whatever language is chosen,
+    /// such as the name of a tool or why an agent stopped. Other text is unchanged.
+    func host(_ text: String) -> String {
+        guard let swedish = catalog.languages.firstIndex(where: { $0.id == "sv" }) else { return text }
+        // Several keys can share one Swedish phrase. Pick the same one every time.
+        let row = catalog.messages.values.filter { $0[swedish] == text }.min { ($0[0].count, $0[0]) < ($1[0].count, $1[0]) }
+        return row?[index] ?? text
+    }
+
     func knows(_ key: String) -> Bool { catalog.messages[key] != nil }
 
     func status(_ value: String?) -> String {

@@ -1,0 +1,287 @@
+{
+ "supports_read_through": true,
+ "projects": [
+  {
+   "path": "C:/Work/harbor",
+   "name": "harbor"
+  },
+  {
+   "path": "C:/Work/lighthouse",
+   "name": "lighthouse"
+  }
+ ],
+ "first_name": "Robin",
+ "teams": [
+  {
+   "phase": "Tänker",
+   "live": {
+    "text": "Anton tänker…",
+    "short": "Tänker…",
+    "kind": "thinking",
+    "key": "Thinking…",
+    "object": null,
+    "member": "Anton",
+    "waiting": false,
+    "started_at": 1766400188000,
+    "updated_at": 1766400197000,
+    "steps": 0,
+    "steps_more": false
+   },
+   "last_turn": null,
+   "last": {
+    "text": "Good. What is left this week?",
+    "at": 1766400188000,
+    "from": "user"
+   },
+   "lead_busy": true,
+   "quick_answering": false,
+   "id": "anton-direct",
+   "name": "Anton",
+   "launched": true,
+   "status": "working",
+   "headline": "Tänker…",
+   "working": 1,
+   "members": 1,
+   "unread": 0,
+   "perms": 0,
+   "jarvis": true,
+   "thread": false,
+   "project": null,
+   "activity": "Tänker"
+  },
+  {
+   "phase": "Kontrollerar",
+   "live": {
+    "text": "Anton kör tester",
+    "short": "Kör tester",
+    "kind": "test",
+    "key": "Running tests",
+    "object": null,
+    "member": "Anton",
+    "waiting": false,
+    "started_at": 1766400070000,
+    "updated_at": 1766400196000,
+    "steps": 3,
+    "steps_more": false
+   },
+   "last_turn": null,
+   "last": {
+    "text": "Include the spring tide too.",
+    "at": 1766400070000,
+    "from": "user"
+   },
+   "lead_busy": true,
+   "quick_answering": false,
+   "id": "anton-direct-1a2b3c4d5e6f",
+   "name": "Compare the tide tables",
+   "launched": true,
+   "status": "working",
+   "headline": "Tänker…",
+   "working": 1,
+   "members": 1,
+   "unread": 0,
+   "perms": 0,
+   "jarvis": false,
+   "thread": true,
+   "project": "harbor",
+   "activity": "Kör kommando: npm test"
+  },
+  {
+   "phase": null,
+   "live": null,
+   "last_turn": null,
+   "last": null,
+   "lead_busy": false,
+   "quick_answering": false,
+   "id": "anton-direct-2b3c4d5e6f70",
+   "name": "Ny tråd",
+   "launched": false,
+   "status": "idle",
+   "headline": "Redo för arbete",
+   "working": 0,
+   "members": 1,
+   "unread": 0,
+   "perms": 0,
+   "jarvis": false,
+   "thread": true,
+   "project": "harbor",
+   "activity": null
+  },
+  {
+   "phase": null,
+   "live": null,
+   "last_turn": {
+    "started_at": 1766310140000,
+    "ended_at": 1766310200000,
+    "steps": 4
+   },
+   "last": {
+    "text": "The ferry leaves at nine.",
+    "at": 1766310200000,
+    "from": "Anton"
+   },
+   "lead_busy": false,
+   "quick_answering": false,
+   "id": "anton-direct-3c4d5e6f7081",
+   "name": "Plan the ferry trip",
+   "launched": false,
+   "status": "idle",
+   "headline": "Redo för arbete",
+   "working": 0,
+   "members": 1,
+   "unread": 1,
+   "perms": 0,
+   "jarvis": false,
+   "thread": true,
+   "project": null,
+   "activity": null
+  },
+  {
+   "phase": "Arbetar",
+   "live": {
+    "text": "builder väntar på ditt OK",
+    "short": "Väntar på ditt OK",
+    "kind": "waiting",
+    "key": "Waiting for your OK",
+    "object": null,
+    "member": "builder",
+    "waiting": true,
+    "started_at": 1766400070000,
+    "updated_at": 1766400196000,
+    "steps": 1,
+    "steps_more": false
+   },
+   "last_turn": null,
+   "last": {
+    "text": "The lamp turns, but the test needs your approval.",
+    "at": 1766400140000,
+    "from": "lead"
+   },
+   "lead_busy": false,
+   "quick_answering": false,
+   "id": "4d5e6f708192",
+   "name": "Lighthouse",
+   "launched": true,
+   "status": "waiting",
+   "headline": "2 väntar på ditt OK",
+   "working": 1,
+   "members": 3,
+   "unread": 1,
+   "perms": 2,
+   "jarvis": false,
+   "thread": false,
+   "project": null,
+   "activity": "Kör kommando: cargo test"
+  }
+ ],
+ "needs": [
+  {
+   "kind": "approve",
+   "team_name": "Lighthouse",
+   "perm": {
+    "id": "6f70819203a4",
+    "team": "4d5e6f708192",
+    "member": "builder",
+    "tool": "terminalen",
+    "detail": "cargo test",
+    "full": null,
+    "at": 1766400160000
+   },
+   "at": 1766400160000
+  },
+  {
+   "kind": "approve",
+   "team_name": "Lighthouse",
+   "perm": {
+    "id": "708192a3b4c5",
+    "team": "4d5e6f708192",
+    "member": "builder",
+    "tool": "terminalen",
+    "detail": "python tools/lamp.py --speed 3",
+    "full": "{\n  \"command\": \"python tools/lamp.py --speed 3\",\n  \"description\": \"Turn the lamp for one minute\"\n}",
+    "at": 1766400170000
+   },
+   "at": 1766400170000
+  },
+  {
+   "kind": "fix",
+   "team": "4d5e6f708192",
+   "team_name": "Lighthouse",
+   "member": "5e6f708192a3",
+   "member_name": "tester",
+   "detail": "Tog för lång tid och avbröts.",
+   "at": 1766400150000
+  },
+  {
+   "kind": "reply",
+   "team": "4d5e6f708192",
+   "team_name": "Lighthouse",
+   "detail": "The lamp turns, but the test needs your approval.",
+   "count": 1,
+   "at": 1766400140000,
+   "from": "lead"
+  },
+  {
+   "kind": "reply",
+   "team": "anton-direct-3c4d5e6f7081",
+   "team_name": "Plan the ferry trip",
+   "detail": "The ferry leaves at nine.",
+   "count": 1,
+   "at": 1766310200000,
+   "from": "Anton"
+  }
+ ],
+ "feed": [
+  {
+   "team_name": "Lighthouse",
+   "member": "builder",
+   "kind": "tool",
+   "text": "Bash: cargo test",
+   "at": 1766400159000
+  }
+ ],
+ "jarvis": [
+  {
+   "id": "a10000000001",
+   "to": "Anton",
+   "text": "Can you check the tide tables?",
+   "at": 1766399900000,
+   "from": "user"
+  },
+  {
+   "id": "a10000000002",
+   "to": "user",
+   "text": "I started a thread for the tide tables.\n\n## Next\n- Compare March\n- **Check** the harbor clock\n\n```\ntide --month 3\n```",
+   "at": 1766399920000,
+   "from": "Anton"
+  },
+  {
+   "id": "a10000000003",
+   "to": "Anton",
+   "text": "Good. What is left this week?",
+   "at": 1766400188000,
+   "from": "user"
+  }
+ ],
+ "jarvis_team": "anton-direct",
+ "resources": {
+  "mode": "balanced",
+  "paused_heavy": false,
+  "pressure": "normal",
+  "admit_heavy": true,
+  "pause_heavy_requested": false,
+  "effective_build_threads": 4,
+  "effective_test_threads": 4,
+  "reason": "",
+  "active": [],
+  "queued": [],
+  "telemetry": {
+   "taken_ms": 1766400200000
+  },
+  "job_object_active": true,
+  "cpu_temp_label": "saknar mätvärde",
+  "gpu_temp_label": "saknar mätvärde",
+  "history_len": 0
+ },
+ "now": 1766400200000
+}

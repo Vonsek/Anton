@@ -21,6 +21,9 @@ MACHO_FAT = (b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf")
 ARM64, LC_CODE_SIGNATURE, LC_BUILD_VERSION, PLATFORM_IOS = 0x0100000C, 0x1D, 0x32, 2
 SIGNING = re.compile(r"(^|/)(_CodeSignature/|SC_Info/|embedded\.mobileprovision$|[^/]*\.(xcent|entitlements|cer|p8|pfx)$)", re.I)
 
+# A free Apple account cannot sign push, app groups, iCloud, associated domains and the like.
+RESTRICTED = re.compile(rb"aps-environment|com\.apple\.(?:security\.application-groups|developer\.[a-z-]+)")
+
 
 def load_scanner():
     spec = importlib.util.spec_from_file_location("scan_secrets", Path(__file__).with_name("scan-secrets.py"))
@@ -105,7 +108,11 @@ def check(path, version=None, build=None):
         if not exe or APP_DIR + exe not in names:
             problems.append(f"executable {exe!r} is missing")
         else:
-            problems.extend(macho_problems(exe, z.read(APP_DIR + exe), main=True))
+            binary = z.read(APP_DIR + exe)
+            problems.extend(macho_problems(exe, binary, main=True))
+            asked = RESTRICTED.search(binary)
+            if asked and not info.get("NSSupportsLiveActivities"):
+                problems.append(f"{exe} asks for {asked.group().decode()}, which a free account cannot sign")
         for key in ("CFBundleShortVersionString", "CFBundleVersion", "MinimumOSVersion"):
             value = str(info.get(key, ""))
             if not value or "$(" in value:

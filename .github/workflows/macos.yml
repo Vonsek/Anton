@@ -33,6 +33,25 @@ jobs:
           xcodegen generate
           xcodebuild build -project Jarvis.xcodeproj -scheme Jarvis -configuration Debug \
             -sdk iphonesimulator -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO
+      - name: Use the iPhone app in the Simulator with a sample host
+        if: ${{ !cancelled() }}
+        working-directory: ios
+        env:
+          TEST_RUNNER_SCREENSHOTS: ${{ runner.temp }}/phone-preview
+        run: |
+          mkdir -p build "$TEST_RUNNER_SCREENSHOTS"
+          python3 scripts/sample-host.py build/sample-host 8443 > build/sample-host.log 2>&1 &
+          host=$!
+          trap 'kill $host; tail -n 20 build/sample-host.log' EXIT
+          phone="$(xcrun simctl list devices available --json | python3 -c '
+          import json, sys
+          found = [(r, d) for r, l in json.load(sys.stdin)["devices"].items() if ".iOS-" in r for d in l if d["name"].startswith("iPhone")]
+          newest = max(tuple(map(int, r.split("iOS-")[1].split("-"))) for r, _ in found)
+          print(next(d["udid"] for r, d in found if tuple(map(int, r.split("iOS-")[1].split("-"))) == newest))')"
+          xcrun simctl bootstatus "$phone" -b
+          xcrun simctl keychain "$phone" add-root-cert build/sample-host/localhost.crt
+          TEST_RUNNER_SAMPLE_LINK="$(cat build/sample-host/link)" xcodebuild test -project Jarvis.xcodeproj -scheme Jarvis \
+            -destination "id=$phone" -derivedDataPath build/DerivedData CODE_SIGN_IDENTITY=-
       - run: bash scripts/build-mac.sh
         if: ${{ !cancelled() }}
       # The owner signs this package with a free Apple account when installing it.
@@ -51,7 +70,6 @@ jobs:
           (cd build/package && zip -qry Anton.ipa Payload && shasum -a 256 Anton.ipa > Anton.ipa.sha256)
           python3 scripts/check-ipa.py build/package/Anton.ipa --version "$version" --build "$GITHUB_RUN_NUMBER"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.ref_type == 'tag'
         with:
           name: iphone-unsigned-${{ github.run_number }}
           path: |
@@ -73,5 +91,12 @@ jobs:
         with:
           name: macos-preview-${{ github.run_number }}
           path: ${{ runner.temp }}/mac-preview/*.png
+          if-no-files-found: warn
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: iphone-preview-${{ github.run_number }}
+          path: ${{ runner.temp }}/phone-preview/*.png
           if-no-files-found: warn
           retention-days: 7

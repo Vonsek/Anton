@@ -1,0 +1,76 @@
+import XCTest
+
+/// The installed app against the recorded host: pairing, threads by project, the
+/// live line, a message and a decision. Every step leaves a screenshot.
+final class PhoneFlowTests: XCTestCase {
+    private let app = XCUIApplication()
+
+    override func setUp() { continueAfterFailure = false }
+
+    func testPairingThreadsMessagesAndDecisions() throws {
+        guard let link = ProcessInfo.processInfo.environment["SAMPLE_LINK"] else { throw XCTSkip("No sample host") }
+        app.launchArguments = ["-language", "en"]
+        app.launch()
+        let field = app.secureTextFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 30))
+        shot("1-pairing")
+        reveal(field)
+        field.tap()
+        field.typeText(link + "\n")
+
+        let request = button("Show the whole request")
+        XCTAssertTrue(request.waitForExistence(timeout: 30), "the paired app shows what waits for an answer")
+        shot("2-start")
+        let tide = button("Compare the tide tables")
+        reveal(tide)
+        XCTAssertTrue(app.staticTexts["harbor"].exists, "the thread is listed under its project")
+        shot("3-threads")
+
+        tide.tap()
+        let live = button("Anton is running tests")
+        XCTAssertTrue(live.waitForExistence(timeout: 15))
+        live.tap()
+        XCTAssertTrue(any("Editing tides.ts").waitForExistence(timeout: 10))
+        shot("4-thread")
+
+        let box = app.textViews.firstMatch.exists ? app.textViews.firstMatch : app.textFields.firstMatch
+        box.tap()
+        box.typeText("See you at nine")
+        shot("5-writing")
+        app.buttons["Send"].tap()
+        XCTAssertTrue(any("See you at nine").waitForExistence(timeout: 15))
+        XCTAssertFalse(any("Sending…").waitForExistence(timeout: 4), "the host confirmed the message")
+        shot("6-sent")
+
+        app.navigationBars.buttons.firstMatch.tap()
+        for _ in 0..<8 where !request.isHittable { app.swipeDown() }
+        request.tap()
+        let allow = app.buttons["Allow"]
+        XCTAssertTrue(allow.waitForExistence(timeout: 15))
+        allow.tap()
+        XCTAssertTrue(any("--speed 3").waitForExistence(timeout: 15), "the next request is shown whole")
+        shot("7-request")
+        app.buttons["Deny"].tap()
+        XCTAssertTrue(allow.waitForNonExistence(timeout: 15))
+        shot("8-answered")
+    }
+
+    private func button(_ text: String) -> XCUIElement {
+        app.buttons.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+    }
+
+    private func any(_ text: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
+    }
+
+    private func reveal(_ element: XCUIElement) {
+        for _ in 0..<8 where !element.isHittable { app.swipeUp() }
+    }
+
+    private func shot(_ name: String) {
+        guard let folder = ProcessInfo.processInfo.environment["SCREENSHOTS"] else { return }
+        let file = URL(fileURLWithPath: folder).appendingPathComponent("iphone-\(name).png")
+        do { try XCUIScreen.main.screenshot().pngRepresentation.write(to: file) }
+        catch { XCTFail("Could not write \(file.lastPathComponent)") }
+    }
+}

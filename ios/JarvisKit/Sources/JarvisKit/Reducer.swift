@@ -56,6 +56,7 @@ public struct AppState: Equatable, Sendable {
 
     public var rows: [ChatRow] { current.map(Present.chatRows) ?? [] }
     public var threads: [ChatRow] { current.map(Present.threads) ?? [] }
+    public var threadGroups: [ThreadGroup] { current.map(Present.threadGroups) ?? [] }
     public var urgentNeeds: [Need] { snapshot.map(Present.urgentNeeds) ?? [] }
 
     public func lines(for chat: ChatID) -> [ThreadLine] {

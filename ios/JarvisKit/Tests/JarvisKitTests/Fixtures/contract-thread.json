@@ -1,0 +1,100 @@
+{
+ "id": "anton-direct-1a2b3c4d5e6f",
+ "name": "Compare the tide tables",
+ "launched": true,
+ "status": "working",
+ "headline": "Tänker…",
+ "quick_answering": false,
+ "live": {
+  "text": "Anton kör tester",
+  "short": "Kör tester",
+  "kind": "test",
+  "key": "Running tests",
+  "object": null,
+  "member": "Anton",
+  "waiting": false,
+  "started_at": 1766400070000,
+  "updated_at": 1766400196000,
+  "steps": 3,
+  "steps_more": false,
+  "recent": [
+   {
+    "kind": "read",
+    "key": "Reading {object}",
+    "object": "march.csv",
+    "text": "Läser march.csv",
+    "at": 1766400080000
+   },
+   {
+    "kind": "edit",
+    "key": "Editing {object}",
+    "object": "tides.ts",
+    "text": "Ändrar tides.ts",
+    "at": 1766400140000
+   },
+   {
+    "kind": "test",
+    "key": "Running tests",
+    "object": null,
+    "text": "Kör tester",
+    "at": 1766400196000
+   }
+  ]
+ },
+ "last_turn": null,
+ "members": [
+  {
+   "id": "e10000000001",
+   "name": "Anton",
+   "lead": false,
+   "status": "working",
+   "at": 1766400070000,
+   "activity": "Kör kommando: npm test",
+   "error": null,
+   "model": "sample-model"
+  }
+ ],
+ "messages": [
+  {
+   "id": "b10000000001",
+   "to": "Anton",
+   "text": "Compare the tide tables for March.",
+   "at": 1766399910000,
+   "from": "@anton"
+  },
+  {
+   "id": "b10000000002",
+   "to": "user",
+   "text": "March matches the printed table. I am running the tests now.",
+   "at": 1766400060000,
+   "from": "Anton"
+  },
+  {
+   "id": "b10000000003",
+   "to": "Anton",
+   "text": "Include the spring tide too.",
+   "at": 1766400070000,
+   "from": "user"
+  }
+ ],
+ "tasks": [],
+ "goal": {
+  "total": 0,
+  "done": 0,
+  "working": 0,
+  "planned": 0,
+  "review": 0,
+  "percent": null
+ },
+ "roadmap": null,
+ "roadmap_error": false,
+ "logs": [
+  {
+   "member": "Anton",
+   "kind": "tool",
+   "text": "Bash: npm test",
+   "at": 1766400196000
+  }
+ ],
+ "perms": []
+}

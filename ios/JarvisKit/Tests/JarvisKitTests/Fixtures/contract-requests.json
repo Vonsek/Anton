@@ -1,0 +1,151 @@
+{
+ "state": {
+  "method": "GET",
+  "path": "/api/state"
+ },
+ "team": {
+  "method": "GET",
+  "path": "/api/team?id=anton-direct-1a2b3c4d5e6f"
+ },
+ "search": {
+  "method": "GET",
+  "path": "/api/search?q=spring%20tide"
+ },
+ "history": {
+  "method": "GET",
+  "path": "/api/history?team=anton-direct-1a2b3c4d5e6f&until=b10000000003"
+ },
+ "say": {
+  "method": "POST",
+  "path": "/api/say",
+  "body": {
+   "text": "Hello"
+  },
+  "headers": {
+   "Idempotency-Key": "0B8D9A52-6A3E-4C0F-9F5D-2F6F3F0A1C11"
+  }
+ },
+ "say in a thread": {
+  "method": "POST",
+  "path": "/api/say",
+  "body": {
+   "text": "Hello",
+   "team": "anton-direct-1a2b3c4d5e6f",
+   "to": "lead"
+  },
+  "headers": {
+   "Idempotency-Key": "0B8D9A52-6A3E-4C0F-9F5D-2F6F3F0A1C11"
+  }
+ },
+ "say with a file": {
+  "method": "POST",
+  "path": "/api/say",
+  "body": {
+   "text": "",
+   "files": [
+    "C:/Work/chart.png"
+   ]
+  },
+  "headers": {
+   "Idempotency-Key": "0B8D9A52-6A3E-4C0F-9F5D-2F6F3F0A1C11"
+  }
+ },
+ "edit": {
+  "method": "POST",
+  "path": "/api/edit",
+  "body": {
+   "team": "jarvis",
+   "id": "a10000000003",
+   "expected": "Good.",
+   "text": "Great."
+  }
+ },
+ "read": {
+  "method": "POST",
+  "path": "/api/read",
+  "body": {
+   "team": "anton-direct-1a2b3c4d5e6f",
+   "through": "b10000000002"
+  }
+ },
+ "decide": {
+  "method": "POST",
+  "path": "/api/decide",
+  "body": {
+   "id": "6f70819203a4",
+   "allow": false
+  }
+ },
+ "retry": {
+  "method": "POST",
+  "path": "/api/retry",
+  "body": {
+   "member": "5e6f708192a3",
+   "at": 1766400150000
+  }
+ },
+ "interrupt": {
+  "method": "POST",
+  "path": "/api/interrupt",
+  "body": {
+   "member": "e10000000001"
+  }
+ },
+ "start": {
+  "method": "POST",
+  "path": "/api/start",
+  "body": {
+   "team": "4d5e6f708192"
+  }
+ },
+ "new-thread": {
+  "method": "POST",
+  "path": "/api/new-thread",
+  "body": {},
+  "headers": {
+   "Idempotency-Key": "0B8D9A52-6A3E-4C0F-9F5D-2F6F3F0A1C11"
+  }
+ },
+ "new-thread in a project": {
+  "method": "POST",
+  "path": "/api/new-thread",
+  "body": {
+   "project": "C:/Work/harbor"
+  },
+  "headers": {
+   "Idempotency-Key": "0B8D9A52-6A3E-4C0F-9F5D-2F6F3F0A1C11"
+  }
+ },
+ "archive-thread": {
+  "method": "POST",
+  "path": "/api/archive-thread",
+  "body": {
+   "team": "anton-direct-1a2b3c4d5e6f"
+  }
+ },
+ "resource-mode": {
+  "method": "POST",
+  "path": "/api/resource-mode",
+  "body": {
+   "mode": "quiet"
+  }
+ },
+ "pause-heavy": {
+  "method": "POST",
+  "path": "/api/pause-heavy",
+  "body": {}
+ },
+ "resume-heavy": {
+  "method": "POST",
+  "path": "/api/resume-heavy",
+  "body": {}
+ },
+ "upload": {
+  "method": "POST",
+  "path": "/api/upload?team=anton-direct-1a2b3c4d5e6f&name=tide%20chart.png"
+ },
+ "voice": {
+  "method": "POST",
+  "path": "/api/voice"
+ }
+}

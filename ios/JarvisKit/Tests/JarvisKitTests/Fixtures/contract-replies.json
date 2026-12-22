@@ -1,0 +1,65 @@
+{
+ "say": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "message": "Anton har fått det",
+   "message_id": "a10000000004"
+  }
+ },
+ "say again": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "message": "Already delivered",
+   "message_id": "a10000000004"
+  }
+ },
+ "new-thread": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "message": "anton-direct-2b3c4d5e6f70"
+  }
+ },
+ "read": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "message": ""
+  }
+ },
+ "voice": {
+  "status": 200,
+  "body": {
+   "text": "What is left this week?"
+  }
+ },
+ "upload": {
+  "status": 200,
+  "body": {
+   "ok": true,
+   "name": "chart.png",
+   "path": "C:\\Work\\data\\uploads\\anton-direct\\1766400000000-chart.png",
+   "upload_id": "0B8D9A52-6A3E-4C0F-9F5D-2F6F3F0A1C11"
+  }
+ },
+ "old error": {
+  "status": 400,
+  "body": {
+   "error": "This error is no longer current. Refresh to see the latest status."
+  }
+ },
+ "wrong site": {
+  "status": 403,
+  "body": {
+   "error": "Open Anton from its own address to do this."
+  }
+ },
+ "full queue": {
+  "status": 503,
+  "body": {
+   "error": "Phone request queue is busy. Try again."
+  }
+ }
+}
