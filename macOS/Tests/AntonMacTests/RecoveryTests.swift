@@ -26,7 +26,7 @@ final class RecoveryTests: XCTestCase {
             await reopened.restore()
             await reopened.open(chat)
             XCTAssertTrue(reopened.online)
-            XCTAssertFalse(reopened.draft.hasContent)
+            XCTAssertEqual(reopened.draft, Draft(text: text), "Unsent text must survive a restart")
             let before = await host.requests.filter { $0.url?.path == "/api/say" }
             XCTAssertEqual(before.count, 1, "Restoring a session must never send a message")
             reopened.draft.text = text

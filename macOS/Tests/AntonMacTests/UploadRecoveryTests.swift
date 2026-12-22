@@ -70,7 +70,7 @@ final class UploadRecoveryTests: XCTestCase {
             let reopened = Workspace(vault: vault, transport: host)
             await reopened.restore()
             await reopened.open(chat)
-            XCTAssertFalse(reopened.draft.hasContent)
+            XCTAssertEqual(reopened.draft, Draft(text: "Review this note"), "Text survives a restart, a file must be chosen again")
             let before = await host.requests.filter { $0.url?.path == "/api/upload" }
             XCTAssertEqual(before.count, 1)
             reopened.draft.text = "Review this note"
