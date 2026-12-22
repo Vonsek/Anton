@@ -46,18 +46,20 @@ final class InterruptionTests: XCTestCase {
     private let project = #"{"kind":"fix","team":"p","team_name":"Atlas","member":"w","member_name":"Writer","detail":"Project failure","at":1400}"#
 
     @MainActor
-    func testMainChatShowsItsOwnInterruptionWithoutProjectOrInternalDetails() async throws {
+    func testMainChatShowsWhyItsOwnWorkStoppedWithoutProjectOrRoleNames() async throws {
         let plain = try await render([])
         let repeated = try await render([])
         let unrelated = try await render([project])
         let interrupted = try await render([direct])
-        let changed = direct.replacingOccurrences(of: "Internal", with: "Private")
+        let changed = direct.replacingOccurrences(of: #""team_name":"Internal""#, with: #""team_name":"Private""#)
             .replacingOccurrences(of: "Reviewer", with: "Planner")
+        let other = try await render([direct.replacingOccurrences(of: "Internal failure", with: "The model limit is reached")])
         let combined = try await render([project, changed])
         XCTAssertTrue(plain == repeated, "The idle chat must render a stable frame")
         XCTAssertTrue(plain == unrelated, "A project interruption belongs in that project")
         XCTAssertTrue(plain != interrupted, "The main chat needs a way to retry interrupted work")
-        XCTAssertTrue(interrupted == combined, "Team, role and diagnostic text must stay out of the main chat")
+        XCTAssertTrue(interrupted == combined, "Team and role names must stay out of the main chat")
+        XCTAssertTrue(interrupted != other, "The owner needs the real reason, not a general sentence")
         if let folder = ProcessInfo.processInfo.environment["ANTON_SCREENSHOTS"] {
             let output = URL(fileURLWithPath: folder, isDirectory: true)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
@@ -209,6 +211,32 @@ final class InterruptionTests: XCTestCase {
     }
 
     @MainActor
+    func testAStopClickFromAnotherChatOrAnEarlierTurnStopsNothing() async throws {
+        let host = ProjectWorkHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await host.show(worker: true, started: 1000)
+        await model.pair(link)
+        await model.open(.team("p"))
+        let earlier = model.stopTarget
+        await model.open(.team("q"))
+        await model.stopWork(earlier)
+        await host.show(worker: true, started: 2000)
+        await model.open(.team("p"))
+        await model.stopWork(earlier)
+        let stale = await host.stopped
+        XCTAssertTrue(stale.isEmpty, "the button belonged to a turn that has ended")
+        await model.stopWork(model.stopTarget)
+        let stopped = await host.stopped
+        XCTAssertEqual(stopped, ["p-worker"])
+        model.disconnect()
+        await model.pair(link)
+        await model.open(.team("p"))
+        await model.stopWork(earlier)
+        let final = await host.stopped
+        XCTAssertEqual(final.count, 1)
+    }
+
+    @MainActor
     private func render(_ needs: [String]) async throws -> Data {
         _ = NSApplication.shared
         let model = Workspace(vault: MemoryVault(), transport: InterruptionHost(needs))
@@ -253,7 +281,10 @@ private actor ProjectWorkHost: HostTransport {
     private var leadBusy = false
     private(set) var stopped = [String]()
 
-    func show(worker: Bool, approval: Bool = false, leadBusy: Bool = false) {
+    private var started: Int64?
+
+    func show(worker: Bool, approval: Bool = false, leadBusy: Bool = false, started: Int64? = nil) {
+        self.started = started
         self.working = worker
         self.waiting = approval
         self.leadBusy = leadBusy
@@ -279,8 +310,9 @@ private actor ProjectWorkHost: HostTransport {
             let permissions = selected && waiting ? prompt : ""
             let lead = selected && waiting ? "waiting" : "idle"
             let member = selected && working ? "working" : "idle"
+            let live = started.map { #""live":{"kind":"test","key":"Running tests","started_at":\#($0)},"# } ?? ""
             json = """
-            {"id":"\(team)","launched":true,"perms":[\(permissions)],
+            {"id":"\(team)","launched":true,\(selected ? live : "")"perms":[\(permissions)],
              "members":[{"id":"\(team)-lead","lead":true,"status":"\(lead)","at":1000},
                         {"id":"\(team)-worker","lead":false,"status":"\(member)","at":1100}],
              "messages":[{"id":"question","from":"user","to":"lead","text":"Check the draft","at":55}]}

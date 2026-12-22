@@ -1,0 +1,55 @@
+name: Mac app
+on:
+  workflow_dispatch:
+  push:
+    branches: [test/mac-app]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  app:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check-public.py
+      - run: python3 -m unittest discover -s scripts -p 'test_mac_bundle.py'
+      - run: python3 -m unittest discover -s scripts -p 'test_catalog.py'
+      # Later steps still run after a failure, so one run shows every problem.
+      - run: swift test --package-path ios/JarvisKit
+        if: ${{ !cancelled() }}
+      - run: swift test --package-path macOS
+        if: ${{ !cancelled() }}
+        env:
+          ANTON_SCREENSHOTS: ${{ runner.temp }}/mac-preview
+      - run: bash scripts/build-mac.sh
+        id: build
+        if: ${{ !cancelled() }}
+      - name: Offer the app for download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          name: Anton-Mac-${{ github.run_number }}
+          path: |
+            dist/Anton-macOS-universal.zip
+            dist/Anton-macOS-universal.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+      - name: Start the downloaded app and connect it to a sample host
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 8
+        run: bash scripts/check-mac-app.sh dist/Anton-macOS-universal.zip "$RUNNER_TEMP/mac-preview"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: Anton-Mac-preview-${{ github.run_number }}
+          path: ${{ runner.temp }}/mac-preview/*.png
+          if-no-files-found: warn
+          retention-days: 7

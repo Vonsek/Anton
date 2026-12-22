@@ -81,6 +81,7 @@ struct Conversation: View {
     @State private var files = false
     @State private var fileDestination: Workspace.AttachmentDestination?
     @State private var follow = true
+    @State private var dropping = false
     private var palette: Palette { Palette(dark: scheme == .dark) }
     private var selected: TeamSummary? {
         model.state.teamID(for: model.chat).flatMap { model.state.snapshot?.team($0) }
@@ -96,7 +97,7 @@ struct Conversation: View {
                         .font(.title2).foregroundStyle(palette.copper).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(words("Needs your attention")).font(.headline)
-                        Text(words("The Windows PC could not perform this action."))
+                        Text(verbatim: reason(issue)).textSelection(.enabled)
                             .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 0)
@@ -129,11 +130,12 @@ struct Conversation: View {
                 }
             }
             if let live = words.live(model.chat, in: model.state.current) {
+                let shown = model.stopTarget
                 HStack {
                     Horizon(phase: selected?.phase ?? "Tänker").frame(width: 38, height: 30)
                     LiveLine(model: model, text: live)
                     Spacer()
-                    Button(words("Stop")) { Task { await model.stopWork() } }
+                    Button(words("Stop")) { Task { await model.stopWork(shown) } }
                         .disabled(!model.online || model.working)
                 }.padding(.bottom, 10)
             }
@@ -150,12 +152,20 @@ struct Conversation: View {
         }
         .padding(.horizontal, 34).padding(.bottom, 26).frame(maxWidth: 794)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay { FileCatcher(model: model, over: $dropping).allowsHitTesting(false).accessibilityHidden(true) }
         .onChange(of: model.chat) { _, _ in follow = true; typing = true }
         .fileImporter(isPresented: $files, allowedContentTypes: [.data]) { result in
             guard let destination = fileDestination else { return }
             fileDestination = nil
             model.finishAttachment(result, for: destination)
         }
+    }
+
+    /// The host has already put the failure in words for the owner.
+    private func reason(_ issue: Workspace.Interruption) -> String {
+        let need = model.state.urgentNeeds.first { model.listedInterruption(for: $0) == issue }
+        guard let detail = need?.detail, !detail.isEmpty else { return words("The Windows PC could not perform this action.") }
+        return words.host(detail)
     }
 
     private var history: some View {
@@ -243,8 +253,7 @@ struct Conversation: View {
                                 .help(words("Edit")).accessibilityLabel(words("Edit")).disabled(model.working)
                         }
                         Button {
-                            NSPasteboard.general.clearContents()
-                            if !NSPasteboard.general.setString(content.visibleText, forType: .string) { model.alert = "Copy failed" }
+                            if !MessageBody.copy(content.visibleText) { model.alert = "Copy failed" }
                         } label: { Image(systemName: "doc.on.doc") }
                             .help(words("Copy")).accessibilityLabel(words("Copy"))
                     }
@@ -288,7 +297,7 @@ struct Conversation: View {
             }
         }
         .padding(11).background(palette.raised, in: .rect(cornerRadius: 23))
-        .overlay(RoundedRectangle(cornerRadius: 23).stroke(typing ? palette.copper.opacity(0.7) : palette.line))
+        .overlay(RoundedRectangle(cornerRadius: 23).stroke(typing || dropping ? palette.copper.opacity(0.7) : palette.line, lineWidth: dropping ? 2 : 1))
         .shadow(color: .black.opacity(0.045), radius: 11, y: 4)
     }
 
@@ -307,17 +316,19 @@ struct Conversation: View {
     }
 }
 
-private struct MessageBody: View {
-    let text: String
-    let mine: Bool
+/// The turn that a visible Stop button belongs to. A click that arrives after
+/// the chat or the turn has changed must not stop something else.
+struct StopTarget: Equatable {
+    fileprivate let connection: UUID
+    fileprivate let chat: ChatID
+    fileprivate let started: Int64?
+}
 
-    var body: some View {
-        Group {
-            if !mine, let markdown = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)) {
-                Text(markdown)
-            } else {
-                Text(verbatim: text)
-            }
-        }.font(.system(size: 16)).lineSpacing(5).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+extension Workspace {
+    var stopTarget: StopTarget { StopTarget(connection: connectionID, chat: chat, started: activity?.startedAt) }
+
+    func stopWork(_ shown: StopTarget) async {
+        guard shown == stopTarget else { return }
+        await stopWork()
     }
 }

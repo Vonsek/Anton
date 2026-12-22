@@ -46,6 +46,7 @@ class CatalogTests(unittest.TestCase):
         files = [mac / f"{module}.swift" for module in [
             "AntonMac", "Workspace", "Conversation", "Language", "ProjectPanel", "Threads",
             "ConversationSearchView", "ResourceSettingsView",
+            "Attention", "Background", "FileCatcher", "MessageBody",
         ]]
         files += (root / "ios/App/Sources").glob("*.swift")
         files += [root / "ios/Widget/StatusWidget.swift", root / "ios/Share/ShareController.swift"]

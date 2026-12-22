@@ -8,6 +8,31 @@
   <key>CFBundleIdentifier</key><string>org.antonlocal.mac</string>
   <key>CFBundleShortVersionString</key><string>0.2.0</string>
   <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleLocalizations</key>
+  <array>
+    <string>en</string>
+    <string>sv</string>
+    <string>es</string>
+    <string>fr</string>
+    <string>de</string>
+    <string>pt</string>
+    <string>it</string>
+    <string>nl</string>
+    <string>pl</string>
+    <string>ru</string>
+    <string>uk</string>
+    <string>tr</string>
+    <string>ar</string>
+    <string>hi</string>
+    <string>bn</string>
+    <string>zh-Hans</string>
+    <string>ja</string>
+    <string>ko</string>
+    <string>id</string>
+    <string>vi</string>
+    <string>ur</string>
+  </array>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleIconFile</key><string>Anton</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>

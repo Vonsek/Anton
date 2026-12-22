@@ -3,10 +3,12 @@ import JarvisKit
 
 @main
 struct AntonMac: App {
-    @StateObject private var model = Workspace(vault: MacKeychain(), transport: WindowsHost())
+    @NSApplicationDelegateAdaptor(Background.self) private var background
+    @StateObject private var model = Background.model
     @AppStorage("language") private var language = "en"
-    @Environment(\.scenePhase) private var phase
     private var words: Words { Words(language) }
+
+    init() { Background.prepare() }
 
     var body: some Scene {
         Window("Anton", id: "anton") {
@@ -14,29 +16,47 @@ struct AntonMac: App {
                 .environment(\.words, words)
                 .environment(\.layoutDirection, words.choice.rtl ? .rightToLeft : .leftToRight)
                 .environment(\.locale, Locale(identifier: words.choice.id))
-                .task { await model.restore() }
-                .task(id: phase) {
-                    while !Task.isCancelled {
-                        if phase == .active { await model.refresh() }
-                        let delay = phase == .active ? min(15, 2 + model.state.failures * 2) : 10
-                        do { try await Task.sleep(for: .seconds(delay)) }
-                        catch { return }
-                    }
-                }
         }
         .defaultSize(width: 1120, height: 760)
         .windowStyle(.hiddenTitleBar)
-        .commands {
-            CommandGroup(replacing: .newItem) {
-                Button(words("New thread")) { Task { await model.newThread() } }
-                    .keyboardShortcut("n")
-                    .disabled(!model.supportsThreads || !model.online || model.working)
-                Button(words("Open the main conversation")) { Task { await model.open(.jarvis) } }
-                    .keyboardShortcut("1")
-                    .disabled(!model.paired)
-                Button(words("Refresh")) { Task { await model.refresh() } }
-                    .keyboardShortcut("r")
-                    .disabled(!model.paired)
+        .commands { AntonCommands(model: model, words: words) }
+    }
+}
+
+struct AntonCommands: Commands {
+    @ObservedObject var model: Workspace
+    let words: Words
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some Commands {
+        // The menus exist without a window, so the Dock and a notification can open it.
+        let _ = Background.onShow { openWindow(id: "anton") }
+        CommandGroup(replacing: .newItem) {
+            Button(words("New thread")) { Task { await model.newThread() } }
+                .keyboardShortcut("n")
+                .disabled(!model.supportsThreads || !model.online || model.working)
+            Button(words("Open the main conversation")) { Task { await model.open(.jarvis) } }
+                .keyboardShortcut("1")
+                .disabled(!model.paired)
+            Button(words("Refresh")) { Task { await model.refresh() } }
+                .keyboardShortcut("r")
+                .disabled(!model.paired)
+        }
+    }
+}
+
+struct NotificationSetting: View {
+    @ObservedObject var attention: Attention
+    @Environment(\.words) private var words
+    @AppStorage(Attention.setting) private var on = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(words("Notifications"), isOn: $on)
+                .onChange(of: on, initial: true) { _, on in if on { attention.ask() } }
+            if on && attention.denied {
+                Text(words("Allow notifications for Anton in System Settings")).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -106,6 +126,7 @@ struct Desktop: View {
                     Button(words("Close")) { settings = false }.keyboardShortcut(.cancelAction)
                 }
                 LanguagePicker()
+                NotificationSetting(attention: Background.attention)
                 Divider()
                 Label(model.host, systemImage: "desktopcomputer").textSelection(.enabled)
                 ResourceSettingsView(model: model)
@@ -188,8 +209,20 @@ struct Desktop: View {
             .help(words("New thread") + " (⌘N)").accessibilityLabel(words("New thread"))
         }
         .padding(.horizontal, 12).padding(.top, 20).padding(.bottom, 2)
-        ForEach(model.state.threads) { row in
-            chatButton(row.id, name: words.title(row), detail: row.project ?? "", busy: row.busy, unread: row.unread,
+        ForEach(model.state.threadGroups) { group in
+            if let project = group.project {
+                Label { Text(verbatim: project).lineLimit(1) } icon: { Image(systemName: "folder") }
+                    .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                    .padding(.horizontal, 12).padding(.top, 14).padding(.bottom, 2)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            threadRows(group, attention)
+        }
+    }
+
+    private func threadRows(_ group: ThreadGroup, _ attention: Set<ChatID>) -> some View {
+        ForEach(group.rows) { row in
+            chatButton(row.id, name: words.title(row), busy: row.busy, unread: row.unread,
                        needsAttention: attention.contains(row.id))
                 .help(words.status(row.id, in: model.state.current))
                 .contextMenu {
@@ -201,7 +234,7 @@ struct Desktop: View {
         }
     }
 
-    private func chatButton(_ id: ChatID, name: String, detail: String = "", busy: Bool, unread: Int, needsAttention: Bool) -> some View {
+    private func chatButton(_ id: ChatID, name: String, busy: Bool, unread: Int, needsAttention: Bool) -> some View {
         let active = id == model.chat
         return Button {
             Task { await model.open(id) }
@@ -209,12 +242,7 @@ struct Desktop: View {
             HStack(spacing: 10) {
                 Image(systemName: id == .jarvis || model.state.snapshot?.team(id.teamID ?? "")?.isThread == true ? "bubble.left" : "folder")
                     .frame(width: 17).foregroundStyle(active ? palette.copper : Color.secondary)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: name).font(.body.weight(active ? .semibold : .regular)).lineLimit(1)
-                    if !detail.isEmpty {
-                        Text(verbatim: detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }
+                Text(verbatim: name).font(.body.weight(active ? .semibold : .regular)).lineLimit(1)
                 Spacer(minLength: 0)
                 if unread > 0 { Text("\(unread)").font(.caption.monospacedDigit()).foregroundStyle(palette.copper) }
                 if needsAttention {
@@ -224,7 +252,7 @@ struct Desktop: View {
                     Circle().fill(palette.mint).frame(width: 6, height: 6).accessibilityLabel(words("Working"))
                 }
             }
-            .padding(.horizontal, 12).frame(height: detail.isEmpty ? 39 : 48).contentShape(Rectangle())
+            .padding(.horizontal, 12).frame(height: 39).contentShape(Rectangle())
             .background(active ? palette.copper.opacity(0.13) : Color.clear, in: .rect(cornerRadius: 10))
         }
         .buttonStyle(.plain)
@@ -258,6 +286,12 @@ struct Desktop: View {
         }.padding(.horizontal, 24).frame(height: 55)
     }
 
+    /// Why Windows does not answer, when the reason says more than the status.
+    private var offlineReason: String? {
+        guard case .offline(let reason) = model.state.connection, reason != "Offline" else { return nil }
+        return reason
+    }
+
     @ViewBuilder private var problem: some View {
         if let message = model.alert {
             HStack(spacing: 12) {
@@ -266,6 +300,11 @@ struct Desktop: View {
                 Button { model.alert = nil } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain).accessibilityLabel(words("Close"))
             }.padding(12).background(palette.copper.opacity(0.09), in: .rect(cornerRadius: 12))
+                .padding(.horizontal, 22)
+        } else if let offlineReason {
+            Label(words(offlineReason), systemImage: "wifi.exclamationmark")
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(12).background(palette.copper.opacity(0.09), in: .rect(cornerRadius: 12))
                 .padding(.horizontal, 22)
         }
     }
