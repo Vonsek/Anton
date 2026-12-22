@@ -2,13 +2,13 @@
 
 A personal AI assistant with one conversation across your devices. Give Anton a goal, let him coordinate project teams and check which milestones have actually been tested.
 
-**Windows is the home base.** It runs the agents and holds your conversations, project boards, memory and provider settings. The Mac app and the iPhone web interface connect to that same instance over your private network. Keep the Windows computer awake and connected while using another device.
+**Windows is the home base.** It runs the agents and holds your conversations, project boards, memory and provider settings. The Mac and iPhone apps connect to that same instance over your private network. Keep the Windows computer awake and connected while using another device.
 
 | Device | How to use Anton |
 | --- | --- |
 | Windows x64 | Run the desktop app. Set up your providers and connect your other devices here. |
 | Mac | The native macOS companion is in development. You can already use the private web interface in Safari. |
-| iPhone | Open the private link in Safari. Use **Share → Add to Home Screen** for quick access. |
+| iPhone | The native app is in development and needs iOS 17 or later. See the [iPhone guide](ios/README.md). |
 
 [Downloads](https://github.com/Vonsek/Anton/releases) · [Feature guide](docs/feature-map.md) · [Contributing](CONTRIBUTING.md)
 

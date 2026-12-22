@@ -5,7 +5,7 @@ Write public documentation, code comments, commit messages, issue descriptions, 
 ## Development
 
 - Use a topic branch and one logical change per commit. Include a regression test that fails before the fix.
-- Target Windows as the host and macOS as the desktop companion. iPhone uses the web app served by Windows.
+- Target Windows as the host and macOS and iPhone as native companions.
 - Keep project identifiers, API fields, saved data and compatibility file names stable. Do not translate user messages, file names or model identifiers.
 - Use synthetic profiles and sample projects. Never include a real pairing URL, credentials, database, log, private screenshot or provider configuration.
 - Describe which checks you ran, which devices you actually tried and what remains untested.
