@@ -55,8 +55,15 @@ texts() {
 tell application "System Events" to tell process "Anton"
   set found to ""
   repeat with part in (entire contents of window 1)
+    -- Not every element has each of these.
     try
-      set found to found & (role of part) & " " & (name of part as text) & " " & (description of part as text) & " " & (value of part as text) & linefeed
+      set found to found & (value of part as text) & linefeed
+    end try
+    try
+      set found to found & (name of part as text) & linefeed
+    end try
+    try
+      set found to found & (description of part as text) & linefeed
     end try
   end repeat
   return found
@@ -65,11 +72,12 @@ SCRIPT
 }
 expect_text() {
   for _ in $(seq 10); do
-    texts > "$work/texts" || true
+    texts > "$work/texts" 2>&1 || true
     grep -qF "$1" "$work/texts" && return 0
     sleep 1
   done
-  echo "Not on screen: $1"
+  echo "Not on screen: $1. Found:"
+  sort -u "$work/texts"
   return 1
 }
 
@@ -103,7 +111,6 @@ sudo security authorizationdb write com.apple.trust-settings.admin allow
 sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$work/host/localhost.crt"
 pbcopy < "$work/host/link"
 osascript -e 'tell application id "org.antonlocal.mac" to activate' -e 'delay 1' \
-  -e 'tell application "System Events" to keystroke tab' -e 'delay 1' \
   -e 'tell application "System Events" to keystroke "v" using command down' -e 'delay 1' \
   -e 'tell application "System Events" to key code 36'
 expect_text "I started a thread for the tide tables."
