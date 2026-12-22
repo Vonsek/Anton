@@ -17,10 +17,13 @@ jobs:
       - run: python3 -m unittest discover -s scripts -p 'test_mac_bundle.py'
       - run: python3 -m unittest discover -s ios/scripts
       - run: swift test --package-path ios/JarvisKit
+      # Later steps still run after a failure, so one run shows every problem.
       - run: swift test --package-path macOS
+        if: ${{ !cancelled() }}
         env:
           ANTON_SCREENSHOTS: ${{ runner.temp }}/mac-preview
       - name: Compile the iPhone app for the Simulator without signing
+        if: ${{ !cancelled() }}
         working-directory: ios
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -31,8 +34,10 @@ jobs:
           xcodebuild build -project Jarvis.xcodeproj -scheme Jarvis -configuration Debug \
             -sdk iphonesimulator -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO
       - run: bash scripts/build-mac.sh
+        if: ${{ !cancelled() }}
       # The owner signs this package with a free Apple account when installing it.
       - name: Build and check the unsigned iPhone package
+        if: ${{ !cancelled() }}
         working-directory: ios
         run: |
           version="$(tr -d '[:space:]' < VERSION)"
@@ -64,6 +69,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
         with:
           name: macos-preview-${{ github.run_number }}
           path: ${{ runner.temp }}/mac-preview/*.png
