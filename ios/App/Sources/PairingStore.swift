@@ -71,6 +71,12 @@ struct PhoneVault: LinkVault {
     private static let recoveryKey = "delivery.unconfirmed.v1"
     var recoveryData: Data? { UserDefaults.standard.data(forKey: Self.recoveryKey) }
     func saveRecovery(_ data: Data?) { UserDefaults.standard.set(data, forKey: Self.recoveryKey) }
+    // Unsent text survives an update or a renewed signature, but not a disconnect.
+    private static let draftKey = "drafts.v1"
+    var draftTexts: [String: String] { UserDefaults.standard.dictionary(forKey: Self.draftKey) as? [String: String] ?? [:] }
+    func saveDrafts(_ texts: [String: String]) {
+        UserDefaults.standard.set(texts.isEmpty ? nil : texts, forKey: Self.draftKey)
+    }
     func read() throws -> Pairing? { PairingStore.load() }
     func save(_ link: Pairing) throws { try PairingStore.save(link) }
     func clear() throws { PairingStore.clear() }

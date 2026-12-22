@@ -7,7 +7,7 @@ import WidgetKit
 @MainActor @Observable
 final class StatusPublisher {
     private static let key = "publicStatusEnabled"
-    private(set) var enabled = UserDefaults.standard.bool(forKey: key)
+    private(set) var enabled = Extras.widget && UserDefaults.standard.bool(forKey: key)
     private(set) var error: String?
     private var last: PublicStatus?
 

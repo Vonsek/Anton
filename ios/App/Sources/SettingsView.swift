@@ -39,19 +39,28 @@ struct SettingsView: View {
                         get: { model.speaker.enabled }, set: { model.speaker.setEnabled($0) }
                     ))
                 }
-                Section {
-                    Toggle(words("Widget and Live Activity"), isOn: Binding(
-                        get: { model.publicStatus.enabled },
-                        set: { enabled in
-                            model.publicStatus.setEnabled(enabled)
-                            if enabled { Task { await desk.refresh() } }
-                        }
-                    ))
-                    if let error = model.publicStatus.error {
-                        Text(words(error)).font(.caption).foregroundStyle(.secondary)
+                if !Extras.widget || !Extras.sharing {
+                    Section {
+                        if !Extras.widget { Text(words("The widget is not included in this installation.")) }
+                        if !Extras.sharing { Text(words("Sharing from other apps is not included in this installation.")) }
                     }
-                } footer: {
-                    Text(words("Shows how many agents are working and how much needs you, also on the lock screen."))
+                    .foregroundStyle(.secondary)
+                }
+                if Extras.widget {
+                    Section {
+                        Toggle(words("Widget and Live Activity"), isOn: Binding(
+                            get: { model.publicStatus.enabled },
+                            set: { enabled in
+                                model.publicStatus.setEnabled(enabled)
+                                if enabled { Task { await desk.refresh() } }
+                            }
+                        ))
+                        if let error = model.publicStatus.error {
+                            Text(words(error)).font(.caption).foregroundStyle(.secondary)
+                        }
+                    } footer: {
+                        Text(words("Shows how many agents are working and how much needs you, also on the lock screen."))
+                    }
                 }
                 if desk.resourceControls != nil || desk.resourceIssue != nil {
                     Section { ResourceSettingsView(model: desk) }

@@ -11,8 +11,14 @@ struct SharedDraft: Identifiable, Sendable {
         let text: String
     }
 
+    private static var container: URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.org.antonlocal.inbox")
+    }
+
+    static var available: Bool { container != nil }
+
     private static func root() throws -> URL {
-        guard let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.org.antonlocal.inbox") else {
+        guard let group = container else {
             throw CocoaError(.fileNoSuchFile)
         }
         var inbox = group.appendingPathComponent("Inbox", isDirectory: true)

@@ -59,7 +59,7 @@ class CatalogTests(unittest.TestCase):
         # Names, fonts, bundle keys and phases that the host sends in Swedish.
         needed -= {
             "English", "Anton", "Windows · ", "Discord", "A", "Saknas", "Manrope-Medium", "InstrumentSerif-Italic",
-            "CFBundleShortVersionString", "CFBundleVersion", "Lyssnar", "Analyserar", "Söker", "Tänker",
+            "CFBundleShortVersionString", "CFBundleVersion", "AntonShare", "AntonStatus", "Lyssnar", "Analyserar", "Söker", "Tänker",
             "Arbetar", "Kontrollerar", "Väntar på dig", "Fel", "Redo",
         }
         self.assertGreater(len(needed), 45)
