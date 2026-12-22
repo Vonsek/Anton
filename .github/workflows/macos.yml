@@ -35,6 +35,7 @@ jobs:
             -sdk iphonesimulator -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO
       - name: Use the iPhone app in the Simulator with a sample host
         if: ${{ !cancelled() }}
+        timeout-minutes: 16
         working-directory: ios
         env:
           TEST_RUNNER_SCREENSHOTS: ${{ runner.temp }}/phone-preview
@@ -50,6 +51,9 @@ jobs:
           print(next(d["udid"] for r, d in found if tuple(map(int, r.split("iOS-")[1].split("-"))) == newest))')"
           xcrun simctl bootstatus "$phone" -b
           xcrun simctl keychain "$phone" add-root-cert build/sample-host/localhost.crt
+          # The first start in a new Simulator is slow, so it is not part of the test.
+          xcrun simctl install "$phone" build/DerivedData/Build/Products/Debug-iphonesimulator/Jarvis.app
+          xcrun simctl launch "$phone" org.antonlocal.app
           TEST_RUNNER_SAMPLE_LINK="$(cat build/sample-host/link)" xcodebuild test -project Jarvis.xcodeproj -scheme Jarvis \
             -destination "id=$phone" -derivedDataPath build/DerivedData \
             -retry-tests-on-failure -test-iterations 2 CODE_SIGN_IDENTITY=-

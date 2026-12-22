@@ -4,7 +4,8 @@ import XCTest
 /// live line, a message and a decision. Every step leaves a screenshot.
 @MainActor
 final class PhoneFlowTests: XCTestCase {
-    private var app: XCUIApplication { XCUIApplication() }
+    // By its ID the Simulator starts the app itself. Xcode's launcher can hang on a slow machine.
+    private var app: XCUIApplication { XCUIApplication(bundleIdentifier: "org.antonlocal.app") }
 
     func testPairingThreadsMessagesAndDecisions() throws {
         guard let link = ProcessInfo.processInfo.environment["SAMPLE_LINK"] else { throw XCTSkip("No sample host") }
