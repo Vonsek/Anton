@@ -2,15 +2,16 @@ import XCTest
 
 /// The installed app against the recorded host: pairing, threads by project, the
 /// live line, a message and a decision. Every step leaves a screenshot.
+@MainActor
 final class PhoneFlowTests: XCTestCase {
-    private let app = XCUIApplication()
-
-    override func setUp() { continueAfterFailure = false }
+    private var app: XCUIApplication { XCUIApplication() }
 
     func testPairingThreadsMessagesAndDecisions() throws {
         guard let link = ProcessInfo.processInfo.environment["SAMPLE_LINK"] else { throw XCTSkip("No sample host") }
-        app.launchArguments = ["-language", "en"]
-        app.launch()
+        continueAfterFailure = false
+        let start = app
+        start.launchArguments = ["-language", "en"]
+        start.launch()
         let field = app.secureTextFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 30))
         shot("1-pairing")
