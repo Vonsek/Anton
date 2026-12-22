@@ -13,14 +13,15 @@ public enum ChatID: Hashable, Sendable {
 
 /// A single pending navigation survives a cold start or the pairing screen.
 public struct AssistantShortcut: Sendable {
-    public private(set) var pending = false
+    private var target: ChatID?
+    public var pending: Bool { target != nil }
     public init() {}
-    public mutating func request() { pending = true }
+    public mutating func request(_ chat: ChatID = .jarvis) { target = chat }
 
     public mutating func consume(into path: inout [ChatID]) -> Bool {
-        guard pending else { return false }
-        pending = false
-        path = [.jarvis]
+        guard let target else { return false }
+        self.target = nil
+        path = [target]
         return true
     }
 }
@@ -109,6 +110,15 @@ public struct API: Sendable {
         post(paused ? "api/pause-heavy" : "api/resume-heavy", [String: String]())
     }
 
+    /// The host only accepts a folder it already lists as a project.
+    public func newThread(project: String? = nil) -> URLRequest {
+        post("api/new-thread", project.map { ["project": $0] } ?? [String: String]())
+    }
+
+    public func archiveThread(_ id: String) -> URLRequest {
+        post("api/archive-thread", TeamBody(team: id))
+    }
+
     public func start(team: String) -> URLRequest {
         post("api/start", TeamBody(team: team))
     }
@@ -165,7 +175,7 @@ public struct API: Sendable {
     }
 }
 
-/// What went wrong, in words the owner understands.
+/// What went wrong. `message` is a key in the shared language catalog.
 public enum JarvisError: Error, Equatable, Sendable {
     /// 401: the key is wrong or was renewed on the PC.
     case unauthorized
@@ -180,11 +190,9 @@ public enum JarvisError: Error, Equatable, Sendable {
 
     public var message: String {
         switch self {
-        case .unauthorized: return "Nyckeln stämmer inte längre. Koppla telefonen igen med QR-koden på datorn."
-        case .switchedOff(let text): return text.isEmpty ? "Mobilappen är avstängd i Anton på datorn." : text
-        case .server(let text): return text
-        case .badStatus(let code): return "Datorn svarade med fel \(code)."
-        case .decoding: return "Datorn svarade med något appen inte förstår. Uppdatera Anton på datorn."
+        case .unauthorized, .switchedOff: return "The connection was refused. Check your settings on Windows."
+        case .server, .badStatus: return "The Windows PC could not perform this action."
+        case .decoding: return "The server returned an unexpected response."
         case .offline(let text): return text
         }
     }
@@ -197,21 +205,19 @@ public enum JarvisError: Error, Equatable, Sendable {
         if error is DecodingError { return .decoding }
         if let u = error as? URLError {
             switch u.code {
-            case .timedOut: return .offline("Datorn svarar inte. Är den vaken och är Anton igång?")
+            case .timedOut, .cannotConnectToHost:
+                return .offline("The computer is not answering. Check that it is awake and Anton is running.")
             case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
-                return .offline("Telefonen är inte uppkopplad.")
+                return .offline("This device is offline.")
             case .cannotFindHost, .dnsLookupFailed:
-                return .offline("Hittar inte datorn. Är Tailscale igång i telefonen?")
-            case .cannotConnectToHost:
-                return .offline("Når inte Anton på datorn. Är Anton igång?")
+                return .offline("Cannot find the computer. Check that Tailscale is on.")
             case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
                  .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot, .appTransportSecurityRequiresSecureConnection:
-                return .offline("Säker anslutning misslyckades. Använd https-adressen från Tailscale.")
-            case .cancelled: return .offline("Avbrutet.")
-            default: return .offline("Når inte datorn.")
+                return .offline("The secure connection failed. Use the Tailscale HTTPS link.")
+            default: return .offline("Offline")
             }
         }
-        return .offline("Når inte datorn.")
+        return .offline("Offline")
     }
 }
 

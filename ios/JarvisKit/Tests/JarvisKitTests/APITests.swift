@@ -142,7 +142,7 @@ final class ResponseTests: XCTestCase {
         let off = "Mobilappen är avstängd i Jarvis (Inställningar › Kopplingar)."
         XCTAssertThrowsError(try Response.check(status: 403, body: Data(off.utf8))) {
             XCTAssertEqual($0 as? JarvisError, .switchedOff(off))
-            XCTAssertEqual(($0 as? JarvisError)?.message, off)
+            XCTAssertEqual(($0 as? JarvisError)?.message, "The connection was refused. Check your settings on Windows.")
         }
         XCTAssertThrowsError(try Response.check(status: 400, body: Fixture.data("action-error"))) {
             XCTAssertEqual($0 as? JarvisError, .server("Skriv något först"))
@@ -160,12 +160,12 @@ final class ResponseTests: XCTestCase {
     }
 
     func testPairingPointsAtTheCurrentDesktopApp() {
-        XCTAssertEqual(PairingError.badKey.message, "Nyckeln ser inte rätt ut. Kopiera den igen från Anton på datorn.")
+        XCTAssertEqual(PairingError.badKey.message, "This link is invalid. Copy a new link from Windows.")
     }
 
     func testNetworkErrorsAreExplained() {
-        XCTAssertEqual(JarvisError.wrap(URLError(.timedOut)), .offline("Datorn svarar inte. Är den vaken och är Anton igång?"))
-        XCTAssertEqual(JarvisError.wrap(URLError(.cannotFindHost)), .offline("Hittar inte datorn. Är Tailscale igång i telefonen?"))
+        XCTAssertEqual(JarvisError.wrap(URLError(.timedOut)), .offline("The computer is not answering. Check that it is awake and Anton is running."))
+        XCTAssertEqual(JarvisError.wrap(URLError(.cannotFindHost)), .offline("Cannot find the computer. Check that Tailscale is on."))
         XCTAssertEqual(JarvisError.wrap(JarvisError.unauthorized), .unauthorized)
         if case .offline = JarvisError.wrap(NSError(domain: "x", code: 1)) {} else { XCTFail("unknown errors count as offline") }
     }

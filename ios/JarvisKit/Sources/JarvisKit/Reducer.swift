@@ -44,6 +44,7 @@ public struct AppState: Equatable, Sendable {
     public init() {}
 
     public var rows: [ChatRow] { snapshot.map(Present.chatRows) ?? [] }
+    public var threads: [ChatRow] { snapshot.map(Present.threads) ?? [] }
     public var urgentNeeds: [Need] { snapshot.map(Present.urgentNeeds) ?? [] }
 
     public func lines(for chat: ChatID) -> [ThreadLine] {

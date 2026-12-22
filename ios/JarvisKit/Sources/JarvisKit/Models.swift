@@ -2,6 +2,10 @@ import Foundation
 
 /// The sender name the desktop uses for the owner.
 public let ownerName = "user"
+/// A brief from the main chat, shown at the top of the thread it started.
+public let briefSender = "@anton"
+/// The host's placeholder until the first message names a thread.
+public let untitledThread = "Ny tråd"
 
 /// Decoding is lenient on purpose: a field the desktop adds, drops or sends as null must not
 /// break the whole screen, so every field falls back to a sensible default.
@@ -149,9 +153,20 @@ public struct TeamSummary: Decodable, Equatable, Identifiable, Sendable {
     public var last: ChatLine?
     /// The lead is in the middle of a turn: show that it is thinking.
     public var leadBusy: Bool
+    /// A quick reply is being written beside the lead's turn.
+    public var quickAnswering: Bool
+    /// One of several conversations with Anton. Older hosts omit the field.
+    public var thread: Bool?
+    /// The folder name of a thread that works in a project.
+    public var project: String?
+
+    public var isThread: Bool { thread == true }
+    public var isThinking: Bool { leadBusy || quickAnswering }
+    public var isUntitledThread: Bool { isThread && name == untitledThread }
 
     enum CodingKeys: String, CodingKey {
         case id, name, launched, status, headline, working, members, unread, jarvis, activity, phase, last, leadBusy
+        case quickAnswering, thread, project
     }
 
     public init(from decoder: Decoder) throws {
@@ -169,6 +184,9 @@ public struct TeamSummary: Decodable, Equatable, Identifiable, Sendable {
         phase = c.value(.phase, nil as String?)
         last = c.value(.last, nil as ChatLine?)
         leadBusy = c.value(.leadBusy, false)
+        quickAnswering = c.value(.quickAnswering, false)
+        thread = c.value(.thread, nil as Bool?)
+        project = c.value(.project, nil as String?)
     }
 }
 
@@ -239,6 +257,9 @@ public struct JarvisState: Decodable, Equatable, Sendable {
     public var jarvisSummary: TeamSummary? { teams.first(where: { $0.isJarvis }) }
 
     public func team(_ id: String) -> TeamSummary? { teams.first(where: { $0.id == id }) }
+
+    /// A host without parallel threads never sends the field, not even as false.
+    public var supportsThreads: Bool { teams.contains { $0.thread != nil } }
 }
 
 public struct MemberInfo: Decodable, Equatable, Identifiable, Sendable {
