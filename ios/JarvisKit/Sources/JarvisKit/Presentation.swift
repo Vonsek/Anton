@@ -29,6 +29,23 @@ public struct ThreadLine: Identifiable, Equatable, Sendable {
     public var messageID: String? = nil
 }
 
+extension TeamSummary {
+    /// The host's summary also counts a member that waits for approval. The
+    /// members show who really works, and those are the ones Stop can interrupt.
+    func following(_ detail: TeamDetail) -> TeamSummary {
+        guard !detail.members.isEmpty else { return self }
+        let active = detail.members.filter { $0.status == "working" }
+        let lead = active.first { $0.isLead || isThread }
+        var team = self
+        team.working = active.count
+        team.members = detail.members.count
+        team.leadBusy = lead != nil
+        team.quickAnswering = quickAnswering && !active.isEmpty
+        team.activity = ([lead].compactMap { $0 } + active).lazy.compactMap { Present.nonEmpty($0.activity) }.first
+        return team
+    }
+}
+
 public enum Present {
     /// Anton first, then the host's other conversations. The screens translate the rest.
     public static func chatRows(_ s: JarvisState) -> [ChatRow] {

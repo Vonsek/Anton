@@ -128,7 +128,7 @@ struct Conversation: View {
                     }.controlSize(.regular).padding(.bottom, 8)
                 }
             }
-            if let live = words.live(model.chat, in: model.state.snapshot) {
+            if let live = words.live(model.chat, in: model.state.current) {
                 HStack {
                     Horizon(phase: selected?.phase ?? "Tänker").frame(width: 38, height: 30)
                     Text(verbatim: live).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)

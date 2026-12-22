@@ -43,8 +43,16 @@ public struct AppState: Equatable, Sendable {
 
     public init() {}
 
-    public var rows: [ChatRow] { snapshot.map(Present.chatRows) ?? [] }
-    public var threads: [ChatRow] { snapshot.map(Present.threads) ?? [] }
+    /// The snapshot, with the open conversation's activity taken from its members.
+    public var current: JarvisState? {
+        guard var state = snapshot, let detail,
+              let index = state.teams.firstIndex(where: { $0.id == detail.id }) else { return snapshot }
+        state.teams[index] = state.teams[index].following(detail)
+        return state
+    }
+
+    public var rows: [ChatRow] { current.map(Present.chatRows) ?? [] }
+    public var threads: [ChatRow] { current.map(Present.threads) ?? [] }
     public var urgentNeeds: [Need] { snapshot.map(Present.urgentNeeds) ?? [] }
 
     public func lines(for chat: ChatID) -> [ThreadLine] {

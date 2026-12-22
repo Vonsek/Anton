@@ -217,6 +217,41 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(Words("en").status(.team("p"), in: model.state.snapshot), "Ready")
     }
 
+    func testOnlyWorkingMembersMakeAnOpenConversationLive() throws {
+        func state(thread: Bool = false, lead: String, worker: String?) throws -> AppState {
+            let extra = worker.map { #",{"id":"w","status":"\#($0)","activity":"Runs the tests"}"# } ?? ""
+            let host = #"{"jarvis_team":"home","teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"status":"waiting","lead_busy":true,"working":2,"members":2,"thread":\#(thread),"activity":"Waits"}]}"#
+            let team = #"{"id":"p","launched":true,"members":[{"id":"l","lead":\#(!thread),"status":"\#(lead)","activity":"Reads a file"}\#(extra)]}"#
+            var state = AppState()
+            state.snapshot = try Response.decode(JarvisState.self, status: 200, body: Data(host.utf8))
+            state.detail = try Response.decode(TeamDetail.self, status: 200, body: Data(team.utf8))
+            return state
+        }
+        let words = Words("en"), chat = ChatID.team("p")
+
+        var waiting = try state(lead: "waiting", worker: "idle")
+        XCTAssertNil(words.live(chat, in: waiting.current))
+        XCTAssertEqual(words.status(chat, in: waiting.current), "Waiting")
+        XCTAssertEqual(waiting.rows.last?.busy, false)
+        XCTAssertEqual(words.preview(try XCTUnwrap(waiting.rows.last)), "Ready")
+        waiting.detail = nil
+        XCTAssertEqual(words.live(chat, in: waiting.current), "Lead is thinking… · Waits", "without members the summary stays")
+        XCTAssertEqual(waiting.rows.last?.busy, true)
+
+        let worker = try state(lead: "waiting", worker: "working")
+        XCTAssertEqual(words.live(chat, in: worker.current), "Working · 1/2 · Runs the tests")
+        XCTAssertEqual(worker.rows.last?.busy, false)
+        let lead = try state(lead: "working", worker: "working")
+        XCTAssertEqual(words.live(chat, in: lead.current), "Lead is thinking… · Reads a file")
+
+        let quiet = try state(thread: true, lead: "waiting", worker: nil)
+        XCTAssertNil(words.live(chat, in: quiet.current))
+        XCTAssertEqual(quiet.threads.first?.busy, false)
+        let thread = try state(thread: true, lead: "working", worker: nil)
+        XCTAssertEqual(words.live(chat, in: thread.current), "Anton is thinking… · Reads a file")
+        XCTAssertEqual(thread.threads.first?.busy, true)
+    }
+
     func testDeviceLanguagePicksTheClosestCatalogLanguage() {
         XCTAssertEqual(Words.closest(to: ["sv-SE", "en-US"]), "sv")
         XCTAssertEqual(Words.closest(to: ["zh-Hant-TW"]), "zh-Hans")

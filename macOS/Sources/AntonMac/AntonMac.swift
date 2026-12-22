@@ -191,7 +191,7 @@ struct Desktop: View {
         ForEach(model.state.threads) { row in
             chatButton(row.id, name: words.title(row), detail: row.project ?? "", busy: row.busy, unread: row.unread,
                        needsAttention: attention.contains(row.id))
-                .help(words.status(row.id, in: model.state.snapshot))
+                .help(words.status(row.id, in: model.state.current))
                 .contextMenu {
                     if let id = row.id.teamID {
                         Button(words("Archive")) { Task { await model.archiveThread(id) } }

@@ -12,7 +12,7 @@ struct ChatView: View {
     @State private var atBottom = true
     @State private var showingGoal = false
 
-    private var snapshot: JarvisState? { desk.state.snapshot }
+    private var snapshot: JarvisState? { desk.state.current }
 
     var body: some View {
         Group {
