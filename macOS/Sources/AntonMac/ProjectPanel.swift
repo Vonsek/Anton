@@ -9,7 +9,7 @@ struct PermissionView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(words("Waiting for approval"), systemImage: "hand.raised").font(.headline)
-            Text(verbatim: words.host(request.permission.tool)).fontWeight(.medium)
+            Text(verbatim: words.tool(request.permission.tool)).fontWeight(.medium)
             Text(verbatim: Permission.visible(request.permission.detail))
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if let full = request.permission.full { RequestText(text: Permission.visible(full)).id(request.id) }

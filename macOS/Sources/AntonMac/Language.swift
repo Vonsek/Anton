@@ -73,6 +73,12 @@ struct Words {
         return row?[index] ?? text
     }
 
+    /// The tool of a request, as a heading.
+    func tool(_ name: String) -> String {
+        let shown = host(name)
+        return shown.prefix(1).uppercased() + shown.dropFirst()
+    }
+
     func knows(_ key: String) -> Bool { catalog.messages[key] != nil }
 
     func status(_ value: String?) -> String {

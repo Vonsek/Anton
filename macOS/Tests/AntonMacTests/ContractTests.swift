@@ -60,7 +60,7 @@ final class ContractTests: XCTestCase {
 
         await model.open(.team("4d5e6f708192"))
         XCTAssertEqual(model.approval?.permission.tool, "terminalen")
-        XCTAssertEqual(Words("en").host(model.approval?.permission.tool ?? ""), "the terminal")
+        XCTAssertEqual(Words("en").tool(model.approval?.permission.tool ?? ""), "The terminal")
         let languages = await host.languages
         XCTAssertEqual(languages, [UserDefaults.standard.string(forKey: "language") ?? "en"])
     }

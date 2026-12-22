@@ -52,7 +52,7 @@ struct Composer: View {
                     Image(systemName: draft.editing == nil ? "arrow.up" : "checkmark")
                         .font(.body.weight(.semibold))
                         .frame(width: buttonSize, height: buttonSize)
-                        .background(ChatPalette.action.opacity(canSend ? 1 : 0.8), in: Circle())
+                        .background(ChatPalette.action.opacity(canSend ? 1 : 0.45), in: Circle())
                         .foregroundStyle(ChatPalette.onAction)
                 }
                 .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: canSend)

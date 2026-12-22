@@ -14,7 +14,7 @@ struct NeedCard: View {
         VStack(alignment: .leading, spacing: 8) {
             if let request = desk.listedApproval(for: need) {
                 source(member: request.permission.member)
-                Text(verbatim: words.host(request.permission.tool)).font(.headline)
+                Text(verbatim: words.tool(request.permission.tool)).font(.headline)
                 if !request.permission.detail.isEmpty {
                     Text(verbatim: Permission.visible(request.permission.detail))
                         .font(.callout.monospaced())
@@ -29,17 +29,17 @@ struct NeedCard: View {
                         Task { await desk.decideListed(request, allow: false) }
                     } label: { Text(words("Deny")).frame(maxWidth: .infinity) }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel(words("Deny") + ", " + words.host(request.permission.tool))
+                    .accessibilityLabel(words("Deny") + ", " + words.tool(request.permission.tool))
                     if request.permission.needsOpening {
                         Button { open(chat) } label: { Text(words("Show the whole request")).frame(maxWidth: .infinity) }
                             .buttonStyle(.borderedProminent)
-                            .accessibilityLabel(words("Show the whole request") + ", " + words.host(request.permission.tool))
+                            .accessibilityLabel(words("Show the whole request") + ", " + words.tool(request.permission.tool))
                     } else {
                         Button {
                             Task { await desk.decideListed(request, allow: true) }
                         } label: { Text(words("Allow")).frame(maxWidth: .infinity) }
                         .buttonStyle(.borderedProminent)
-                        .accessibilityLabel(words("Allow") + ", " + words.host(request.permission.tool))
+                        .accessibilityLabel(words("Allow") + ", " + words.tool(request.permission.tool))
                     }
                 }
                 .controlSize(.large)

@@ -13,11 +13,13 @@ final class PhoneFlowTests: XCTestCase {
         start.launchArguments = ["-language", "en"]
         start.launch()
         let field = app.secureTextFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 30))
-        shot("1-pairing")
-        reveal(field)
-        field.tap()
-        field.typeText(link + "\n")
+        // A second attempt starts with the pairing from the first one.
+        if field.waitForExistence(timeout: 30) {
+            shot("1-pairing")
+            reveal(field)
+            field.tap()
+            field.typeText(link + "\n")
+        }
 
         let request = button("Show the whole request")
         XCTAssertTrue(request.waitForExistence(timeout: 30), "the paired app shows what waits for an answer")
@@ -44,7 +46,7 @@ final class PhoneFlowTests: XCTestCase {
         shot("6-sent")
 
         app.navigationBars.buttons.firstMatch.tap()
-        for _ in 0..<8 where !request.isHittable { app.swipeDown() }
+        reveal(request, up: false)
         request.tap()
         let allow = app.buttons["Allow"]
         XCTAssertTrue(allow.waitForExistence(timeout: 15))
@@ -64,8 +66,13 @@ final class PhoneFlowTests: XCTestCase {
         app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch
     }
 
-    private func reveal(_ element: XCUIElement) {
-        for _ in 0..<8 where !element.isHittable { app.swipeUp() }
+    /// A row behind the composer or the title bar counts as hittable, so compare its place too.
+    private func reveal(_ element: XCUIElement, up: Bool = true) {
+        let height = app.frame.height
+        for _ in 0..<12 {
+            if element.exists, element.isHittable, (height * 0.13...height * 0.72).contains(element.frame.midY) { return }
+            up ? app.swipeUp(velocity: .slow) : app.swipeDown(velocity: .slow)
+        }
     }
 
     private func shot(_ name: String) {

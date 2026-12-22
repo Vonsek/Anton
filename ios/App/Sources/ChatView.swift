@@ -31,6 +31,7 @@ struct ChatView: View {
             .background(ChatPalette.paper)
         }
         .navigationBarTitleDisplayMode(.inline)
+        .solidBar()
         .toolbar { header }
         .sheet(isPresented: $showingGoal) {
             NavigationStack {

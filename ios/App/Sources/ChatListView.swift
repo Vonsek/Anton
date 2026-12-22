@@ -29,7 +29,9 @@ struct ChatListView: View {
             content
                 .navigationTitle("Anton")
                 .navigationBarTitleDisplayMode(.inline)
-                .searchable(text: $query, prompt: Text(words("Search conversations")))
+                .solidBar()
+                // At the bottom it would sit on top of the composer.
+                .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: Text(words("Search conversations")))
                 .task(id: query) { await desk.searchConversations(query) }
                 .toolbar {
                     if !drafts.isEmpty {
@@ -168,7 +170,8 @@ struct ChatListView: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             Composer(chat: .jarvis) { path = [.jarvis] }
         }
-        .listStyle(.plain)
+        // Plain lists pin their headings on top of the rows, where they cannot be read.
+        .listStyle(.grouped)
         .scrollContentBackground(.hidden)
         .background(ChatPalette.paper)
         .refreshable { await desk.refresh() }
@@ -207,7 +210,7 @@ struct ChatListView: View {
         Text(words(key))
             .font(.custom("Manrope-Medium", size: 19, relativeTo: .title3)).bold()
             .textCase(nil)
-            .foregroundStyle(.primary)
+            .foregroundStyle(Color.primary)
     }
 
     private func link(_ row: ChatRow) -> some View {
@@ -221,7 +224,7 @@ struct ChatListView: View {
                 Button {
                     Task { await model.toggleRecording(for: .jarvis) }
                 } label: {
-                    Horizon().frame(maxHeight: 295).contentShape(Rectangle())
+                    Horizon().frame(maxHeight: 210).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(words(model.isRecording ? "Stop and send" : "Talk to Anton"))
@@ -301,6 +304,13 @@ struct ChatListView: View {
     }
 }
 
+extension View {
+    /// Rows that scroll under a clear bar make its title hard to read.
+    func solidBar() -> some View {
+        toolbarBackground(ChatPalette.paper, for: .navigationBar).toolbarBackground(.visible, for: .navigationBar)
+    }
+}
+
 struct ConnectionBadge: View {
     @EnvironmentObject private var desk: Workspace
     @Environment(\.words) private var words
@@ -317,7 +327,7 @@ struct ConnectionBadge: View {
     var body: some View {
         HStack(spacing: 6) {
             Circle().fill(look.0).frame(width: 8, height: 8).accessibilityHidden(true)
-            Text(words(look.1)).font(.footnote).foregroundStyle(.secondary)
+            Text(words(look.1)).font(.footnote).foregroundStyle(.secondary).fixedSize()
         }
         .accessibilityElement(children: .combine)
     }
