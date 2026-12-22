@@ -21,6 +21,7 @@ jobs:
         env:
           ANTON_SCREENSHOTS: ${{ runner.temp }}/mac-preview
       - name: Compile the iPhone app for the Simulator without signing
+        if: ${{ !cancelled() }}
         working-directory: ios
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
