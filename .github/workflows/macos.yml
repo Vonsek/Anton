@@ -15,10 +15,21 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/check-public.py
       - run: python3 -m unittest discover -s scripts -p 'test_mac_bundle.py'
+      - run: python3 -m unittest discover -s ios/scripts
       - run: swift test --package-path ios/JarvisKit
       - run: swift test --package-path macOS
         env:
           ANTON_SCREENSHOTS: ${{ runner.temp }}/mac-preview
+      - name: Compile the iPhone app for the Simulator without signing
+        working-directory: ios
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild build -project Jarvis.xcodeproj -scheme Jarvis -configuration Debug \
+            -sdk iphonesimulator -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO
       - run: bash scripts/build-mac.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'

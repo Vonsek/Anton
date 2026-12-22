@@ -23,11 +23,12 @@ class RepositoryTests(unittest.TestCase):
         for term in ("Windows", "macOS", "iPhone", "web", "own accounts", "pairing"):
             self.assertIn(term, readme)
 
-    def test_no_native_phone_build(self) -> None:
+    def test_workflows_never_sign_or_package_the_phone_app(self) -> None:
+        """The phone app is compiled for the Simulator only. A device build needs its owner's account."""
         scripts = list((ROOT / ".github/workflows").glob("*.yml"))
         self.assertTrue(scripts)
         for path in scripts:
             content = path.read_text(encoding="utf-8")
-            self.assertNotRegex(content, r"(?i)(?:iphoneos|platform=iOS|\.ipa\b)")
+            self.assertNotRegex(content, r"(?i)(?:iphoneos|platform=iOS|\.ipa\b|\bsecrets\.|allowProvisioningUpdates)")
             self.assertIn("workflow_dispatch", content)
             self.assertIn("contents: read", content)
