@@ -41,14 +41,36 @@ class CatalogTests(unittest.TestCase):
                     self.assertEqual(variables, sorted(re.findall(r"\{[a-zA-Z0-9_]+\}", value)), self.languages[i])
 
     def test_mac_controls_and_errors_never_silently_fall_back_to_english(self) -> None:
-        root = Path(__file__).resolve().parents[1] / "macOS/Sources/AntonMac"
+        root = Path(__file__).resolve().parents[1]
+        mac = root / "macOS/Sources/AntonMac"
+        files = [mac / f"{module}.swift" for module in [
+            "AntonMac", "Workspace", "Conversation", "Language", "ProjectPanel", "Threads",
+            "ConversationSearchView", "ResourceSettingsView",
+        ]]
+        files += (root / "ios/App/Sources").glob("*.swift")
+        files += [root / "ios/Widget/StatusWidget.swift", root / "ios/Share/ShareController.swift"]
         needed = set()
-        for module in ["AntonMac", "Workspace", "Conversation", "Language", "ProjectPanel"]:
-            swift = (root / f"{module}.swift").read_text(encoding="utf-8")
-            for line in swift.splitlines():
+        for file in files:
+            for line in file.read_text(encoding="utf-8").splitlines():
                 if "NSLog(" in line:
                     continue
-                needed.update(re.findall(r'"([A-Z][^"\\]*)"', line))
-        needed -= {"English", "Anton", "Windows · ", "Tänker"}
+                needed.update(re.findall(r'"((?:[A-Z]|\{\w+\} )[^"\\]*)"', line))
+                needed.update(re.findall(r'words\("([^"\\]+)"\)', line))
+        # Names, fonts, bundle keys and phases that the host sends in Swedish.
+        needed -= {
+            "English", "Anton", "Windows · ", "Discord", "A", "Saknas", "Manrope-Medium", "InstrumentSerif-Italic",
+            "CFBundleShortVersionString", "CFBundleVersion", "Lyssnar", "Analyserar", "Söker", "Tänker",
+            "Arbetar", "Kontrollerar", "Väntar på dig", "Fel", "Redo",
+        }
         self.assertGreater(len(needed), 45)
         self.assertEqual(sorted(needed - self.catalog["messages"].keys()), [])
+
+    def test_connection_problems_are_catalog_keys(self) -> None:
+        kit = Path(__file__).resolve().parents[1] / "ios/JarvisKit/Sources/JarvisKit"
+        keys = set()
+        for name in ["API", "Pairing"]:
+            swift = (kit / f"{name}.swift").read_text(encoding="utf-8")
+            keys.update(re.findall(r'\.offline\("([^"]+)"\)', swift))
+            keys.update(re.findall(r'(?:return|String \{) "([A-Z][^"]+\.)"', swift))
+        self.assertGreaterEqual(len(keys), 8)
+        self.assertEqual(sorted(keys - self.catalog["messages"].keys()), [])

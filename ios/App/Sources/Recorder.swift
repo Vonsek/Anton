@@ -4,13 +4,6 @@ import Foundation
 enum RecorderError: Error {
     case denied
     case failed
-
-    var message: String {
-        switch self {
-        case .denied: return "Anton får inte använda mikrofonen. Slå på det i Inställningar › Anton."
-        case .failed: return "Kunde inte starta inspelningen."
-        }
-    }
 }
 
 /// Records 16 kHz mono 16-bit WAV, the format the PC's speech-to-text reads.

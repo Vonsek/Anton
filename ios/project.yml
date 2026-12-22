@@ -3,7 +3,7 @@ options:
   bundleIdPrefix: org.antonlocal
   deploymentTarget:
     iOS: "17.0"
-  developmentLanguage: sv
+  developmentLanguage: en
   createIntermediateGroups: true
   generateEmptyDirectories: true
 
@@ -26,8 +26,25 @@ targets:
     sources:
       - path: App/Sources
       - path: App/Resources
+      - path: App/Localized
       - path: Shared
       - path: Inbox
+      # The Mac app and the phone share one tested conversation model.
+      - path: ../locales/translations.json
+        buildPhase: resources
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
+      - path: ../macOS/Sources/AntonMac/Workspace.swift
+      - path: ../macOS/Sources/AntonMac/WindowsHost.swift
+      - path: ../macOS/Sources/AntonMac/DeliveryRecovery.swift
+      - path: ../macOS/Sources/AntonMac/MessageContent.swift
+      - path: ../macOS/Sources/AntonMac/SearchPage.swift
+      - path: ../macOS/Sources/AntonMac/Threads.swift
+      - path: ../macOS/Sources/AntonMac/Language.swift
+      - path: ../macOS/Sources/AntonMac/Palette.swift
+      - path: ../macOS/Sources/AntonMac/ProjectBoard.swift
+      - path: ../macOS/Sources/AntonMac/ProjectPanel.swift
+      - path: ../macOS/Sources/AntonMac/ResourceSettingsView.swift
     dependencies:
       - package: JarvisKit
       - target: AntonShare
@@ -52,14 +69,16 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Anton
-        CFBundleDevelopmentRegion: sv
-        CFBundleLocalizations: [sv]
+        CFBundleDevelopmentRegion: en
+        CFBundleLocalizations: [en, sv, es, fr, de, pt, it, nl, pl, ru, uk, tr, ar, hi, bn, zh-Hans, ja, ko, id, vi, ur]
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
         NSSupportsLiveActivities: true
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
+        UIBackgroundModes: [fetch]
+        BGTaskSchedulerPermittedIdentifiers: [org.antonlocal.app.refresh]
         UIAppFonts: [manrope.ttf, instrumentserif.ttf]
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -68,14 +87,21 @@ targets:
         UIRequiredDeviceCapabilities: [arm64]
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
-        NSMicrophoneUsageDescription: "Anton använder mikrofonen när du trycker på mikrofonknappen och pratar. Ljudet skickas bara till din egen dator."
-        NSLocalNetworkUsageDescription: "Anton ansluter till din egen dator för att visa chattar och skicka meddelanden."
-        NSCameraUsageDescription: "Kameran används bara för att skanna QR-koden som Anton visar på datorn."
+        NSMicrophoneUsageDescription: "Anton uses the microphone when you tap the microphone button. The recording is sent to your own computer."
+        NSLocalNetworkUsageDescription: "Anton connects to your own computer to show conversations and send messages."
+        NSCameraUsageDescription: "The camera is only used to scan the QR code that Anton shows on your computer."
 
   AntonShare:
     type: app-extension
     platform: iOS
-    sources: [Share, Inbox]
+    sources:
+      - path: Share
+      - path: Inbox
+      - path: ../macOS/Sources/AntonMac/Language.swift
+      - path: ../locales/translations.json
+        buildPhase: resources
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.antonlocal.app.share
@@ -105,7 +131,14 @@ targets:
   AntonStatus:
     type: app-extension
     platform: iOS
-    sources: [Widget, Shared]
+    sources:
+      - path: Widget
+      - path: Shared
+      - path: ../macOS/Sources/AntonMac/Language.swift
+      - path: ../locales/translations.json
+        buildPhase: resources
+      - path: PrivacyInfo.xcprivacy
+        buildPhase: resources
     dependencies:
       - package: JarvisKit
     settings:

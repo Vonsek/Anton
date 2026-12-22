@@ -1,97 +1,68 @@
 import SwiftUI
 import JarvisKit
 
-/// An approval (Ja/Nej) or an agent that stopped (Försök igen).
+/// Something that waits for the owner in any conversation, answered from the list.
 struct NeedCard: View {
+    @EnvironmentObject private var desk: Workspace
+    @Environment(\.words) private var words
     let need: Need
+    let open: (ChatID) -> Void
 
-    var body: some View {
-        switch need.kind {
-        case .approve:
-            if let p = need.permission {
-                PermissionCard(permission: p, teamName: need.teamName)
-            }
-        case .fix:
-            StoppedCard(need: need)
-        default:
-            EmptyView()
-        }
-    }
-}
-
-struct PermissionCard: View {
-    @Environment(AppModel.self) private var model
-    let permission: Permission
-    let teamName: String
-    @State private var busy = false
+    private var chat: ChatID { need.team == desk.state.teamID(for: .jarvis) ? .jarvis : .team(need.team) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("\(teamName) · \(permission.member) vill använda")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            Text(permission.tool)
-                .font(.headline)
-            if !permission.detail.isEmpty {
-                Text(permission.detail)
-                    .font(.callout.monospaced())
-                    .foregroundStyle(.secondary)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .textSelection(.enabled)
-            }
-            HStack(spacing: 10) {
-                Button(role: .destructive) {
-                    decide(false)
-                } label: {
-                    Text("Nej").frame(maxWidth: .infinity)
+            if let request = desk.listedApproval(for: need) {
+                source(member: request.permission.member)
+                Text(verbatim: request.permission.tool).font(.headline)
+                if !request.permission.detail.isEmpty {
+                    Text(verbatim: request.permission.detail)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .textSelection(.enabled)
                 }
-                .buttonStyle(.bordered)
-                .accessibilityLabel("Nej, neka \(permission.tool)")
-
+                HStack(spacing: 10) {
+                    Button(role: .destructive) {
+                        Task { await desk.decideListed(request, allow: false) }
+                    } label: { Text(words("Deny")).frame(maxWidth: .infinity) }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(words("Deny") + ", " + request.permission.tool)
+                    Button {
+                        Task { await desk.decideListed(request, allow: true) }
+                    } label: { Text(words("Allow")).frame(maxWidth: .infinity) }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityLabel(words("Allow") + ", " + request.permission.tool)
+                }
+                .controlSize(.large)
+                .disabled(!desk.online || desk.working)
+            } else if let issue = desk.listedInterruption(for: need) {
+                source(member: need.memberName)
+                Text(verbatim: need.detail).font(.headline)
                 Button {
-                    decide(true)
-                } label: {
-                    Text("Ja").frame(maxWidth: .infinity)
-                }
+                    Task { await desk.retryListed(issue) }
+                } label: { Text(words("Try again")).frame(maxWidth: .infinity) }
                 .buttonStyle(.borderedProminent)
-                .accessibilityLabel("Ja, tillåt \(permission.tool)")
+                .controlSize(.large)
+                .disabled(!desk.online || desk.working)
             }
-            .controlSize(.large)
-            .disabled(busy)
         }
         .padding(.vertical, 4)
     }
 
-    private func decide(_ allow: Bool) {
-        busy = true
-        Task {
-            await model.decide(permission, allow: allow)
-            busy = false
-        }
-    }
-}
-
-struct StoppedCard: View {
-    @Environment(AppModel.self) private var model
-    let need: Need
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("\(need.teamName) · \(need.memberName) har stannat")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            Text(need.detail)
-                .font(.headline)
-            Button {
-                Task { await model.retry(member: need.member) }
-            } label: {
-                Text("Försök igen").frame(maxWidth: .infinity)
+    private func source(member: String) -> some View {
+        Button { open(chat) } label: {
+            HStack(spacing: 6) {
+                Text(verbatim: [words.title(chat, in: desk.state.snapshot), member].filter { !$0.isEmpty }.joined(separator: " · "))
+                Image(systemName: "chevron.forward").accessibilityHidden(true)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .frame(minHeight: 28)
+            .contentShape(Rectangle())
         }
-        .padding(.vertical, 4)
+        .buttonStyle(.plain)
     }
 }

@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Anton använder mikrofonen när du trycker på mikrofonknappen. Inspelningen skickas till din egen dator.";
+"NSLocalNetworkUsageDescription" = "Anton ansluter till din egen dator för att visa samtal och skicka meddelanden.";
+"NSCameraUsageDescription" = "Kameran används bara för att skanna QR-koden som Anton visar på datorn.";

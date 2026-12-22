@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "يستخدم Anton الميكروفون عندما تضغط زر الميكروفون. يُرسل التسجيل إلى حاسوبك.";
+"NSLocalNetworkUsageDescription" = "يتصل Anton بحاسوبك لعرض المحادثات وإرسال الرسائل.";
+"NSCameraUsageDescription" = "تُستخدم الكاميرا فقط لمسح رمز QR الذي يعرضه Anton على حاسوبك.";

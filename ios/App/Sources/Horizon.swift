@@ -69,6 +69,8 @@ struct DiskMask: View {
 
 struct Horizon: View {
     @Environment(AppModel.self) private var model
+    @EnvironmentObject private var desk: Workspace
+    @Environment(\.words) private var words
     @Environment(\.accessibilityReduceMotion) private var reduced
     @Environment(\.scenePhase) private var scene
     var compact = false
@@ -76,13 +78,27 @@ struct Horizon: View {
     private var phase: String {
         if model.isRecording { return "Lyssnar" }
         if model.isTranscribing { return "Analyserar" }
-        guard let snapshot = model.state.snapshot else { return "Redo" }
+        guard let snapshot = desk.state.snapshot else { return "Redo" }
         if snapshot.needs.contains(where: { $0.kind == .approve }) { return "Väntar på dig" }
         if let action = snapshot.jarvisSummary?.phase ?? snapshot.teams.compactMap(\.phase).first {
             return action
         }
         if snapshot.teams.contains(where: { $0.leadBusy }) { return "Tänker" }
         return snapshot.needs.contains(where: { $0.kind == .fix }) ? "Fel" : "Redo"
+    }
+
+    private var phaseLabel: String {
+        switch phase {
+        case "Lyssnar": return words("Listening")
+        case "Analyserar": return words("Analyzing")
+        case "Söker": return words("Searching")
+        case "Tänker": return words("Thinking…")
+        case "Arbetar": return words("Working")
+        case "Kontrollerar": return words("Checking")
+        case "Väntar på dig": return words("Waiting")
+        case "Fel": return words("Error")
+        default: return words("Ready")
+        }
     }
 
     private var hue: Double {
@@ -115,6 +131,6 @@ struct Horizon: View {
                 .scaleEffect(metering ? 1 + 0.12 * model.recordingLevel() : 1)
         }
         .frame(maxWidth: compact ? 62 : 410)
-        .accessibilityValue(phase)
+        .accessibilityValue(phaseLabel)
     }
 }

@@ -2,13 +2,12 @@ import AVFoundation
 import SwiftUI
 import JarvisKit
 
-/// First start: scan the QR code Jarvis shows on the PC, or type the address and key.
+/// First start: scan the code Anton shows on the PC, or paste its private link.
 struct PairingView: View {
-    @Environment(AppModel.self) private var model
-    @State private var address = ""
-    @State private var key = ""
-    @State private var error: String?
-    @State private var busy = false
+    @EnvironmentObject private var desk: Workspace
+    @Environment(\.words) private var words
+    @State private var link = ""
+    @State private var cameraDenied = false
     @State private var scanning = false
 
     var body: some View {
@@ -20,106 +19,87 @@ struct PairingView: View {
                     .listRowBackground(ChatPalette.paper)
                     .accessibilityHidden(true)
                 Section {
-                    Text("Öppna Anton på datorn › Inställningar › Kopplingar. Skanna koden som visas där. Tailscale ska vara igång i telefonen.")
+                    Text(words("On Windows, open Settings and choose Connections. Scan the code shown there. Tailscale must be on in this iPhone."))
                         .foregroundStyle(.secondary)
                 }
                 Section {
                     Button {
                         Task { await startScan() }
                     } label: {
-                        Label("Skanna QR-koden", systemImage: "qrcode.viewfinder")
+                        Label(words("Scan the QR code"), systemImage: "qrcode.viewfinder")
+                    }
+                    if cameraDenied {
+                        Text(words("Allow the camera for Anton in iPhone Settings, or paste the link.")).font(.footnote)
                     }
                     PasteButton(payloadType: String.self) { strings in
                         guard let text = strings.first else { return }
-                        DispatchQueue.main.async { use(text) }
+                        DispatchQueue.main.async { connect(text) }
                     }
                 }
                 Section {
-                    TextField("Adress, t.ex. https://dator.tailnet.ts.net", text: $address)
-                        .keyboardType(.URL)
-                        .textContentType(.URL)
+                    SecureField(words("Private link"), text: $link)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    SecureField("Nyckel", text: $key)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                } header: {
-                    Text("Eller skriv in")
-                } footer: {
-                    Text("Nyckeln sparas i telefonens nyckelring och skickas bara till din dator.")
-                }
-                if let error {
-                    Section {
-                        Label(error, systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(.red)
-                    }
-                }
-                Section {
-                    Button {
-                        Task { await connect() }
-                    } label: {
+                        .onSubmit { connect(link) }
+                    Button { connect(link) } label: {
                         HStack {
-                            Text("Anslut")
+                            Text(words("Connect"))
                             Spacer()
-                            if busy { ProgressView() }
+                            if desk.working { ProgressView() }
                         }
                     }
-                    .disabled(busy || address.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(link.trimmingCharacters(in: .whitespaces).isEmpty)
+                } footer: {
+                    Text(words("The link stays in the Keychain on this iPhone."))
                 }
+                Section { LanguagePicker() }
             }
+            .disabled(desk.working)
             .scrollContentBackground(.hidden)
             .background(ChatPalette.paper)
-            .navigationTitle("Välkommen till Anton")
+            .navigationTitle(words("Connect to your Windows PC"))
+            .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $scanning) {
                 ScannerSheet { code in
                     scanning = false
-                    use(code)
+                    connect(code)
                 }
             }
         }
     }
 
-    /// A scanned or pasted link carries both address and key: connect right away.
-    private func use(_ text: String) {
-        address = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if case .success(let p) = Pairing.parse(address: address), !p.key.isEmpty {
-            key = ""
-            Task { await connect() }
-        }
+    private func connect(_ text: String) {
+        link = ""
+        Task { await desk.pair(text) }
     }
 
     private func startScan() async {
-        error = nil
+        cameraDenied = false
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized:
             scanning = true
         case .notDetermined:
-            if await AVCaptureDevice.requestAccess(for: .video) { scanning = true }
+            scanning = await AVCaptureDevice.requestAccess(for: .video)
         default:
-            error = "Anton får inte använda kameran. Slå på det i Inställningar › Anton, eller skriv in adressen."
+            cameraDenied = true
         }
-    }
-
-    private func connect() async {
-        busy = true
-        error = await model.pair(address: address, key: key)
-        busy = false
     }
 }
 
 struct ScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.words) private var words
     let onCode: (String) -> Void
 
     var body: some View {
         NavigationStack {
-            QRScanner(onCode: onCode)
+            QRScanner(unavailable: words("The camera is not available."), onCode: onCode)
                 .ignoresSafeArea()
-                .navigationTitle("Skanna QR-koden")
+                .navigationTitle(words("Scan the QR code"))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Avbryt") { dismiss() }
+                        Button(words("Cancel")) { dismiss() }
                     }
                 }
         }
@@ -127,11 +107,13 @@ struct ScannerSheet: View {
 }
 
 struct QRScanner: UIViewControllerRepresentable {
+    let unavailable: String
     let onCode: (String) -> Void
 
     func makeUIViewController(context: Context) -> ScannerController {
         let c = ScannerController()
         c.onCode = onCode
+        c.unavailable = unavailable
         return c
     }
 
@@ -140,6 +122,7 @@ struct QRScanner: UIViewControllerRepresentable {
 
 final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
     var onCode: ((String) -> Void)?
+    var unavailable = ""
     private let session = AVCaptureSession()
     private var preview: AVCaptureVideoPreviewLayer?
     private var found = false
@@ -151,13 +134,13 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input)
         else {
-            showMessage("Kameran går inte att använda här.")
+            showMessage(unavailable)
             return
         }
         session.addInput(input)
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else {
-            showMessage("Kameran går inte att använda här.")
+            showMessage(unavailable)
             return
         }
         session.addOutput(output)

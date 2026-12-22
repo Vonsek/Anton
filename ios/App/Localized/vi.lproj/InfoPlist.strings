@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Anton dùng micrô khi bạn chạm vào nút micrô. Bản ghi được gửi đến máy tính của bạn.";
+"NSLocalNetworkUsageDescription" = "Anton kết nối với máy tính của bạn để hiển thị cuộc trò chuyện và gửi tin nhắn.";
+"NSCameraUsageDescription" = "Camera chỉ được dùng để quét mã QR mà Anton hiển thị trên máy tính.";

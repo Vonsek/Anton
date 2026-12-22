@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "マイクボタンをタップすると、Antonがマイクを使用します。録音はあなたのコンピューターに送信されます。";
+"NSLocalNetworkUsageDescription" = "Antonは会話の表示とメッセージの送信のため、あなたのコンピューターに接続します。";
+"NSCameraUsageDescription" = "カメラは、Antonがコンピューターに表示するQRコードのスキャンにのみ使用されます。";

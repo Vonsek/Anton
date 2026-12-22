@@ -74,6 +74,26 @@ class GlodResourcesTests(unittest.TestCase):
         self.assertNotIn("App/Sources", widget)
         self.assertNotIn("App/Resources", widget)
 
+    def test_system_prompts_match_the_shared_catalog(self):
+        strings = load("make-strings")
+        with open(os.path.join(HERE, "..", "project.yml"), encoding="utf-8") as source:
+            project = source.read()
+        for key, text in strings.USAGE.items():
+            self.assertIn(f'{key}: "{text}"', project)
+        expected = dict(strings.files())
+        self.assertEqual(len(expected), 42)
+        for path, content in expected.items():
+            with open(path, encoding="utf-8") as source:
+                self.assertEqual(source.read(), content, path)
+
+    def test_every_target_declares_its_stored_settings(self):
+        with open(os.path.join(HERE, "..", "PrivacyInfo.xcprivacy"), "rb") as source:
+            manifest = plistlib.load(source)
+        self.assertFalse(manifest["NSPrivacyTracking"])
+        self.assertEqual(manifest["NSPrivacyAccessedAPITypes"][0]["NSPrivacyAccessedAPITypeReasons"], ["CA92.1"])
+        with open(os.path.join(HERE, "..", "project.yml"), encoding="utf-8") as source:
+            self.assertEqual(source.read().count("- path: PrivacyInfo.xcprivacy"), 3)
+
     def test_anton_icon_has_the_two_brand_colours(self):
         icon = load("make-icon")
         self.assertEqual(icon.pixel(475, 420), (247, 246, 245))

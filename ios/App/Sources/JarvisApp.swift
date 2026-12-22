@@ -21,35 +21,61 @@ enum ChatPalette {
 
 @main
 struct JarvisApp: App {
-    @State private var model = AppModel()
+    @State private var model: AppModel
+    @AppStorage("language") private var language = "en"
+    private var words: Words { Words(language) }
+
+    init() {
+        // The phone's own language applies until the owner picks another one.
+        UserDefaults.standard.register(defaults: ["language": Words.closest()])
+        _model = State(initialValue: AppModel())
+    }
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environment(model)
+                .environmentObject(model.desk)
+                .environment(\.words, words)
+                .environment(\.layoutDirection, words.choice.rtl ? .rightToLeft : .leftToRight)
+                .environment(\.locale, Locale(identifier: words.choice.id))
                 .tint(ChatPalette.action)
                 .font(.custom("Manrope-Medium", size: 16, relativeTo: .body))
+        }
+        .backgroundTask(.appRefresh(AttentionNotifier.task)) { [model] in
+            await model.checkInBackground()
         }
     }
 }
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @EnvironmentObject private var desk: Workspace
+    @Environment(\.words) private var words
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         Group {
-            if model.pairing == nil {
-                PairingView()
-            } else {
-                ChatListView()
-            }
+            if desk.paired { ChatListView() } else { PairingView() }
         }
         .overlay(alignment: .bottom) { ToastView() }
-        .onChange(of: scenePhase) { _, phase in
+        .task(id: scenePhase) {
             // Poll only while the app is on screen.
-            if phase == .active { model.startPolling() } else { model.stopPolling() }
+            if scenePhase == .active { await model.poll() }
         }
-        .task { model.startPolling() }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .background else { return }
+            model.speaker.stop()
+            if desk.paired { model.attention.schedule() }
+        }
+        .onChange(of: desk.alert) { _, problem in
+            guard let problem else { return }
+            model.show(words(problem), error: true)
+            desk.alert = nil
+        }
+        .onChange(of: desk.paired) { _, paired in
+            // The host can refuse the key at any time, not only from Settings.
+            if !paired { model.disconnected() }
+        }
     }
 }

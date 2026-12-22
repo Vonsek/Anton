@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Anton menggunakan mikrofon saat Anda mengetuk tombol mikrofon. Rekaman dikirim ke komputer Anda sendiri.";
+"NSLocalNetworkUsageDescription" = "Anton terhubung ke komputer Anda sendiri untuk menampilkan percakapan dan mengirim pesan.";
+"NSCameraUsageDescription" = "Kamera hanya digunakan untuk memindai kode QR yang ditampilkan Anton di komputer Anda.";

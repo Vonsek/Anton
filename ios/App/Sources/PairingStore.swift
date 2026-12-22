@@ -63,3 +63,15 @@ enum PairingStore {
         guard added == errSecSuccess else { throw KeychainError(status: added) }
     }
 }
+
+/// The same storage contract as the Mac app. The key stays readable while the
+/// phone is locked so that a background check can ask what needs the owner.
+struct PhoneVault: LinkVault {
+    // Opaque retry markers only. The key never leaves the Keychain.
+    private static let recoveryKey = "delivery.unconfirmed.v1"
+    var recoveryData: Data? { UserDefaults.standard.data(forKey: Self.recoveryKey) }
+    func saveRecovery(_ data: Data?) { UserDefaults.standard.set(data, forKey: Self.recoveryKey) }
+    func read() throws -> Pairing? { PairingStore.load() }
+    func save(_ link: Pairing) throws { try PairingStore.save(link) }
+    func clear() throws { PairingStore.clear() }
+}
