@@ -185,7 +185,7 @@ struct Desktop: View {
             }
             .buttonStyle(.plain).keyboardShortcut(",")
         }
-        .padding(.horizontal, 12).padding(.bottom, 10).frame(width: 214)
+        .padding(.horizontal, 12).padding(.bottom, 10).frame(width: 240)
         .background(palette.rail.ignoresSafeArea())
     }
 

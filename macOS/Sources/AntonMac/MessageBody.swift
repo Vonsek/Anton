@@ -12,11 +12,12 @@ struct MessageBody: View {
             if mine {
                 Text(verbatim: text)
             } else {
-                ForEach(Array(MessageBlock.parse(text).enumerated()), id: \.offset) { _, block in
+                ForEach(Array(MessageBlock.parse(text).enumerated()), id: \.offset) { index, block in
                     switch block {
                     case .text(let text): Text(Self.inline(text))
                     case .heading(let title):
                         Text(Self.inline(title)).font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                            .padding(.top, index == 0 ? 0 : 9)
                     case .code(let code): CodeBlock(code: code)
                     }
                 }

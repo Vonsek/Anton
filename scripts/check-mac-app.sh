@@ -28,16 +28,48 @@ finish() {
 }
 trap finish EXIT
 
-cat > "$work/windows.swift" <<'SWIFT'
-import CoreGraphics
+cat > "$work/look.swift" <<'SWIFT'
+// look windows|texts|press PID [LABEL]
+import ApplicationServices
 import Foundation
-let owner = Int(CommandLine.arguments[1])
-let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
-print(list.filter { $0[kCGWindowOwnerPID as String] as? Int == owner && $0[kCGWindowLayer as String] as? Int == 0 }.count)
-SWIFT
-swiftc -o "$work/windows" "$work/windows.swift"
+let arguments = CommandLine.arguments
+let owner = pid_t(arguments[2]) ?? 0
 
-windows() { "$work/windows" "$(pgrep -x Anton)"; }
+func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
+}
+func walk(_ element: AXUIElement, _ visit: (AXUIElement, [String]) -> Bool) -> Bool {
+    let labels = ["AXValue", "AXTitle", "AXDescription"].compactMap { read(element, $0) as? String }.filter { !$0.isEmpty }
+    if visit(element, labels) { return true }
+    return (read(element, "AXChildren") as? [AXUIElement] ?? []).contains { walk($0, visit) }
+}
+let app = AXUIElementCreateApplication(owner)
+
+switch arguments[1] {
+case "windows":
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+    print(list.filter { $0[kCGWindowOwnerPID as String] as? Int == Int(owner) && $0[kCGWindowLayer as String] as? Int == 0 }.count)
+case "texts":
+    if !AXIsProcessTrusted() { print("(no permission to read the screen)") }
+    _ = (read(app, "AXWindows") as? [AXUIElement] ?? []).contains { walk($0) { _, labels in labels.forEach { print($0) }; return false } }
+case "press":
+    var found = [AXUIElement]()
+    _ = (read(app, "AXWindows") as? [AXUIElement] ?? []).contains {
+        walk($0) { element, labels in
+            if read(element, "AXRole") as? String == "AXButton", labels.contains(arguments[3]) { found.append(element) }
+            return false
+        }
+    }
+    print("\(found.count) buttons named \(arguments[3])")
+    let index = Int(arguments[4]) ?? 0
+    guard found.indices.contains(index), AXUIElementPerformAction(found[index], "AXPress" as CFString) == .success else { exit(1) }
+default: exit(2)
+}
+SWIFT
+swiftc -o "$work/look" "$work/look.swift"
+
+windows() { "$work/look" windows "$(pgrep -x Anton)"; }
 expect_windows() {
   for _ in $(seq 40); do
     [ "$(windows)" = "$1" ] && return 0
@@ -50,26 +82,8 @@ close_window() {
   osascript -e 'tell application "System Events" to tell process "Anton" to click (first button of window 1 whose subrole is "AXCloseButton")' >/dev/null
   expect_windows 0
 }
-texts() {
-  osascript <<'SCRIPT'
-tell application "System Events" to tell process "Anton"
-  set found to ""
-  repeat with part in (entire contents of window 1)
-    -- Not every element has each of these.
-    try
-      set found to found & (value of part as text) & linefeed
-    end try
-    try
-      set found to found & (name of part as text) & linefeed
-    end try
-    try
-      set found to found & (description of part as text) & linefeed
-    end try
-  end repeat
-  return found
-end tell
-SCRIPT
-}
+texts() { "$work/look" texts "$(pgrep -x Anton)"; }
+missing=0
 expect_text() {
   for _ in $(seq 10); do
     texts > "$work/texts" 2>&1 || true
@@ -78,7 +92,7 @@ expect_text() {
   done
   echo "Not on screen: $1. Found:"
   sort -u "$work/texts"
-  return 1
+  missing=1
 }
 
 echo "First start on a Mac in Swedish"
@@ -116,6 +130,11 @@ osascript -e 'tell application id "org.antonlocal.mac" to activate' -e 'delay 1'
 expect_text "I started a thread for the tide tables."
 sleep 2
 screencapture -x "$shots/packaged-connected.png"
+echo "Copy the code in an answer"
+# The first message has one Copy button, then the code block has its own.
+"$work/look" press "$(pgrep -x Anton)" Copy 1 || missing=1
+sleep 1
+[ "$(pbpaste)" = "tide --month 3" ] || { echo "The clipboard does not hold the code."; missing=1; }
 
 echo "Keep looking with a closed window"
 close_window
@@ -130,3 +149,4 @@ open "$app"
 expect_windows 1
 expect_text "I started a thread for the tide tables."
 screencapture -x "$shots/packaged-reopened.png"
+exit "$missing"

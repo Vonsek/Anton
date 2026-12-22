@@ -248,8 +248,7 @@ final class DesktopUseTests: XCTestCase {
         XCTAssertTrue(MessageBody.copy("before"))
         // The block fills the width and is centered in the height, with its button at the right.
         for y in stride(from: 10.0, through: 80, by: 10) {
-            click(window, CGPoint(x: size.width - 20, y: y))
-            try await Task.sleep(for: .milliseconds(30))
+            try await click(window, CGPoint(x: size.width - 20, y: y))
             if NSPasteboard.general.string(forType: .string) != "before" { break }
         }
         XCTAssertEqual(NSPasteboard.general.string(forType: .string), "let tide = 2")
@@ -418,13 +417,14 @@ final class DesktopUseTests: XCTestCase {
 
     /// The test process is not the active app, so the view gets the click directly.
     @MainActor
-    private func click(_ window: NSWindow, _ point: CGPoint) {
+    private func click(_ window: NSWindow, _ point: CGPoint) async throws {
         guard let view = window.contentView?.hitTest(point) else { return }
         for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(
                 with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
             if kind == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
+            try await Task.sleep(for: .milliseconds(40))
         }
     }
 
