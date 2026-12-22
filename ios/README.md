@@ -1,6 +1,49 @@
 # Anton for iPhone
 
-The native app connects to the Anton instance on your own Windows computer. It needs iOS 17 or later and Tailscale on the phone. No prebuilt app is published yet.
+The native app connects to the Anton instance on your own Windows computer. It needs iOS 17 or later and Tailscale on the phone. No signed app is published. You install it yourself with Sideloadly.
+
+## Install with Sideloadly on Windows
+
+You need Windows 11, a USB cable and an Apple account. A free account is enough. [Sideloadly](https://sideloadly.io/) states support for Windows 7 to 11 and iOS 7 to 27 and later.
+
+**About the Apple account.** Sideloadly asks for your Apple account email and password, because Apple creates the signature. [Its FAQ](https://sideloadly.io/faq) says that they are only sent to Apple. That is the maker's own statement and this project has not checked it. If you choose **Remote Anisette**, Sideloadly's server also receives your IP address, operating system and Sideloadly version. A separate Apple account used only for this is the more careful choice. Choose before the first installation, because every update needs the same account.
+
+### First installation
+
+1. If you have iTunes or iCloud from the Microsoft Store, uninstall them. Sideloadly needs the web versions, which are linked under the Windows download on [sideloadly.io](https://sideloadly.io/).
+2. Install iTunes and iCloud, and then Sideloadly, from that page.
+3. Download `iphone-unsigned` from the latest macOS workflow run for a version tag on GitHub, within a day of the build. You must be signed in to GitHub. Unzip it to get `Anton.ipa`, and keep that file.
+4. Connect the iPhone by USB, unlock it and tap **Trust**.
+5. Open Sideloadly and drag `Anton.ipa` into it. Enter your Apple account. Do not change the bundle ID or other advanced options.
+6. Leave automatic refresh on and start the installation. Enter Apple's verification code if you are asked for it.
+7. On the iPhone, open **Settings → General → VPN & Device Management**. Tap your Apple account email and trust it.
+8. Open **Settings → Privacy & Security → Developer Mode** and turn it on. The iPhone restarts.
+9. Turn on Tailscale on the iPhone. Open Anton and scan the QR code from **Settings → Connections** in Anton on Windows.
+
+### Automatic renewal
+
+A free account signs an app for 7 days. The Sideloadly Daemon on the PC renews it before then.
+
+1. Connect the iPhone by USB and open iTunes. Select the iPhone, then **Summary → Options**. Turn on **Sync with this iDevice over Wi-Fi**, then choose **Sync** and **Done**.
+2. Let the Sideloadly Daemon start with Windows. If it does not, automatic renewal is off.
+3. At least every few days, have the PC on and the iPhone on the same network with its screen on. USB also works.
+
+### Update, or repair an expired app
+
+1. Do not delete Anton from the iPhone. Deleting it removes the settings and unsent drafts.
+2. Drag the new `Anton.ipa` into Sideloadly. If the app has only expired, use the file you kept.
+3. Use **the same Apple account and the same bundle ID** as before, and leave automatic refresh on. Sideloadly then installs over the old app.
+4. Open Anton. The connection, the settings and unsent text are still there. A file attached to an unsent message must be chosen again. The conversations are always on your computer.
+
+If the account or bundle ID changes, the iPhone treats Anton as a different app and you must scan the QR code again.
+
+### Limits
+
+- A free Apple account can have [3 apps on a phone and register 10 App IDs, which expire after 7 days](https://developer.apple.com/support/compare-memberships/). Anton uses one of each.
+- Push messages need a paid membership. Anton uses background checks instead, so notifications can be late or missing.
+- The widget and sharing from other apps are not in this package.
+
+Checked against Sideloadly 0.80.0 and its website on 22 December 2026. The site does not date its versions. It does not describe how Sideloadly treats app groups or the Keychain, and it does not say how long the iPhone must stay in reach. The renewal and the update have not yet been tested on an iPhone.
 
 ## Connect
 
@@ -28,15 +71,10 @@ python3 -m unittest discover -s ios/scripts
 cd ios && xcodegen generate && open Jarvis.xcodeproj
 ```
 
-The macOS workflow compiles the app for the Simulator without signing. It never creates a package for a device.
+The macOS workflow compiles the app for the Simulator. It then builds `Anton.ipa`, an unsigned arm64 package for an iPhone, from `sideload.yml`. `scripts/check-ipa.py` rejects a package with a signature, a provisioning profile or anything that looks like a key. Only a run on a version tag keeps the file, for one day. Other runs just check it.
 
-## Install on your own iPhone
+`sideload.yml` leaves out the widget and the share extension. Each would use one more App ID, and both need app groups, which an unsigned package cannot request. `project.yml` builds the app with them for people who sign in Xcode. The app hides what is missing and says so in **Settings**.
 
-An iPhone only runs a signed app. Register your own identifiers for the app, the share extension and the widget. Create the two app groups named in `project.yml`. Change the identifiers in the Swift code and `project.yml` together if the names are taken.
+## Sign with your own developer team
 
-| Way | Needs | A build works for |
-| --- | --- | --- |
-| [TestFlight](https://developer.apple.com/help/app-store-connect/test-a-beta-version/testflight-overview/) | [Apple Developer Program](https://developer.apple.com/programs/enroll/), 99 USD a year | 90 days |
-| [Xcode with a free account](https://developer.apple.com/support/compare-memberships/) | A Mac and the phone | 7 days |
-
-Never add certificates, provisioning profiles or App Store Connect keys to the repository.
+Register your own identifiers for the app, the share extension and the widget, and create the two app groups named in `project.yml`. Change the identifiers in the Swift code and `project.yml` together. Never add certificates, provisioning profiles or App Store Connect keys to the repository.
