@@ -6,6 +6,7 @@ import json
 import os
 import plistlib
 import shutil
+import struct
 import unittest
 import zipfile
 
@@ -37,13 +38,23 @@ INFO = {
 }
 
 
-def fake_ipa(name, info=None, exe=b"\xcf\xfa\xed\xfe" + b"\0" * 60):
+def macho(cpu=0x0100000C, platform=2, minimum=17 << 16, signed=False):
+    commands = [struct.pack("<6I", 0x32, 24, platform, minimum, minimum, 0)]
+    if signed:
+        commands.append(struct.pack("<4I", 0x1D, 16, 0, 0))
+    body = b"".join(commands)
+    return struct.pack("<8I", 0xFEEDFACF, cpu, 0, 2, len(commands), len(body), 0, 0) + body
+
+
+def fake_ipa(name, info=None, exe=macho(), extra=()):
     os.makedirs(WORK, exist_ok=True)
     path = os.path.join(WORK, name)
     with zipfile.ZipFile(path, "w") as z:
         z.writestr("Payload/Jarvis.app/Info.plist", plistlib.dumps(info or INFO))
         z.writestr("Payload/Jarvis.app/Jarvis", exe)
         z.writestr("Payload/Jarvis.app/Assets.car", b"car")
+        for file, data in extra:
+            z.writestr(file, data)
     return path
 
 
@@ -169,7 +180,7 @@ class CheckIpaTests(unittest.TestCase):
                                 CFBundleIdentifier="org.antonlocal.app." + suffix,
                                 NSExtension={"NSExtensionPointIdentifier": point})
                     z.writestr(root + "Info.plist", plistlib.dumps(info))
-                    z.writestr(root + name, bytes.fromhex("cffaedfe"))
+                    z.writestr(root + name, macho())
             problems, _ = check_ipa.check(path)
             if version == "7":
                 self.assertEqual(problems, [])
@@ -179,6 +190,48 @@ class CheckIpaTests(unittest.TestCase):
     def test_good_ipa_passes(self):
         problems, _ = check_ipa.check(fake_ipa("ok.ipa"), "0.1.0", "7")
         self.assertEqual(problems, [])
+
+    def test_only_an_unsigned_arm64_device_build_passes(self):
+        for exe, expected in [(macho(cpu=0x01000007), "arm64"), (macho(platform=7), "on a device"),
+                              (macho(minimum=18 << 16), "expected iOS 17.0"), (macho(signed=True), "code signature"),
+                              (macho()[:40], "damaged"), (b"\xca\xfe\xba\xbe" + b"\0" * 60, "single-architecture")]:
+            with self.subTest(expected):
+                problems, _ = check_ipa.check(fake_ipa("exe.ipa", exe=exe))
+                self.assertTrue(any(expected in p for p in problems), problems)
+        problems, _ = check_ipa.check(fake_ipa("os.ipa", dict(INFO, MinimumOSVersion="18.0")))
+        self.assertTrue(any("MinimumOSVersion" in p for p in problems))
+
+    def test_signing_files_keys_and_stray_parts_fail(self):
+        app = "Payload/Jarvis.app/"
+        for file, data in [(app + "embedded.mobileprovision", b"x"), (app + "_CodeSignature/CodeResources", b"x"),
+                           (app + "PlugIns/AntonShare.appex/embedded.mobileprovision", b"x"),
+                           (app + "dev.p12", b"x"), (app + "link.txt", b"?k=" + b"0f" * 32),
+                           (app + "Frameworks/a.dylib", macho(signed=True)),
+                           (app + "PlugIns/AntonShare.appex/Info.plist", b"x"), ("Payload/Other.app/Info.plist", b"x"),
+                           ("README", b"x")]:
+            with self.subTest(file):
+                problems, _ = check_ipa.check(fake_ipa("extra.ipa", extra=[(file, data)]))
+                self.assertTrue(problems)
+
+    def test_sideload_variant_drops_both_extensions_and_the_groups(self):
+        with open(os.path.join(HERE, "..", "sideload.yml"), encoding="utf-8") as source:
+            spec = source.read()
+        with open(os.path.join(HERE, "..", "project.yml"), encoding="utf-8") as source:
+            project = source.read()
+        self.assertIn("include:\n  - project.yml", spec)
+        self.assertIn("dependencies:REPLACE:\n      - package: JarvisKit\n    entitlements:\n      properties:REPLACE: {}", spec)
+        self.assertIn("NSSupportsLiveActivities: false", spec)
+        self.assertNotIn("target:", spec)
+        self.assertIn(f'IPHONEOS_DEPLOYMENT_TARGET: "{check_ipa.MIN_IOS}"', project)
+
+    def test_the_app_never_assumes_its_signed_identity(self):
+        """A sideloading tool changes the team and bundle ID, so the code may only use the default Keychain group."""
+        root = os.path.join(HERE, "..")
+        for folder in ("App", "Inbox", "Shared", "Share", "Widget"):
+            for path, _, names in os.walk(os.path.join(root, folder)):
+                for name in (n for n in names if n.endswith(".swift")):
+                    with open(os.path.join(path, name), encoding="utf-8") as source:
+                        self.assertNotRegex(source.read(), r"kSecAttrAccessGroup\b|bundleIdentifier", name)
 
     def test_wrong_build_and_missing_usage_text_fail(self):
         info = dict(INFO)

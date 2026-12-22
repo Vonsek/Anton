@@ -8,7 +8,7 @@ permissions:
 jobs:
   mac:
     runs-on: macos-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,6 +31,29 @@ jobs:
           xcodebuild build -project Jarvis.xcodeproj -scheme Jarvis -configuration Debug \
             -sdk iphonesimulator -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO
       - run: bash scripts/build-mac.sh
+      # The owner signs this package with a free Apple account when installing it.
+      - name: Build and check the unsigned iPhone package
+        working-directory: ios
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          xcodegen generate --spec sideload.yml
+          xcodebuild archive -project Jarvis.xcodeproj -scheme Jarvis -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/Anton.xcarchive -derivedDataPath build/DeviceData \
+            ARCHS=arm64 MARKETING_VERSION="$version" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          mkdir -p build/package/Payload
+          cp -R build/Anton.xcarchive/Products/Applications/Jarvis.app build/package/Payload/
+          (cd build/package && zip -qry Anton.ipa Payload && shasum -a 256 Anton.ipa > Anton.ipa.sha256)
+          python3 scripts/check-ipa.py build/package/Anton.ipa --version "$version" --build "$GITHUB_RUN_NUMBER"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: iphone-unsigned-${{ github.run_number }}
+          path: |
+            ios/build/package/Anton.ipa
+            ios/build/package/Anton.ipa.sha256
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.ref_type == 'tag'
         with:
