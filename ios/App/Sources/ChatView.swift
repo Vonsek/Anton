@@ -268,7 +268,7 @@ struct Bubble: View {
 }
 
 /// Agents write light markdown. Show it and keep line breaks.
-private struct ReplyText: View {
+struct ReplyText: View {
     let text: String
 
     var body: some View {
@@ -296,7 +296,7 @@ private struct ReplyText: View {
         .textSelection(.enabled)
     }
 
-    private static func render(_ text: String) -> AttributedString {
+    static func render(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
