@@ -154,6 +154,43 @@ final class ApprovalTests: XCTestCase {
     }
 
     @MainActor
+    func testALongRequestIsAllowedOnlyWhereItsWholeTextIsShown() async throws {
+        let long = project.replacingOccurrences(of: #""Open plan""#, with: #""Open…","full":"Open plan and delete it""#)
+        let host = ApprovalHost(needs: [need(long)], project: [long])
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        let listed = try XCTUnwrap(model.state.urgentNeeds.first.flatMap { model.listedApproval(for: $0) })
+        await model.decideListed(listed, allow: true)
+        let early = await host.decisions
+        XCTAssertTrue(early.isEmpty)
+        await model.open(.team("p"))
+        let shown = try XCTUnwrap(model.approval)
+        XCTAssertEqual(shown.permission.full, "Open plan and delete it")
+        await model.decide(shown, allow: true)
+        let writes = try await sent(host)
+        XCTAssertEqual(writes, [Decision(id: "other", allow: true)])
+    }
+
+    @MainActor
+    func testANotificationOnlyDeniesARequestThatStillWaits() async throws {
+        let host = ApprovalHost(needs: [need(project)])
+        let vault = MemoryVault()
+        await Workspace(vault: vault, transport: host).pair(link)
+        // The system can start the app only to deliver the answer.
+        let model = Workspace(vault: vault, transport: host)
+        let gone = await model.denyFromNotification("gone")
+        XCTAssertTrue(gone)
+        await host.acceptDecisions(false)
+        let lost = await model.denyFromNotification("other")
+        XCTAssertFalse(lost, "the notification must come back")
+        await host.acceptDecisions(true)
+        let answered = await model.denyFromNotification("other")
+        XCTAssertTrue(answered)
+        let writes = try await sent(host)
+        XCTAssertEqual(writes, Array(repeating: Decision(id: "other", allow: false), count: 2))
+    }
+
+    @MainActor
     func testRejectedProjectDecisionCanBeRetriedManually() async throws {
         let host = ApprovalHost(needs: [need(project)], project: [project])
         let model = Workspace(vault: MemoryVault(), transport: host)

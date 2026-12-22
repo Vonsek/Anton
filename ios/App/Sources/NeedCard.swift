@@ -16,7 +16,7 @@ struct NeedCard: View {
                 source(member: request.permission.member)
                 Text(verbatim: request.permission.tool).font(.headline)
                 if !request.permission.detail.isEmpty {
-                    Text(verbatim: request.permission.detail)
+                    Text(verbatim: Permission.visible(request.permission.detail))
                         .font(.callout.monospaced())
                         .foregroundStyle(.secondary)
                         .padding(8)
@@ -30,11 +30,17 @@ struct NeedCard: View {
                     } label: { Text(words("Deny")).frame(maxWidth: .infinity) }
                     .buttonStyle(.bordered)
                     .accessibilityLabel(words("Deny") + ", " + request.permission.tool)
-                    Button {
-                        Task { await desk.decideListed(request, allow: true) }
-                    } label: { Text(words("Allow")).frame(maxWidth: .infinity) }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityLabel(words("Allow") + ", " + request.permission.tool)
+                    if request.permission.needsOpening {
+                        Button { open(chat) } label: { Text(words("Show the whole request")).frame(maxWidth: .infinity) }
+                            .buttonStyle(.borderedProminent)
+                            .accessibilityLabel(words("Show the whole request") + ", " + request.permission.tool)
+                    } else {
+                        Button {
+                            Task { await desk.decideListed(request, allow: true) }
+                        } label: { Text(words("Allow")).frame(maxWidth: .infinity) }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityLabel(words("Allow") + ", " + request.permission.tool)
+                    }
                 }
                 .controlSize(.large)
                 .disabled(!desk.online || desk.working)

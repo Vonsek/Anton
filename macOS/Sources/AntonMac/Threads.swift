@@ -29,6 +29,11 @@ extension Words {
     func live(_ chat: ChatID, in state: JarvisState?) -> String? {
         let summary = chat == .jarvis ? state?.jarvisSummary : state?.team(chat.teamID ?? "")
         guard let team = summary else { return nil }
+        if let activity = team.live {
+            let now = state?.now ?? 0
+            let quiet = activity.quiet(at: now).map { self("Nothing new for {time}").replacingOccurrences(of: "{time}", with: $0) }
+            return join([sentence(activity, anton: withAnton(chat, state)), activity.elapsed(at: now), quiet])
+        }
         if team.isThinking || (team.isThread && team.working > 0) {
             return thinking(anton: withAnton(chat, state), activity: team.activity)
         }
@@ -47,6 +52,9 @@ extension Words {
     }
 
     func preview(_ row: ChatRow) -> String {
+        if let live = row.live {
+            return row.isJarvis || row.isThread ? phrase(live.key, live.object, or: live.short) : sentence(live, anton: false)
+        }
         if row.busy { return thinking(anton: row.isJarvis || row.isThread, activity: row.activity) }
         guard let last = row.last else {
             if row.isJarvis { return self("Your personal assistant") }
@@ -54,6 +62,35 @@ extension Words {
         }
         guard last.isFromOwner else { return Present.oneLine(last.text) }
         return self("You") + " · " + MessageContent.preview(last.text)
+    }
+
+    func step(_ step: LiveStep) -> String { phrase(step.key, step.object, or: step.text) }
+
+    /// The host's own text covers steps that are newer than this app.
+    private func phrase(_ key: String, _ object: String?, or text: String) -> String {
+        guard knows(key), object != nil || !key.contains("{object}") else { return text }
+        return self(key).replacingOccurrences(of: "{object}", with: object ?? "")
+    }
+
+    /// Who does what, as one sentence.
+    private func sentence(_ live: LiveActivity, anton: Bool) -> String {
+        let unnamed = live.member.isEmpty || live.member.lowercased() == "lead"
+        let name = anton ? "Anton" : unnamed ? self("Lead") : live.member
+        let template: String
+        var doing = ""
+        switch live.kind {
+        case "thinking": template = self("{name} is thinking…")
+        case "starting": template = self("{name} is starting…")
+        default:
+            guard knows(live.key), live.object != nil || !live.key.contains("{object}") else { return live.text }
+            template = self("{name} is {step}")
+            // Only the phrase starts in lower case, never the file name in it.
+            let words = self(live.key)
+            doing = (words.prefix(1).lowercased() + words.dropFirst()).replacingOccurrences(of: "{object}", with: live.object ?? "")
+        }
+        // A name or file can hold braces, so neither is searched for slots.
+        return template.components(separatedBy: "{name}")
+            .map { $0.replacingOccurrences(of: "{step}", with: doing) }.joined(separator: name)
     }
 
     private func thinking(anton: Bool, activity: String?) -> String {
@@ -87,5 +124,63 @@ struct NewThreadChoices: View {
                 }
             }
         }
+    }
+}
+
+/// The live line. A tap lists the steps behind it when the host sends them.
+struct LiveLine: View {
+    @ObservedObject var model: Workspace
+    @Environment(\.words) private var words
+    let text: String
+    @State private var open = false
+
+    private var count: Int { model.activity?.steps ?? 0 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if count > 0 {
+                Button { open.toggle() } label: {
+                    HStack(spacing: 6) {
+                        Text(verbatim: text).lineLimit(2).multilineTextAlignment(.leading)
+                        Image(systemName: open ? "chevron.up" : "chevron.down").font(.caption).accessibilityHidden(true)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(words(open ? "Hide steps" : "Show steps"))
+            } else {
+                Text(verbatim: text).lineLimit(2)
+            }
+            if open && count > 0 {
+                let steps = model.steps
+                if steps.count > 5 {
+                    ScrollView { list(steps) }.frame(height: 140).defaultScrollAnchor(.bottom)
+                } else {
+                    list(steps)
+                }
+            }
+        }
+        .foregroundStyle(.secondary)
+        .task(id: open ? model.state.snapshot?.now : nil) {
+            if open { await model.loadSteps() }
+        }
+        .onChange(of: model.chat) { _, _ in open = false }
+    }
+
+    private func list(_ steps: [LiveStep]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !steps.isEmpty && count > steps.count {
+                Text(verbatim: words("{count} more").replacingOccurrences(of: "{count}", with: "\(count - steps.count)"))
+            }
+            ForEach(Array(steps.enumerated()), id: \.offset) { _, step in
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    Text(Date(timeIntervalSince1970: Double(step.at) / 1000), style: .time).monospacedDigit()
+                    Text(verbatim: words.step(step)).lineLimit(1).truncationMode(.middle)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

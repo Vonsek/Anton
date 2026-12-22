@@ -111,6 +111,14 @@ struct Service: Sendable {
     let transport: HostTransport
 
     func decode<T: Decodable>(_ type: T.Type, _ request: URLRequest) async throws -> T {
+        // The same request, and so the same ID, is sent again to a full queue.
+        for pause in [500, 2_000] {
+            let (status, data) = try await transport.load(request)
+            guard Response.canRepeat(request, after: status) else {
+                return try Response.decode(type, status: status, body: data)
+            }
+            try await Task.sleep(for: .milliseconds(pause))
+        }
         let (status, data) = try await transport.load(request)
         return try Response.decode(type, status: status, body: data)
     }

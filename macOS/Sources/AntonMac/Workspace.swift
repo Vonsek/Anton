@@ -209,8 +209,21 @@ final class Workspace: ObservableObject {
     }
 
     func decideListed(_ request: Approval, allow: Bool) async {
+        // A list only shows the heading, so a longer request is allowed in its chat.
+        guard !allow || !request.permission.needsOpening else { return }
         guard state.urgentNeeds.contains(where: { listedApproval(for: $0) == request }) else { return }
         await answer(request, allow: allow)
+    }
+
+    /// A notification never shows the request, so it can only refuse it.
+    /// Returns false while the request still waits for an answer.
+    func denyFromNotification(_ id: String) async -> Bool {
+        if paired { await refresh() } else { await restore() }
+        guard paired, state.failures == 0, state.snapshot != nil else { return false }
+        if let request = state.urgentNeeds.lazy.compactMap({ self.listedApproval(for: $0) }).first(where: { $0.id == id }) {
+            await decideListed(request, allow: false)
+        }
+        return !state.urgentNeeds.contains { $0.permission?.id == id }
     }
 
     func listedInterruption(for need: Need) -> Interruption? { pendingIssue(need) }
@@ -416,6 +429,7 @@ final class Workspace: ObservableObject {
         requested = [:]
         unconfirmed = [:]
         threadRequest = nil
+        homeActivity = nil
         resumed = []
         answered = []
         pendingResource = nil
@@ -434,6 +448,7 @@ final class Workspace: ObservableObject {
             if paired { disconnect() }
             alert = "The connection was refused. Check your settings on Windows."
         case .decoding?: alert = "The server returned an unexpected response."
+        case .busy?: alert = JarvisError.busy.message
         default: alert = fallback
         }
     }
@@ -597,6 +612,8 @@ final class Workspace: ObservableObject {
             try await service.action(service.api.read(team: team, through: message))
         } catch {
             guard generation == identity, requested[target] == message else { return }
+            // Asking again cannot change a refusal. The next poll shows if the link is off.
+            if case .refused? = error as? JarvisError { return }
             requested[target] = nil
             guard !Task.isCancelled, chat == target else { return }
             fail(error, fallback: "The Windows PC could not perform this action.")
@@ -779,6 +796,25 @@ final class Workspace: ObservableObject {
             working = false
             await refresh()
         }
+    }
+
+    var activity: LiveActivity? { state.teamID(for: chat).flatMap { state.current?.team($0) }?.live }
+
+    // The dashboard leaves out the steps. A project's own poll has them, and the
+    // main chat asks for them only while its list is open.
+    @Published private var homeActivity: LiveActivity?
+    var steps: [LiveStep] {
+        guard let activity else { return [] }
+        if !activity.recent.isEmpty || chat != .jarvis { return activity.recent }
+        return homeActivity?.startedAt == activity.startedAt ? homeActivity?.recent ?? [] : []
+    }
+
+    func loadSteps() async {
+        guard chat == .jarvis, let service, online, let home = state.teamID(for: .jarvis), activity != nil else { return }
+        let identity = generation
+        guard let team = try? await service.decode(TeamDetail.self, service.api.team(home)),
+              identity == generation, team.id == home, !Task.isCancelled else { return }
+        homeActivity = team.live
     }
 
     func stopWork() async {

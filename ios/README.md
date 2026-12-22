@@ -52,7 +52,7 @@ Checked against Sideloadly 0.80.0 and its website on 22 December 2026. The site 
 
 The app shows the main chat, threads and projects. It handles approvals, attachments, dictation, search, earlier messages and project goals. The app follows the phone's language, and you can choose any of the 21 languages in **Settings**.
 
-Notifications come from a background check that iOS schedules. They can be late, and they stop while Tailscale is off or the app is force quit.
+Notifications come from a background check that iOS schedules. They never show the request itself, so they offer **Deny** but not **Allow**. They can be late, and they stop while Tailscale is off or the app is force quit.
 
 ## How the code is shared
 

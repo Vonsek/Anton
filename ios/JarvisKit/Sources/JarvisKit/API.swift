@@ -184,6 +184,10 @@ public enum JarvisError: Error, Equatable, Sendable {
     case unauthorized
     /// 403: the phone app is switched off in Jarvis on the PC.
     case switchedOff(String)
+    /// 403 with a JSON error: this one command is refused. The pairing still works.
+    case refused(String)
+    /// 503: the PC has not started on the request, so the same one can be sent again.
+    case busy
     /// The PC answered with `{"error": "…"}`.
     case server(String)
     case badStatus(Int)
@@ -194,7 +198,8 @@ public enum JarvisError: Error, Equatable, Sendable {
     public var message: String {
         switch self {
         case .unauthorized, .switchedOff: return "The connection was refused. Check your settings on Windows."
-        case .server, .badStatus: return "The Windows PC could not perform this action."
+        case .busy: return "The computer is busy. Try again in a moment."
+        case .server, .badStatus, .refused: return "The Windows PC could not perform this action."
         case .decoding: return "The server returned an unexpected response."
         case .offline(let text): return text
         }
@@ -233,15 +238,26 @@ public enum Response {
         case 401:
             throw JarvisError.unauthorized
         case 403:
+            if let problem = problem(body) { throw JarvisError.refused(problem) }
             let text = String(data: body, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw JarvisError.switchedOff(text.hasPrefix("<") ? "" : text)
+        case 503:
+            throw JarvisError.busy
         default:
-            if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-               let text = obj["error"] as? String, !text.isEmpty {
-                throw JarvisError.server(text)
-            }
+            if let problem = problem(body) { throw JarvisError.server(problem) }
             throw JarvisError.badStatus(status)
         }
+    }
+
+    private static func problem(_ body: Data) -> String? {
+        let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        guard let text = fields?["error"] as? String, !text.isEmpty else { return nil }
+        return text
+    }
+
+    /// Only a request that the host can recognize is sent again by itself.
+    public static func canRepeat(_ request: URLRequest, after status: Int) -> Bool {
+        status == 503 && ["Idempotency-Key", "X-Anton-Upload-ID"].contains { request.value(forHTTPHeaderField: $0) != nil }
     }
 
     public static func decode<T: Decodable>(_ type: T.Type, status: Int, body: Data) throws -> T {

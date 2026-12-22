@@ -15,6 +15,7 @@ public struct ChatRow: Identifiable, Equatable, Sendable {
     public var isThread = false
     public var project: String? = nil
     public var activity: String? = nil
+    public var live: LiveActivity? = nil
 }
 
 /// One bubble in a chat.
@@ -33,7 +34,7 @@ extension TeamSummary {
     /// The host's summary also counts a member that waits for approval. The
     /// members show who really works, and those are the ones Stop can interrupt.
     func following(_ detail: TeamDetail) -> TeamSummary {
-        guard !detail.members.isEmpty else { return self }
+        guard !detail.members.isEmpty else { return settled }
         let active = detail.members.filter { $0.status == "working" }
         let lead = active.first { $0.isLead || isThread }
         var team = self
@@ -42,6 +43,19 @@ extension TeamSummary {
         team.leadBusy = lead != nil
         team.quickAnswering = quickAnswering && !active.isEmpty
         team.activity = ([lead].compactMap { $0 } + active).lazy.compactMap { Present.nonEmpty($0.activity) }.first
+        let now = detail.live ?? live
+        team.live = active.isEmpty || now?.waiting == true ? nil : now
+        return team
+    }
+
+    /// The approval card already says what an agent waits for. It is not work.
+    var settled: TeamSummary {
+        guard live?.waiting == true else { return self }
+        var team = self
+        team.live = nil
+        team.leadBusy = false
+        team.working = max(0, working - 1)
+        team.activity = nil
         return team
     }
 }
@@ -52,13 +66,14 @@ public enum Present {
         let j = s.jarvisSummary
         var rows = [ChatRow(
             id: .jarvis, name: "Anton", last: s.jarvis.last, unread: j?.unread ?? 0,
-            status: nil, busy: j?.isThinking ?? false, isJarvis: true, activity: nonEmpty(j?.activity)
+            status: nil, busy: j?.isThinking == true || j?.live != nil, isJarvis: true, activity: nonEmpty(j?.activity),
+            live: j?.live
         )]
         for t in s.teams where !t.isJarvis {
             rows.append(ChatRow(
                 id: .team(t.id), name: t.name, last: t.last, unread: t.unread,
-                status: t.launched ? t.status : "off", busy: t.isThinking, isJarvis: false,
-                isThread: t.isThread, project: nonEmpty(t.project), activity: nonEmpty(t.activity)
+                status: t.launched ? t.status : "off", busy: t.isThinking || t.live != nil, isJarvis: false,
+                isThread: t.isThread, project: nonEmpty(t.project), activity: nonEmpty(t.activity), live: t.live
             ))
         }
         return rows

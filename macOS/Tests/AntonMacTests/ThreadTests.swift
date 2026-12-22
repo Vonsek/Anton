@@ -7,6 +7,8 @@ private actor ThreadHost: HostTransport {
     private(set) var writes: [(path: String, body: [String: String], delivery: String?)] = []
     private var threads = ["home-a"]
     private var dropSay = false
+    private var refusals = [Int]()
+    func refuse(_ statuses: [Int]) { refusals = statuses }
     private var dropThread = false
     private var older = false
     func loseNextThread() { dropThread = true }
@@ -47,6 +49,8 @@ private actor ThreadHost: HostTransport {
         case "/api/archive-thread":
             threads.removeAll { $0 == writes.last?.body["team"] }
             return (200, Data(#"{"ok":true}"#.utf8))
+        case "/api/say" where !refusals.isEmpty:
+            return (refusals.removeFirst(), Data(#"{"error":"Refused"}"#.utf8))
         case "/api/say" where dropSay:
             dropSay = false
             throw URLError(.networkConnectionLost)
@@ -215,6 +219,48 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(Words("en").live(chat, in: model.state.snapshot), "Anton is thinking… · Reads a file")
         XCTAssertNil(words.live(.jarvis, in: model.state.snapshot))
         XCTAssertEqual(Words("en").status(.team("p"), in: model.state.snapshot), "Ready")
+    }
+
+    @MainActor
+    func testAFullQueueIsRetriedWithTheSameIDButARefusalIsNot() async {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await host.refuse([503])
+        model.draft.text = "Hello"
+        await model.send()
+        XCTAssertNil(model.alert)
+        XCTAssertTrue(model.draft.text.isEmpty)
+        await host.refuse([403])
+        model.draft.text = "Again"
+        await model.send()
+        XCTAssertNotNil(model.alert)
+        XCTAssertTrue(model.paired, "one refused command does not end the pairing")
+        XCTAssertEqual(model.draft.text, "Again")
+        let sent = await host.writes.filter { $0.path == "/api/say" }
+        XCTAssertEqual(sent.map { $0.body["text"] }, ["Hello", "Hello", "Again"])
+        XCTAssertEqual(sent[0].delivery, sent[1].delivery)
+    }
+
+    func testLiveActivityReadsAsASentenceInTheOwnersLanguage() throws {
+        func state(_ live: String, thread: Bool) throws -> AppState {
+            let host = #"{"now":121000,"teams":[{"id":"p","name":"Atlas","launched":true,"lead_busy":true,"thread":\#(thread),"live":\#(live)}]}"#
+            var state = AppState()
+            state.snapshot = try Response.decode(JarvisState.self, status: 200, body: Data(host.utf8))
+            return state
+        }
+        let tests = #"{"kind":"test","key":"Running tests","text":"Astrid kör tester","short":"Kör tester","member":"Astrid","started_at":1000,"updated_at":120000}"#
+        let file = #"{"kind":"read","key":"Reading {object}","object":"{name}.rs","member":"lead","started_at":1000,"updated_at":1000,"steps_more":true}"#
+        let newer = #"{"kind":"fly","key":"Flying","text":"Astrid flyger","short":"Flyger","member":"Astrid","updated_at":120000}"#
+        let en = Words("en"), sv = Words("sv"), chat = ChatID.team("p")
+        let thread = try state(tests, thread: true), project = try state(tests, thread: false)
+        XCTAssertEqual(en.live(chat, in: thread.current), "Anton is running tests · 2 min")
+        XCTAssertEqual(sv.live(chat, in: thread.current), "Anton kör tester · 2 min")
+        XCTAssertEqual(en.live(chat, in: project.current), "Astrid is running tests · 2 min")
+        XCTAssertEqual(en.preview(try XCTUnwrap(thread.rows.last)), "Running tests")
+        XCTAssertEqual(en.preview(try XCTUnwrap(project.rows.last)), "Astrid is running tests")
+        XCTAssertEqual(en.live(chat, in: try state(file, thread: false).current), "Lead is reading {name}.rs · 2 min+ · Nothing new for 2 min")
+        XCTAssertEqual(en.live(chat, in: try state(newer, thread: false).current), "Astrid flyger", "the host's text covers new steps")
     }
 
     func testOnlyWorkingMembersMakeAnOpenConversationLive() throws {

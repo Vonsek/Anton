@@ -64,6 +64,8 @@ struct Words {
         return row[index]
     }
 
+    func knows(_ key: String) -> Bool { catalog.messages[key] != nil }
+
     func status(_ value: String?) -> String {
         switch value {
         case "off": return self("Stopped")

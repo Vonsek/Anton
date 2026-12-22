@@ -162,7 +162,7 @@ struct ChatView: View {
                         .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !reduceMotion)
                         .foregroundStyle(ChatPalette.action)
                         .accessibilityHidden(true)
-                    Text(verbatim: live).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                    LiveLine(model: desk, text: live).font(.subheadline)
                     Spacer(minLength: 4)
                     Button(words("Stop")) { Task { await desk.stopWork() } }
                         .buttonStyle(.bordered)

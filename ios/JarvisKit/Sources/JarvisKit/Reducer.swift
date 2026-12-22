@@ -43,11 +43,14 @@ public struct AppState: Equatable, Sendable {
 
     public init() {}
 
-    /// The snapshot, with the open conversation's activity taken from its members.
+    /// The snapshot without agents that only wait for a decision. The open
+    /// conversation's activity comes from its members.
     public var current: JarvisState? {
-        guard var state = snapshot, let detail,
-              let index = state.teams.firstIndex(where: { $0.id == detail.id }) else { return snapshot }
-        state.teams[index] = state.teams[index].following(detail)
+        guard var state = snapshot else { return nil }
+        state.teams = state.teams.map { team in
+            if let detail, detail.id == team.id { return team.following(detail) }
+            return team.settled
+        }
         return state
     }
 

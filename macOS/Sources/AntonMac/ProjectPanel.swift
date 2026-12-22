@@ -10,7 +10,9 @@ struct PermissionView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label(words("Waiting for approval"), systemImage: "hand.raised").font(.headline)
             Text(verbatim: request.permission.tool).fontWeight(.medium)
-            Text(verbatim: request.permission.detail).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: Permission.visible(request.permission.detail))
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if let full = request.permission.full { RequestText(text: Permission.visible(full)).id(request.id) }
             HStack {
                 Button(words("Allow")) { decide(true) }.buttonStyle(.borderedProminent)
                 Button(words("Deny")) { decide(false) }
@@ -21,6 +23,30 @@ struct PermissionView: View {
 
     private func decide(_ allowed: Bool) {
         Task { await model.decide(request, allow: allowed) }
+    }
+}
+
+/// Everything that would be allowed. A long request scrolls in its own box.
+private struct RequestText: View {
+    let text: String
+
+    var body: some View {
+        Group {
+            if text.count > 300 || text.filter({ $0 == "\n" }).count > 7 {
+                ScrollView { content }.frame(height: 180).scrollIndicatorsFlash(onAppear: true)
+            } else {
+                content
+            }
+        }
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+        // Code keeps its order when the app's language is written from the right.
+        .environment(\.layoutDirection, .leftToRight)
+    }
+
+    private var content: some View {
+        Text(verbatim: text).font(.callout.monospaced()).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(10).frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

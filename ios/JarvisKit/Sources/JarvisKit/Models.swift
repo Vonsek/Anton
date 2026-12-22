@@ -66,18 +66,41 @@ public struct Permission: Decodable, Equatable, Hashable, Identifiable, Sendable
     public var member: String
     public var tool: String
     public var detail: String
+    /// The whole request when `detail` is only a short heading.
+    public var full: String?
     public var at: Int64
 
-    public init(id: String, team: String, member: String, tool: String, detail: String, at: Int64) {
+    /// The heading alone does not say everything that would be allowed. Hosts
+    /// without `full` cut a long heading and end it with an ellipsis.
+    public var needsOpening: Bool { full != nil || detail.hasSuffix("…") }
+
+    /// Text without anything hidden. The host escapes `full` the same way, but
+    /// sends a short request only as `detail`.
+    public static func visible(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        for scalar in text.unicodeScalars {
+            switch scalar.value {
+            case 0xA: out.append(scalar)
+            case 0..<0x20, 0x7F...0x9F, 0xAD, 0x61C, 0x180E, 0x200B...0x200F, 0x2028...0x202E, 0x2060...0x206F, 0xFEFF, 0xE0000...0xE007F:
+                let code = String(scalar.value, radix: 16)
+                out.append(contentsOf: ("\\u" + String(repeating: "0", count: max(0, 4 - code.count)) + code).unicodeScalars)
+            default: out.append(scalar)
+            }
+        }
+        return String(out)
+    }
+
+    public init(id: String, team: String, member: String, tool: String, detail: String, full: String? = nil, at: Int64) {
         self.id = id
         self.team = team
         self.member = member
         self.tool = tool
         self.detail = detail
+        self.full = full
         self.at = at
     }
 
-    enum CodingKeys: String, CodingKey { case id, team, member, tool, detail, at }
+    enum CodingKeys: String, CodingKey { case id, team, member, tool, detail, full, at }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -86,6 +109,8 @@ public struct Permission: Decodable, Equatable, Hashable, Identifiable, Sendable
         member = c.value(.member, "")
         tool = c.value(.tool, "")
         detail = c.value(.detail, "")
+        // An unreadable request must never look like a complete short one.
+        full = try c.decodeIfPresent(String.self, forKey: .full)
         at = c.value(.at, 0)
     }
 }
@@ -157,6 +182,8 @@ public struct TeamSummary: Decodable, Equatable, Identifiable, Sendable {
     public var quickAnswering: Bool
     /// One of several conversations with Anton. Older hosts omit the field.
     public var thread: Bool?
+    /// What the agent does now. Older hosts omit it, and an idle one has none.
+    public var live: LiveActivity?
     /// The folder name of a thread that works in a project.
     public var project: String?
 
@@ -166,7 +193,7 @@ public struct TeamSummary: Decodable, Equatable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, launched, status, headline, working, members, unread, jarvis, activity, phase, last, leadBusy
-        case quickAnswering, thread, project
+        case quickAnswering, thread, project, live
     }
 
     public init(from decoder: Decoder) throws {
@@ -187,6 +214,7 @@ public struct TeamSummary: Decodable, Equatable, Identifiable, Sendable {
         quickAnswering = c.value(.quickAnswering, false)
         thread = c.value(.thread, nil as Bool?)
         project = c.value(.project, nil as String?)
+        live = c.value(.live, nil as LiveActivity?)
     }
 }
 
@@ -371,8 +399,10 @@ public struct TeamDetail: Decodable, Equatable, Sendable {
     public var tasks: [TaskItem]
     public var logs: [LogItem]
     public var perms: [Permission]
+    /// Includes the latest steps.
+    public var live: LiveActivity?
 
-    enum CodingKeys: String, CodingKey { case id, name, launched, status, headline, members, messages, tasks, logs, perms, goal, roadmap, roadmapError }
+    enum CodingKeys: String, CodingKey { case id, name, launched, status, headline, members, messages, tasks, logs, perms, goal, roadmap, roadmapError, live }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -389,6 +419,7 @@ public struct TeamDetail: Decodable, Equatable, Sendable {
         tasks = c.value(.tasks, [])
         logs = c.value(.logs, [])
         perms = c.value(.perms, [])
+        live = c.value(.live, nil as LiveActivity?)
     }
 }
 

@@ -25,6 +25,10 @@ final class AppModel {
 
     @ObservationIgnored private let recorder = Recorder()
 
+    init() {
+        attention.onDeny { [desk] id in await desk.denyFromNotification(id) }
+    }
+
     var words: Words { Words(UserDefaults.standard.string(forKey: "language") ?? "en") }
 
     // MARK: - Polling

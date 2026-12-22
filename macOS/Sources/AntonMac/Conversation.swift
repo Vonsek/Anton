@@ -131,7 +131,7 @@ struct Conversation: View {
             if let live = words.live(model.chat, in: model.state.current) {
                 HStack {
                     Horizon(phase: selected?.phase ?? "Tänker").frame(width: 38, height: 30)
-                    Text(verbatim: live).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                    LiveLine(model: model, text: live)
                     Spacer()
                     Button(words("Stop")) { Task { await model.stopWork() } }
                         .disabled(!model.online || model.working)
