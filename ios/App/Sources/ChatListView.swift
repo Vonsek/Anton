@@ -254,6 +254,9 @@ struct ChatListView: View {
                     .foregroundStyle(ChatPalette.action)
                 }
                 .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                // A plain button ignores touches between its lines of text.
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
