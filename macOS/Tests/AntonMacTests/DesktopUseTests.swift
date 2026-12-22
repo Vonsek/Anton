@@ -62,10 +62,11 @@ private final class Drag: NSObject, NSDraggingInfo {
     var numberOfValidItemsForDrop = 1
     var springLoadingHighlight: NSSpringLoadingHighlight { .none }
     func slideDraggedImage(to screenPoint: NSPoint) {}
+    func namesOfPromisedFilesDropped(atDestination dropDestination: URL) -> [String]? { nil }
     func resetSpringLoading() {}
     func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass],
                                 searchOptions: [NSPasteboard.ReadingOptionKey: Any],
-                                using block: (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+                                using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
 }
 
 final class DesktopUseTests: XCTestCase {
@@ -256,6 +257,27 @@ final class DesktopUseTests: XCTestCase {
     }
 
     @MainActor
+    func testTheConversationScrollsWithThePointerOverWideCode() async throws {
+        let wide = "```\n" + String(repeating: "tide ", count: 80) + "\n```\n"
+        let window = self.window(ScrollView { MessageBody(text: wide + String(repeating: "Line\n", count: 60), mine: false) },
+                                 size: CGSize(width: 420, height: 300))
+        defer { window.close() }
+        window.orderFrontRegardless()
+        try await settle(window)
+        let root = try XCTUnwrap(window.contentView)
+        let page = try XCTUnwrap(find(NSScrollView.self, in: root))
+        let code = try XCTUnwrap(find(NSScrollView.self, in: try XCTUnwrap(page.documentView)), "wide code scrolls sideways")
+        let point = code.convert(CGPoint(x: code.bounds.midX, y: code.bounds.midY), to: nil)
+        let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -60, wheel2: 0, wheel3: 0))
+        let start = page.contentView.bounds.origin.y
+        for _ in 0..<3 {
+            root.hitTest(point)?.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
+            try await Task.sleep(for: .milliseconds(120))
+        }
+        XCTAssertNotEqual(page.contentView.bounds.origin.y, start)
+    }
+
+    @MainActor
     func testTheReasonForALostConnectionIsShown() async throws {
         var pictures = [Data]()
         for code in [URLError.Code.timedOut, .cannotFindHost] {
@@ -395,20 +417,22 @@ final class DesktopUseTests: XCTestCase {
         window.contentView?.displayIfNeeded()
     }
 
+    /// The test process is not the active app, so the view gets the click directly.
     @MainActor
     private func click(_ window: NSWindow, _ point: CGPoint) {
+        guard let view = window.contentView?.hitTest(point) else { return }
         for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             guard let event = NSEvent.mouseEvent(
                 with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                 windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
-            window.sendEvent(event)
+            if kind == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
         }
     }
 
     @MainActor
     private func picture(_ view: some View, size: CGSize = CGSize(width: 1120, height: 760), language: String = "en",
                          dark: Bool = false, save name: String? = nil) async throws -> Data {
-        let window = window(view, size: size, language: language, dark: dark)
+        let window = self.window(view, size: size, language: language, dark: dark)
         defer { window.contentView = nil }
         try await settle(window)
         let root = try XCTUnwrap(window.contentView)
