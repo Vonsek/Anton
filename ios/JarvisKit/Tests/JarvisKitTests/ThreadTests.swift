@@ -38,6 +38,7 @@ final class ThreadTests: XCTestCase {
     func testOlderHostsKeepTheirProjectsAndOfferNoThreads() throws {
         let snapshot = try Fixture.state()
         XCTAssertFalse(snapshot.supportsThreads)
+        XCTAssertTrue(snapshot.projects.isEmpty)
         XCTAssertTrue(Present.threads(snapshot).isEmpty)
         XCTAssertEqual(Present.chatRows(snapshot).count, 3)
     }
@@ -73,6 +74,8 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(api.newThread().url?.path, "/api/new-thread")
         XCTAssertEqual(try body(api.newThread()), [:])
         XCTAssertEqual(try body(api.newThread(project: "sample/project")), ["project": "sample/project"])
+        let id = UUID()
+        XCTAssertEqual(api.newThread(requestID: id).value(forHTTPHeaderField: "Idempotency-Key"), id.uuidString)
         XCTAssertEqual(api.archiveThread("home-b").url?.path, "/api/archive-thread")
         XCTAssertEqual(try body(api.archiveThread("home-b")), ["team": "home-b"])
     }

@@ -110,9 +110,12 @@ public struct API: Sendable {
         post(paused ? "api/pause-heavy" : "api/resume-heavy", [String: String]())
     }
 
-    /// The host only accepts a folder it already lists as a project.
-    public func newThread(project: String? = nil) -> URLRequest {
-        post("api/new-thread", project.map { ["project": $0] } ?? [String: String]())
+    /// The host only accepts a folder it already lists as a project. Repeating
+    /// a request with the same ID returns the thread it created the first time.
+    public func newThread(project: String? = nil, requestID: UUID = UUID()) -> URLRequest {
+        var request = post("api/new-thread", project.map { ["project": $0] } ?? [String: String]())
+        request.setValue(requestID.uuidString, forHTTPHeaderField: "Idempotency-Key")
+        return request
     }
 
     public func archiveThread(_ id: String) -> URLRequest {

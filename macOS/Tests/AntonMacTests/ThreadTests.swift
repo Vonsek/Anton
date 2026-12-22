@@ -7,7 +7,9 @@ private actor ThreadHost: HostTransport {
     private(set) var writes: [(path: String, body: [String: String], delivery: String?)] = []
     private var threads = ["home-a"]
     private var dropSay = false
+    private var dropThread = false
     private var older = false
+    func loseNextThread() { dropThread = true }
     func loseNextMessage() { dropSay = true }
     func emulateOlderHost() { older = true }
     func remove(_ id: String) { threads.removeAll { $0 == id } }
@@ -30,12 +32,17 @@ private actor ThreadHost: HostTransport {
             let rows = older ? "" : threads.map {
                 #",{"id":"\#($0)","name":"Ny tråd","launched":false,"thread":true,"project":"atlas","lead_busy":true,"activity":"Reads a file"}"#
             }.joined()
-            return (200, Data(#"{"jarvis_team":"home","teams":[{"id":"home","jarvis":true\#(flag)},{"id":"p","name":"Atlas","launched":true\#(flag)}\#(rows)],"jarvis":[]}"#.utf8))
+            let folders = older ? "" : #""projects":[{"path":"sample/project","name":"project"}],"#
+            return (200, Data(#"{\#(folders)"jarvis_team":"home","teams":[{"id":"home","jarvis":true\#(flag)},{"id":"p","name":"Atlas","launched":true\#(flag)}\#(rows)],"jarvis":[]}"#.utf8))
         case "/api/team":
             let id = request.url?.query?.replacingOccurrences(of: "id=", with: "") ?? ""
             return (200, Data(#"{"id":"\#(id)","launched":false,"messages":[]}"#.utf8))
         case "/api/new-thread":
-            threads.append("home-b")
+            if !threads.contains("home-b") { threads.append("home-b") }
+            if dropThread {
+                dropThread = false
+                throw URLError(.networkConnectionLost)
+            }
             return (200, Data(#"{"ok":true,"message":"home-b"}"#.utf8))
         case "/api/archive-thread":
             threads.removeAll { $0 == writes.last?.body["team"] }
@@ -69,6 +76,47 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(sent?.body["team"], "home-b")
         XCTAssertNotNil(sent?.delivery)
         XCTAssertTrue(model.draft.text.isEmpty)
+    }
+
+    @MainActor
+    func testARepeatedRequestAfterALostAnswerAsksForTheSameThread() async throws {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        let project = try XCTUnwrap(model.state.snapshot?.projects.first)
+        await host.loseNextThread()
+        await model.newThread(in: project)
+        XCTAssertEqual(model.chat, .jarvis)
+        await model.refresh()
+        await model.newThread(in: project)
+        XCTAssertEqual(model.chat, .team("home-b"))
+        await model.newThread(in: project)
+        let asked = await host.writes.filter { $0.path == "/api/new-thread" }
+        XCTAssertEqual(asked.map { $0.body["project"] }, Array(repeating: "sample/project", count: 3))
+        XCTAssertNotNil(asked[0].delivery)
+        XCTAssertEqual(asked[0].delivery, asked[1].delivery)
+        XCTAssertNotEqual(asked[1].delivery, asked[2].delivery, "the next thread is a new one")
+    }
+
+    @MainActor
+    func testDraftsAndPairingSurviveARestartButNotADisconnect() async {
+        let vault = MemoryVault()
+        let first = Workspace(vault: vault, transport: ThreadHost())
+        await first.pair(link)
+        first.draft.text = "Main"
+        await first.open(.team("home-a"))
+        first.draft.text = "Thread"
+
+        let second = Workspace(vault: vault, transport: ThreadHost())
+        await second.restore()
+        XCTAssertTrue(second.paired)
+        XCTAssertEqual(second.draft.text, "Main")
+        await second.open(.team("home-a"))
+        XCTAssertEqual(second.draft.text, "Thread")
+        await second.send()
+        XCTAssertEqual(vault.draftTexts, ["": "Main"])
+        second.disconnect()
+        XCTAssertTrue(vault.draftTexts.isEmpty)
     }
 
     @MainActor

@@ -45,6 +45,15 @@ protocol LinkVault {
     func read() throws -> Pairing?
     func save(_ link: Pairing) throws
     func clear() throws
+    /// Unsent text by project or thread ID, with an empty ID for the main chat.
+    var draftTexts: [String: String] { get }
+    func saveDrafts(_ texts: [String: String])
+}
+
+/// The Mac keeps drafts in memory only.
+extension LinkVault {
+    var draftTexts: [String: String] { [:] }
+    func saveDrafts(_ texts: [String: String]) {}
 }
 
 /// Store the host and key together, so editing preferences cannot redirect a saved key.

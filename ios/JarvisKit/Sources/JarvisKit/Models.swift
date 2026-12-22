@@ -227,8 +227,17 @@ public struct HostResources: Decodable, Equatable, Sendable {
 }
 
 /// `GET /api/state`: everything the chat list needs in one poll.
+/// A folder the owner already uses. A new thread can work in it.
+public struct HostProject: Decodable, Equatable, Identifiable, Sendable {
+    public var path: String
+    public var name: String
+    public var id: String { path }
+}
+
 public struct JarvisState: Decodable, Equatable, Sendable {
     public var teams: [TeamSummary]
+    /// Older hosts omit the list.
+    public var projects: [HostProject]
     public var needs: [Need]
     public var feed: [FeedItem]
     /// The owner's chat with Jarvis.
@@ -239,11 +248,12 @@ public struct JarvisState: Decodable, Equatable, Sendable {
     public var firstName: String?
     public var now: Int64
 
-    enum CodingKeys: String, CodingKey { case teams, needs, feed, jarvis, jarvisTeam, firstName, now, supportsReadThrough, resources }
+    enum CodingKeys: String, CodingKey { case teams, projects, needs, feed, jarvis, jarvisTeam, firstName, now, supportsReadThrough, resources }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         teams = c.value(.teams, [])
+        projects = c.value(.projects, [])
         needs = c.value(.needs, [])
         feed = c.value(.feed, [])
         jarvis = c.value(.jarvis, [])

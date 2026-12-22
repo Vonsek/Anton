@@ -33,7 +33,7 @@ final class Workspace: ObservableObject {
         let id = UUID()
         let contents: Draft
     }
-    @Published private var drafts: [ChatID: DraftRevision] = [:]
+    @Published private var drafts: [ChatID: DraftRevision] = [:] { didSet { keepDrafts() } }
     @Published var alert: String?
     private let vault: LinkVault
     private let transport: HostTransport
@@ -88,6 +88,17 @@ final class Workspace: ObservableObject {
             guard paired, drafts[chat]?.contents != newValue else { return }
             drafts[chat] = DraftRevision(contents: newValue)
         }
+    }
+
+    /// Keep unsent text through an app update. Files, quotes and edits belong
+    /// to this run, so an edit keeps the text that it set aside.
+    private func keepDrafts() {
+        var texts = [String: String]()
+        for (chat, revision) in drafts {
+            let kept = revision.contents.editing == nil ? revision.contents : beforeEdit[chat]
+            if let text = kept?.text, !text.isEmpty { texts[chat.teamID ?? ""] = text }
+        }
+        vault.saveDrafts(texts)
     }
 
     // A native picker may finish after a disconnect or a chat switch.
@@ -230,12 +241,18 @@ final class Workspace: ObservableObject {
 
     var supportsThreads: Bool { state.snapshot?.supportsThreads == true }
 
-    /// Opens the thread the host created. Nothing opens if the answer is lost.
-    func newThread() async {
+    private var threadRequest: (project: String?, id: UUID)?
+
+    /// Opens the thread the host created. Nothing opens if the answer is lost,
+    /// and asking again then returns that thread instead of a second one.
+    func newThread(in project: HostProject? = nil) async {
         guard supportsThreads else { return }
+        let folder = project?.path
+        let request = threadRequest.flatMap { $0.project == folder ? $0.id : nil } ?? UUID()
+        threadRequest = (folder, request)
         let identity = generation
         var created = ""
-        await runControl({ $0.newThread() }) { created = $0.message }
+        await runControl({ $0.newThread(project: folder, requestID: request) }) { created = $0.message }
         guard identity == generation, !created.isEmpty, !Task.isCancelled else { return }
         await open(.team(created))
     }
@@ -349,9 +366,14 @@ final class Workspace: ObservableObject {
         guard !paired, !working else { return }
         do {
             guard let saved = try vault.read() else { return }
+            var kept = [ChatID: DraftRevision]()
+            for (team, text) in vault.draftTexts {
+                kept[team.isEmpty ? .jarvis : .team(team)] = DraftRevision(contents: Draft(text: text))
+            }
+            drafts = kept
             service = Service(api: API(pairing: saved), transport: transport)
             await open(.jarvis)
-        } catch { alert = "Unable to open the Keychain on this Mac." }
+        } catch { alert = "Unable to open the Keychain." }
     }
 
     func pair(_ text: String) async {
@@ -370,7 +392,7 @@ final class Workspace: ObservableObject {
             guard identity == generation, !Task.isCancelled else { return }
             do { try vault.save(link) }
             catch {
-                alert = "Unable to open the Keychain on this Mac."
+                alert = "Unable to open the Keychain."
                 return
             }
             vault.saveRecovery(nil)
@@ -393,6 +415,7 @@ final class Workspace: ObservableObject {
         beforeEdit = [:]
         requested = [:]
         unconfirmed = [:]
+        threadRequest = nil
         resumed = []
         answered = []
         pendingResource = nil
@@ -402,7 +425,7 @@ final class Workspace: ObservableObject {
         _ = reduce(.unpaired)
         vault.saveRecovery(nil)
         do { try vault.clear() }
-        catch { alert = "Unable to open the Keychain on this Mac." }
+        catch { alert = "Unable to open the Keychain." }
     }
 
     private func fail(_ error: Error, fallback: String) {
@@ -417,6 +440,8 @@ final class Workspace: ObservableObject {
 
     func open(_ choice: ChatID) async {
         guard service != nil else { return }
+        // Any opened thread or project ends the wait for a lost answer.
+        if choice != .jarvis { threadRequest = nil }
         closeSearch()
         showLatest()
         navigation = UUID()

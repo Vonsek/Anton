@@ -172,8 +172,17 @@ struct Desktop: View {
         HStack {
             Text(words("Threads")).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
             Spacer(minLength: 0)
-            Button { Task { await model.newThread() } } label: {
-                Image(systemName: "plus").frame(width: 24, height: 24).contentShape(Rectangle())
+            Group {
+                if let projects = model.state.snapshot?.projects, !projects.isEmpty {
+                    Menu { NewThreadChoices(projects: projects) { project in Task { await model.newThread(in: project) } } } label: {
+                        Image(systemName: "plus").frame(width: 24, height: 24).contentShape(Rectangle())
+                    }
+                    .menuStyle(.button).menuIndicator(.hidden).fixedSize()
+                } else {
+                    Button { Task { await model.newThread() } } label: {
+                        Image(systemName: "plus").frame(width: 24, height: 24).contentShape(Rectangle())
+                    }
+                }
             }
             .buttonStyle(.plain).disabled(!model.online || model.working)
             .help(words("New thread") + " (⌘N)").accessibilityLabel(words("New thread"))

@@ -8,6 +8,8 @@ final class MemoryVault: LinkVault {
     var value: Pairing?
     var recoveryData: Data?
     func saveRecovery(_ data: Data?) { recoveryData = data }
+    var draftTexts: [String: String] = [:]
+    func saveDrafts(_ texts: [String: String]) { draftTexts = texts }
     func read() throws -> Pairing? { value }
     func save(_ link: Pairing) throws { value = link }
     func clear() throws { value = nil }

@@ -15,6 +15,7 @@ struct ChatListView: View {
     @State private var query = ""
 
     private func loadShared(open: Bool) {
+        guard Extras.sharing else { return }
         do {
             drafts = try SharedDraft.pending()
             if open && !showSettings && shared == nil { shared = drafts.first }
@@ -148,7 +149,7 @@ struct ChatListView: View {
                     HStack {
                         title("Threads")
                         Spacer()
-                        Button(words("New thread"), systemImage: "plus") { startThread() }
+                        newThreadButton
                             .buttonStyle(.bordered)
                             .disabled(!desk.online || desk.working)
                     }
@@ -171,9 +172,20 @@ struct ChatListView: View {
         .refreshable { await desk.refresh() }
     }
 
-    private func startThread() {
+    @ViewBuilder
+    private var newThreadButton: some View {
+        if let projects = desk.state.snapshot?.projects, !projects.isEmpty {
+            Menu(words("New thread"), systemImage: "plus") {
+                NewThreadChoices(projects: projects) { startThread(in: $0) }
+            }
+        } else {
+            Button(words("New thread"), systemImage: "plus") { startThread() }
+        }
+    }
+
+    private func startThread(in project: HostProject? = nil) {
         Task {
-            await desk.newThread()
+            await desk.newThread(in: project)
             if desk.inThread { path = [desk.chat] }
         }
     }

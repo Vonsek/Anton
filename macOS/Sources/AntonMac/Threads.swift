@@ -1,5 +1,6 @@
 import Foundation
 import JarvisKit
+import SwiftUI
 
 /// Names, previews and live status shared by the Mac and iPhone. Host
 /// placeholders are translated for display and never sent back to Windows.
@@ -66,5 +67,25 @@ extension Words {
 
     private func join(_ parts: [String?]) -> String {
         parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
+/// A new thread works on its own or in a folder that the host already knows.
+struct NewThreadChoices: View {
+    @Environment(\.words) private var words
+    let projects: [HostProject]
+    let start: (HostProject?) -> Void
+
+    var body: some View {
+        Button(words("New thread"), systemImage: "plus") { start(nil) }
+        Section(words("New thread in a project folder")) {
+            ForEach(projects) { project in
+                Button { start(project) } label: {
+                    Text(verbatim: project.name)
+                    Text(verbatim: project.path)
+                    Image(systemName: "folder")
+                }
+            }
+        }
     }
 }
