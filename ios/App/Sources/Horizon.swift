@@ -42,8 +42,11 @@ private struct DiskLoop: UIViewRepresentable {
 }
 
 struct GlodPoster: View {
+    // Image("glod-poster") only looks in the asset catalog, and this is a file in the bundle.
+    private static let still = UIImage(named: "glod-poster.png") ?? UIImage()
+
     var body: some View {
-        Image("glod-poster")
+        Image(uiImage: Self.still)
             .resizable()
             .aspectRatio(1.25, contentMode: .fit)
             .accessibilityHidden(true)

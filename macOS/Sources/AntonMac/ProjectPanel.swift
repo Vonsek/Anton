@@ -10,7 +10,8 @@ struct PermissionView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label(words("Waiting for approval"), systemImage: "hand.raised").font(.headline)
             Text(verbatim: words.tool(request.permission.tool)).fontWeight(.medium)
-            Text(verbatim: Permission.visible(request.permission.detail))
+            // The text font joins two hyphens into one dash, which would misstate a command.
+            Text(verbatim: Permission.visible(request.permission.detail)).font(.callout.monospaced())
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             if let full = request.permission.full { RequestText(text: Permission.visible(full)).id(request.id) }
             HStack {

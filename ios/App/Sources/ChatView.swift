@@ -43,11 +43,18 @@ struct ChatView: View {
         }
     }
 
+    /// The line above the composer says what happens now, so the title does not repeat it.
+    private var subtitle: String {
+        guard desk.online else { return words("Offline") }
+        guard words.live(chat, in: snapshot) != nil else { return words.status(chat, in: snapshot) }
+        return chat.teamID.flatMap { snapshot?.team($0)?.project } ?? words("Working")
+    }
+
     @ToolbarContentBuilder private var header: some ToolbarContent {
         ToolbarItem(placement: .principal) {
             VStack(spacing: 0) {
                 Text(verbatim: words.title(chat, in: snapshot)).font(.headline).lineLimit(1)
-                Text(verbatim: desk.online ? words.status(chat, in: snapshot) : words("Offline"))
+                Text(verbatim: subtitle)
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .accessibilityElement(children: .combine)

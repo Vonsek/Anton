@@ -9,6 +9,7 @@ final class PhoneFlowTests: XCTestCase {
     func testPairingThreadsMessagesAndDecisions() throws {
         guard let link = ProcessInfo.processInfo.environment["SAMPLE_LINK"] else { throw XCTSkip("No sample host") }
         continueAfterFailure = false
+        XCUIDevice.shared.appearance = .light
         let start = app
         start.launchArguments = ["-language", "en"]
         start.launch()
@@ -56,6 +57,15 @@ final class PhoneFlowTests: XCTestCase {
         app.buttons["Deny"].tap()
         XCTAssertTrue(allow.waitForNonExistence(timeout: 15))
         shot("8-answered")
+
+        app.navigationBars.buttons.firstMatch.tap()
+        XCUIDevice.shared.appearance = .dark
+        let main = button("Open the main conversation")
+        reveal(main, up: false)
+        shot("9-start-dark")
+        main.tap()
+        XCTAssertTrue(any("tide --month 3").waitForExistence(timeout: 15), "code has its own box")
+        shot("10-main-chat-dark")
     }
 
     private func button(_ text: String) -> XCUIElement {
