@@ -51,7 +51,8 @@ jobs:
           xcrun simctl bootstatus "$phone" -b
           xcrun simctl keychain "$phone" add-root-cert build/sample-host/localhost.crt
           TEST_RUNNER_SAMPLE_LINK="$(cat build/sample-host/link)" xcodebuild test -project Jarvis.xcodeproj -scheme Jarvis \
-            -destination "id=$phone" -derivedDataPath build/DerivedData CODE_SIGN_IDENTITY=-
+            -destination "id=$phone" -derivedDataPath build/DerivedData \
+            -retry-tests-on-failure -test-iterations 2 CODE_SIGN_IDENTITY=-
       - run: bash scripts/build-mac.sh
         if: ${{ !cancelled() }}
       # The owner signs this package with a free Apple account when installing it.

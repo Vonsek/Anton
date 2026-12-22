@@ -182,5 +182,7 @@ schemes:
         Jarvis: all
     test:
       targets: [AntonUITests]
+      # Attaching the debugger can time out in a Simulator that has just started.
+      debugEnabled: false
     archive:
       config: Release
