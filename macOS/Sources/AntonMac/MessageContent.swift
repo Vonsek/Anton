@@ -12,14 +12,18 @@ struct MessageContent {
     private static let marker = "Bifogad fil: "
 
     init(_ line: ThreadLine) {
-        guard line.isMine, line.text.contains(Self.marker) else {
-            caption = line.text
+        self.init(text: line.text, fromOwner: line.isMine)
+    }
+
+    init(text: String, fromOwner: Bool) {
+        guard fromOwner, text.contains(Self.marker) else {
+            caption = text
             filenames = []
             references = ""
             return
         }
 
-        var body = line.text[...]
+        var body = text[...]
         var start = body.endIndex
         var names: [String] = []
         while !body.isEmpty {
@@ -32,11 +36,22 @@ struct MessageContent {
         }
         caption = String(body)
         filenames = Array(names.reversed())
-        references = String(line.text[start...])
+        references = String(text[start...])
     }
 
     var visibleText: String {
         ([caption] + filenames).filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// List previews arrive on one line and can end halfway through a path.
+    static func preview(_ text: String) -> String {
+        let whole = text.replacingOccurrences(
+            of: #"(^| )Bifogad fil: ([A-Za-z]:[\\/]|[\\/]|uploads[\\/]).*…$"#, with: "…", options: .regularExpression
+        )
+        let content = MessageContent(
+            text: whole.replacingOccurrences(of: " " + marker, with: "\n" + marker), fromOwner: true
+        )
+        return Present.oneLine(content.filenames.isEmpty ? whole : content.visibleText)
     }
 
     func replacingCaption(_ text: String) -> String {

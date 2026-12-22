@@ -1,0 +1,185 @@
+import Foundation
+import JarvisKit
+import XCTest
+@testable import AntonMac
+
+private actor ThreadHost: HostTransport {
+    private(set) var writes: [(path: String, body: [String: String], delivery: String?)] = []
+    private var threads = ["home-a"]
+    private var dropSay = false
+    private var older = false
+    func loseNextMessage() { dropSay = true }
+    func emulateOlderHost() { older = true }
+    func remove(_ id: String) { threads.removeAll { $0 == id } }
+
+    private struct Fields: Decodable { let text: String?; let team: String?; let project: String? }
+
+    func load(_ request: URLRequest) async throws -> (Int, Data) {
+        let path = request.url?.path ?? ""
+        if let body = request.httpBody {
+            let fields = try JSONDecoder().decode(Fields.self, from: body)
+            var values = [String: String]()
+            values["text"] = fields.text
+            values["team"] = fields.team
+            values["project"] = fields.project
+            writes.append((path, values, request.value(forHTTPHeaderField: "Idempotency-Key")))
+        }
+        switch path {
+        case "/api/state":
+            let flag = older ? "" : #","thread":false"#
+            let rows = older ? "" : threads.map {
+                #",{"id":"\#($0)","name":"Ny tråd","launched":false,"thread":true,"project":"atlas","lead_busy":true,"activity":"Reads a file"}"#
+            }.joined()
+            return (200, Data(#"{"jarvis_team":"home","teams":[{"id":"home","jarvis":true\#(flag)},{"id":"p","name":"Atlas","launched":true\#(flag)}\#(rows)],"jarvis":[]}"#.utf8))
+        case "/api/team":
+            let id = request.url?.query?.replacingOccurrences(of: "id=", with: "") ?? ""
+            return (200, Data(#"{"id":"\#(id)","launched":false,"messages":[]}"#.utf8))
+        case "/api/new-thread":
+            threads.append("home-b")
+            return (200, Data(#"{"ok":true,"message":"home-b"}"#.utf8))
+        case "/api/archive-thread":
+            threads.removeAll { $0 == writes.last?.body["team"] }
+            return (200, Data(#"{"ok":true}"#.utf8))
+        case "/api/say" where dropSay:
+            dropSay = false
+            throw URLError(.networkConnectionLost)
+        default:
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+    }
+}
+
+final class ThreadTests: XCTestCase {
+    private let link = "https://pc.example.test/?k=" + String(repeating: "a", count: 64)
+
+    @MainActor
+    func testANewThreadOpensAndAcceptsAMessageWhileAnotherWorks() async {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        XCTAssertTrue(model.supportsThreads)
+        await model.newThread()
+        XCTAssertEqual(model.chat, .team("home-b"))
+        XCTAssertTrue(model.inThread)
+        model.draft.text = "Plan the trip"
+        XCTAssertTrue(model.canSend, "a thread starts with its first message")
+        await model.send()
+        let sent = await host.writes.last
+        XCTAssertEqual(sent?.path, "/api/say")
+        XCTAssertEqual(sent?.body["team"], "home-b")
+        XCTAssertNotNil(sent?.delivery)
+        XCTAssertTrue(model.draft.text.isEmpty)
+    }
+
+    @MainActor
+    func testEveryThreadKeepsItsOwnDraftAndArchiveRemovesOnlyOne() async {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.draft.text = "Main"
+        await model.open(.team("home-a"))
+        XCTAssertTrue(model.draft.text.isEmpty)
+        model.draft.text = "Thread"
+        await model.open(.jarvis)
+        XCTAssertEqual(model.draft.text, "Main")
+        await model.open(.team("home-a"))
+        XCTAssertEqual(model.draft.text, "Thread")
+        await model.archiveThread("home-a")
+        XCTAssertEqual(model.chat, .jarvis)
+        XCTAssertEqual(model.draft.text, "Main")
+        XCTAssertTrue(model.state.threads.isEmpty)
+        XCTAssertNil(model.alert)
+    }
+
+    @MainActor
+    func testAProjectCannotBeArchivedAsAThread() async {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.archiveThread("p")
+        let writes = await host.writes
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    @MainActor
+    func testAThreadArchivedElsewhereReturnsToTheMainChat() async {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("home-a"))
+        await host.remove("home-a")
+        await model.refresh()
+        XCTAssertEqual(model.chat, .jarvis)
+        XCTAssertEqual(model.alert, "The thread is archived")
+    }
+
+    @MainActor
+    func testOlderHostKeepsItsProjectsWithoutThreadControls() async {
+        let host = ThreadHost()
+        await host.emulateOlderHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        XCTAssertFalse(model.supportsThreads)
+        await model.newThread()
+        let writes = await host.writes
+        XCTAssertTrue(writes.isEmpty)
+        XCTAssertEqual(model.state.rows.map(\.name), ["Anton", "Atlas"])
+    }
+
+    @MainActor
+    func testSpokenTextIsSentOnceAndSurvivesALostAnswer() async {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await host.loseNextMessage()
+        await model.dictate("Call the garage", into: .jarvis)
+        XCTAssertEqual(model.draft.text, "Call the garage")
+        await model.send()
+        let sent = await host.writes.filter { $0.path == "/api/say" }
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent.first?.delivery, sent.last?.delivery, "the host can recognize the retry")
+        XCTAssertTrue(model.draft.text.isEmpty)
+    }
+
+    @MainActor
+    func testSpokenTextNeverSendsAnUnfinishedDraftOrLeavesItsThread() async {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.draft.text = "Unfinished"
+        await model.dictate("spoken", into: .jarvis)
+        XCTAssertEqual(model.draft.text, "Unfinished spoken")
+        await model.dictate("later", into: .team("home-a"))
+        let writes = await host.writes
+        XCTAssertTrue(writes.isEmpty)
+        await model.open(.team("home-a"))
+        XCTAssertEqual(model.draft.text, "later")
+    }
+
+    @MainActor
+    func testLiveStatusAndPlaceholderNameAreTranslated() async throws {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        let words = Words("sv"), chat = ChatID.team("home-a")
+        XCTAssertEqual(words.title(chat, in: model.state.snapshot), "Ny tråd")
+        XCTAssertEqual(Words("en").title(chat, in: model.state.snapshot), "New thread")
+        XCTAssertEqual(Words("en").live(chat, in: model.state.snapshot), "Anton is thinking… · Reads a file")
+        XCTAssertNil(words.live(.jarvis, in: model.state.snapshot))
+        XCTAssertEqual(Words("en").status(.team("p"), in: model.state.snapshot), "Ready")
+    }
+
+    func testDeviceLanguagePicksTheClosestCatalogLanguage() {
+        XCTAssertEqual(Words.closest(to: ["sv-SE", "en-US"]), "sv")
+        XCTAssertEqual(Words.closest(to: ["zh-Hant-TW"]), "zh-Hans")
+        XCTAssertEqual(Words.closest(to: ["xx", "fr-CA"]), "fr")
+        XCTAssertEqual(Words.closest(to: []), "en")
+    }
+
+    func testPreviewHidesUploadPathsEvenWhenTheyAreCut() {
+        let path = "C:\\data\\uploads\\home\\1750000000000-map.png"
+        XCTAssertEqual(MessageContent.preview("See this Bifogad fil: \(path)"), "See this map.png")
+        XCTAssertEqual(MessageContent.preview("See this Bifogad fil: C:\\data\\uplo…"), "See this…")
+        XCTAssertEqual(MessageContent.preview("Plain text"), "Plain text")
+    }
+}

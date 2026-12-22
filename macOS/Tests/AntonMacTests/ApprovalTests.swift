@@ -136,6 +136,24 @@ final class ApprovalTests: XCTestCase {
     }
 
     @MainActor
+    func testAListAnswersAnotherConversationButNotAChangedRequest() async throws {
+        let host = ApprovalHost(needs: [need(project)], project: [project])
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        XCTAssertNil(model.approval, "the main chat has nothing to approve")
+        let shown = try XCTUnwrap(model.state.urgentNeeds.first.flatMap { model.listedApproval(for: $0) })
+        await host.present([need(project.replacingOccurrences(of: "plan", with: "draft"))])
+        await model.refresh()
+        await model.decideListed(shown, allow: true)
+        let early = await host.decisions
+        XCTAssertTrue(early.isEmpty)
+        let changed = try XCTUnwrap(model.state.urgentNeeds.first.flatMap { model.listedApproval(for: $0) })
+        await model.decideListed(changed, allow: true)
+        let sent = await host.decisions
+        XCTAssertEqual(sent.count, 1)
+    }
+
+    @MainActor
     func testRejectedProjectDecisionCanBeRetriedManually() async throws {
         let host = ApprovalHost(needs: [need(project)], project: [project])
         let model = Workspace(vault: MemoryVault(), transport: host)

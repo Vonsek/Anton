@@ -28,6 +28,9 @@ struct AntonMac: App {
         .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button(words("New thread")) { Task { await model.newThread() } }
+                    .keyboardShortcut("n")
+                    .disabled(!model.supportsThreads || !model.online || model.working)
                 Button(words("Open the main conversation")) { Task { await model.open(.jarvis) } }
                     .keyboardShortcut("1")
                     .disabled(!model.paired)
@@ -37,16 +40,6 @@ struct AntonMac: App {
             }
         }
     }
-}
-
-struct Palette {
-    let dark: Bool
-    var surface: Color { dark ? Color(red: 0.036, green: 0.043, blue: 0.066) : Color(red: 0.982, green: 0.979, blue: 0.968) }
-    var rail: Color { dark ? Color(red: 0.062, green: 0.070, blue: 0.098) : Color(red: 0.945, green: 0.944, blue: 0.931) }
-    var copper: Color { dark ? Color(red: 1, green: 0.676, blue: 0.490) : Color(red: 0.65, green: 0.264, blue: 0.094) }
-    var mint: Color { dark ? Color(red: 0.454, green: 0.816, blue: 0.700) : Color(red: 0.083, green: 0.435, blue: 0.334) }
-    var raised: Color { dark ? Color.white.opacity(0.055) : .white }
-    var line: Color { Color.primary.opacity(0.09) }
 }
 
 struct Desktop: View {
@@ -78,7 +71,7 @@ struct Desktop: View {
                         problem
                         Conversation(model: model)
                     }
-                    if inspector && model.chat != .jarvis {
+                    if inspector && model.chat != .jarvis && !model.inThread {
                         Divider()
                         ProjectPanel(model: model).frame(width: 275)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
@@ -131,6 +124,7 @@ struct Desktop: View {
 
     private var sidebar: some View {
         let attention = model.chatsNeedingAttention
+        let projects = model.state.rows.filter { !$0.isJarvis && !$0.isThread }
         return VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 9) {
                 Horizon(phase: model.state.snapshot?.jarvisSummary?.phase).frame(width: 52, height: 42)
@@ -150,13 +144,14 @@ struct Desktop: View {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     chatButton(.jarvis, name: "Anton", busy: model.state.snapshot?.jarvisSummary?.leadBusy ?? false,
                                unread: model.state.snapshot?.jarvisSummary?.unread ?? 0, needsAttention: attention.contains(.jarvis))
+                    if model.supportsThreads { threadList(attention) }
                     Text(words("Projects")).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                         .padding(.leading, 12).padding(.top, 20).padding(.bottom, 6)
-                    ForEach(model.state.rows.filter { !$0.isJarvis }) { row in
+                    ForEach(projects) { row in
                         chatButton(row.id, name: row.name, busy: row.busy, unread: row.unread,
                                    needsAttention: attention.contains(row.id))
                     }
-                    if model.state.rows.count <= 1 {
+                    if projects.isEmpty {
                         Text(words("Projects will appear here when you start working with Anton."))
                             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                             .padding(.horizontal, 12)
@@ -173,15 +168,44 @@ struct Desktop: View {
         .background(palette.rail.ignoresSafeArea())
     }
 
-    private func chatButton(_ id: ChatID, name: String, busy: Bool, unread: Int, needsAttention: Bool) -> some View {
+    @ViewBuilder private func threadList(_ attention: Set<ChatID>) -> some View {
+        HStack {
+            Text(words("Threads")).font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Button { Task { await model.newThread() } } label: {
+                Image(systemName: "plus").frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).disabled(!model.online || model.working)
+            .help(words("New thread") + " (⌘N)").accessibilityLabel(words("New thread"))
+        }
+        .padding(.horizontal, 12).padding(.top, 20).padding(.bottom, 2)
+        ForEach(model.state.threads) { row in
+            chatButton(row.id, name: words.title(row), detail: row.project ?? "", busy: row.busy, unread: row.unread,
+                       needsAttention: attention.contains(row.id))
+                .help(words.status(row.id, in: model.state.snapshot))
+                .contextMenu {
+                    if let id = row.id.teamID {
+                        Button(words("Archive")) { Task { await model.archiveThread(id) } }
+                            .disabled(!model.online || model.working)
+                    }
+                }
+        }
+    }
+
+    private func chatButton(_ id: ChatID, name: String, detail: String = "", busy: Bool, unread: Int, needsAttention: Bool) -> some View {
         let active = id == model.chat
         return Button {
             Task { await model.open(id) }
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: id == .jarvis ? "bubble.left" : "folder")
+                Image(systemName: id == .jarvis || model.state.snapshot?.team(id.teamID ?? "")?.isThread == true ? "bubble.left" : "folder")
                     .frame(width: 17).foregroundStyle(active ? palette.copper : Color.secondary)
-                Text(verbatim: name).font(.body.weight(active ? .semibold : .regular)).lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(verbatim: name).font(.body.weight(active ? .semibold : .regular)).lineLimit(1)
+                    if !detail.isEmpty {
+                        Text(verbatim: detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                }
                 Spacer(minLength: 0)
                 if unread > 0 { Text("\(unread)").font(.caption.monospacedDigit()).foregroundStyle(palette.copper) }
                 if needsAttention {
@@ -191,7 +215,7 @@ struct Desktop: View {
                     Circle().fill(palette.mint).frame(width: 6, height: 6).accessibilityLabel(words("Working"))
                 }
             }
-            .padding(.horizontal, 12).frame(height: 39).contentShape(Rectangle())
+            .padding(.horizontal, 12).frame(height: detail.isEmpty ? 39 : 48).contentShape(Rectangle())
             .background(active ? palette.copper.opacity(0.13) : Color.clear, in: .rect(cornerRadius: 10))
         }
         .buttonStyle(.plain)
@@ -200,7 +224,7 @@ struct Desktop: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Text(verbatim: model.title).font(.headline).lineLimit(1)
+            Text(verbatim: words.title(model.chat, in: model.state.snapshot)).font(.headline).lineLimit(1)
             Spacer()
             HStack(spacing: 6) {
                 Circle().fill(model.online ? palette.mint : palette.copper).frame(width: 7, height: 7)
@@ -210,7 +234,13 @@ struct Desktop: View {
             if !model.online {
                 Button(words("Try again")) { Task { await model.refresh() } }
             }
-            if model.chat != .jarvis {
+            if model.inThread, let id = model.chat.teamID {
+                Button { Task { await model.archiveThread(id) } } label: {
+                    Image(systemName: "archivebox").font(.title3).padding(5)
+                }
+                .buttonStyle(.plain).disabled(!model.online || model.working)
+                .help(words("Archive")).accessibilityLabel(words("Archive"))
+            } else if model.chat != .jarvis {
                 Button { inspector.toggle() } label: {
                     Image(systemName: "sidebar.right").font(.title3).padding(5)
                 }

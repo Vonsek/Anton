@@ -128,16 +128,16 @@ struct Conversation: View {
                     }.controlSize(.regular).padding(.bottom, 8)
                 }
             }
-            if selected?.leadBusy == true {
+            if let live = words.live(model.chat, in: model.state.snapshot) {
                 HStack {
                     Horizon(phase: selected?.phase ?? "Tänker").frame(width: 38, height: 30)
-                    Text(words("Thinking…")).foregroundStyle(.secondary)
+                    Text(verbatim: live).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
                     Spacer()
                     Button(words("Stop")) { Task { await model.stopWork() } }
                         .disabled(!model.online || model.working)
                 }.padding(.bottom, 10)
             }
-            if selected?.launched == false, let id = model.chat.teamID {
+            if selected?.launched == false, !model.inThread, let id = model.chat.teamID {
                 HStack {
                     Text(words("Start the project to send a message.")).foregroundStyle(.secondary)
                     Button(words("Start")) { Task { await model.perform { $0.start(team: id) } } }
@@ -207,10 +207,11 @@ struct Conversation: View {
             VStack(alignment: line.isMine ? .trailing : .leading, spacing: 7) {
                 if !line.isMine {
                     HStack(spacing: 7) {
-                        if model.chat == .jarvis {
+                        if model.chat == .jarvis || model.inThread {
                             Horizon(phase: nil, still: true).frame(width: 35, height: 28)
                         }
-                        Text(verbatim: model.title).font(.headline)
+                        Text(verbatim: model.chat == .jarvis || model.inThread
+                             ? words.sender(line, in: model.chat, state: model.state.snapshot) : model.title).font(.headline)
                     }
                 }
                 VStack(alignment: .leading, spacing: 7) {

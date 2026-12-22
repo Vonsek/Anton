@@ -49,6 +49,15 @@ struct Words {
         index = catalog.languages.firstIndex(where: { $0.id == code }) ?? 0
     }
 
+    /// The catalog language closest to the device's own preferences.
+    static func closest(to preferred: [String] = Locale.preferredLanguages, catalog: LanguageCatalog = .shared) -> String {
+        func primary(_ tag: String) -> Substring { tag.prefix { $0 != "-" && $0 != "_" } }
+        for tag in preferred {
+            if let match = catalog.languages.first(where: { primary($0.id) == primary(tag) }) { return match.id }
+        }
+        return "en"
+    }
+
     func callAsFunction(_ key: String) -> String {
         guard let row = catalog.messages[key], row.indices.contains(index), !row[index].isEmpty
         else { return key }

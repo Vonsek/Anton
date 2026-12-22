@@ -78,6 +78,10 @@ final class Workspace: ObservableObject {
     }
     var lines: [ThreadLine] { previous?.rows ?? state.lines(for: chat) }
     var title: String { Present.title(for: chat, state: state.snapshot, detail: state.detail) }
+    /// A thread is a conversation with Anton, not with a project lead.
+    var inThread: Bool { chat.teamID.flatMap { state.snapshot?.team($0) }?.isThread == true }
+    /// Changes when a different computer is paired, so late results can be dropped.
+    var connectionID: UUID { generation }
     var draft: Draft {
         get { drafts[chat]?.contents ?? Draft() }
         set {
@@ -111,7 +115,7 @@ final class Workspace: ObservableObject {
     var canType: Bool { !working || draft.editing == nil }
     var canSend: Bool {
         online && !working && draft.hasContent && !state.isLoading(chat)
-            && (chat == .jarvis || state.detail?.launched == true)
+            && (chat == .jarvis || inThread || state.detail?.launched == true)
     }
 
     // A member can fail more than once. Bind a button to this specific
@@ -175,14 +179,38 @@ final class Workspace: ObservableObject {
 
     func decide(_ request: Approval, allow: Bool) async {
         guard approval == request else { return }
-        await runControl({ $0.decide(permission: request.id, allow: allow) }) {
+        await answer(request, allow: allow)
+    }
+
+    private func answer(_ request: Approval, allow: Bool) async {
+        await runControl({ $0.decide(permission: request.id, allow: allow) }) { _ in
             answered.insert(request.id)
             _ = reduce(.decided(permissionID: request.id))
         }
     }
 
+    // A list of conversations shows what is waiting in all of them. The need
+    // carries its own project, so the open chat is not part of the check.
+    func listedApproval(for need: Need) -> Approval? {
+        guard need.kind == .approve, let request = need.permission, validPermission(request, for: need.team) else { return nil }
+        let home = state.teamID(for: .jarvis)
+        return Approval(host: generation, chat: need.team == home ? .jarvis : .team(need.team), permission: request)
+    }
+
+    func decideListed(_ request: Approval, allow: Bool) async {
+        guard state.urgentNeeds.contains(where: { listedApproval(for: $0) == request }) else { return }
+        await answer(request, allow: allow)
+    }
+
+    func listedInterruption(for need: Need) -> Interruption? { pendingIssue(need) }
+
+    func retryListed(_ issue: Interruption) async {
+        guard state.urgentNeeds.contains(where: { pendingIssue($0) == issue }) else { return }
+        await resume(issue)
+    }
+
     var directInterruption: Interruption? {
-        guard chat == .jarvis, approval == nil, let home = state.teamID(for: chat) else { return nil }
+        guard chat == .jarvis || inThread, approval == nil, let home = state.teamID(for: chat) else { return nil }
         for need in state.urgentNeeds where need.team == home {
             if let issue = pendingIssue(need) { return issue }
         }
@@ -191,9 +219,54 @@ final class Workspace: ObservableObject {
 
     func retry(_ issue: Interruption) async {
         guard directInterruption == issue else { return }
-        await runControl({ $0.retry(member: issue.member, at: issue.at) }) {
+        await resume(issue)
+    }
+
+    private func resume(_ issue: Interruption) async {
+        await runControl({ $0.retry(member: issue.member, at: issue.at) }) { _ in
             resumed.insert(issue)
         }
+    }
+
+    var supportsThreads: Bool { state.snapshot?.supportsThreads == true }
+
+    /// Opens the thread the host created. Nothing opens if the answer is lost.
+    func newThread() async {
+        guard supportsThreads else { return }
+        let identity = generation
+        var created = ""
+        await runControl({ $0.newThread() }) { created = $0.message }
+        guard identity == generation, !created.isEmpty, !Task.isCancelled else { return }
+        await open(.team(created))
+    }
+
+    /// Windows keeps the history. Only this device's draft is removed.
+    func archiveThread(_ id: String) async {
+        guard state.snapshot?.team(id)?.isThread == true else { return }
+        let target = ChatID.team(id)
+        await runControl({ $0.archiveThread(id) }) { _ in
+            drafts[target] = nil
+            beforeEdit[target] = nil
+            unconfirmed[target] = nil
+            requested[target] = nil
+            guard chat == target else { return }
+            closeSearch()
+            showLatest()
+            navigation = UUID()
+            _ = reduce(.openChat(.jarvis))
+        }
+    }
+
+    /// Spoken text uses the composer's delivery path, so a lost answer can be
+    /// retried without a duplicate. An unfinished draft is never sent unseen.
+    func dictate(_ text: String, into target: ChatID) async {
+        guard paired else { return }
+        let existing = drafts[target]?.contents ?? Draft()
+        var next = existing
+        next.text = [existing.text, text].filter { !$0.isEmpty }.joined(separator: " ")
+        drafts[target] = DraftRevision(contents: next)
+        guard existing == Draft(), chat == target, canSend else { return }
+        await send()
     }
 
     struct ResourceControls: Equatable {
@@ -244,7 +317,7 @@ final class Workspace: ObservableObject {
         guard canChangeResources, displayed == resourceControls, !change.matches(displayed.settings),
               let timestamp = state.snapshot?.now else { return }
         resourceIssue = nil
-        await runControl(change.request) {
+        await runControl(change.request) { _ in
             pendingResource = ResourceReceipt(original: displayed, change: change, after: timestamp)
         }
         guard displayed.host == generation else { return }
@@ -418,7 +491,8 @@ final class Workspace: ObservableObject {
             guard searchRequest == request, !Task.isCancelled, !working,
                   state.teamID(for: hit.chat) == hostTeam else { return false }
             let lead = detail?.members.first(where: { $0.isLead && !$0.name.isEmpty })?.name ?? "lead"
-            let records = try page.rows(for: hit.chat, hostTeam: hostTeam, until: hit.boundary, lead: lead)
+            let records = try page.rows(for: hit.chat, hostTeam: hostTeam, until: hit.boundary, lead: lead,
+                                        direct: state.snapshot?.team(hostTeam)?.isThread == true)
 
             // Open only after validating the exact hit. Showing the live chat
             // first could acknowledge unread replies newer than this result.
@@ -465,7 +539,7 @@ final class Workspace: ObservableObject {
             let result = try await service.decode(HistoryPage.self, service.api.history(team: team, until: boundary))
             guard paging == request, !Task.isCancelled, target == chat, team == state.teamID(for: chat) else { return }
             let lead = state.detail?.members.first(where: { $0.isLead && !$0.name.isEmpty })?.name ?? "lead"
-            let messages = try result.rows(for: target, hostTeam: team, until: boundary, lead: lead)
+            let messages = try result.rows(for: target, hostTeam: team, until: boundary, lead: lead, direct: inThread)
             previous = EarlierPage(until: boundary, newer: newer, rows: messages)
         } catch {
             guard paging == request, !Task.isCancelled else { return }
@@ -522,7 +596,7 @@ final class Workspace: ObservableObject {
             var project: TeamDetail?
             if let id = chat.teamID {
                 guard snapshot.team(id) != nil else {
-                    alert = "The project is no longer available."
+                    alert = inThread ? "The thread is archived" : "The project is no longer available."
                     await open(.jarvis)
                     return
                 }
@@ -547,7 +621,7 @@ final class Workspace: ObservableObject {
             }
         } catch {
             guard poll == request, !Task.isCancelled else { return }
-            let problem = error as? JarvisError ?? .offline("")
+            let problem = JarvisError.wrap(error)
             _ = reduce(.stateFailed(problem))
             switch problem {
             case .unauthorized, .switchedOff, .decoding:
@@ -737,16 +811,16 @@ final class Workspace: ObservableObject {
         await runControl(operation)
     }
 
-    private func runControl(_ operation: (API) -> URLRequest, accepted: () -> Void = {}) async {
+    private func runControl(_ operation: (API) -> URLRequest, accepted: (ActionReply) -> Void = { _ in }) async {
         guard let service, !working, online else { return }
         let identity = generation
         poll = nil
         working = true
         alert = nil
         do {
-            try await service.action(operation(service.api))
+            let reply = try await service.action(operation(service.api))
             guard identity == generation else { return }
-            accepted()
+            accepted(reply)
         } catch {
             guard identity == generation else { return }
             fail(error, fallback: "The Windows PC could not perform this action.")

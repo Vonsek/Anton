@@ -50,11 +50,11 @@ struct ConversationSearchView: View {
                         ForEach(model.searchHits) { hit in
                             Button { open(hit) } label: {
                                 HStack(alignment: .top, spacing: 12) {
-                                    Image(systemName: hit.chat == .jarvis ? "bubble.left" : "folder")
+                                    Image(systemName: hit.chat == .jarvis || model.state.snapshot?.team(hit.hostTeam)?.isThread == true ? "bubble.left" : "folder")
                                         .foregroundStyle(palette.copper).frame(width: 20)
                                     VStack(alignment: .leading, spacing: 6) {
                                         HStack {
-                                            Text(verbatim: hit.title).font(.headline).lineLimit(1)
+                                            Text(verbatim: words.title(hit.chat, in: model.state.snapshot)).font(.headline).lineLimit(1)
                                             Spacer()
                                             Text(Date(timeIntervalSince1970: Double(hit.at) / 1000), style: .date)
                                                 .font(.caption).foregroundStyle(.secondary)
