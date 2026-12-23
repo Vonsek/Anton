@@ -123,7 +123,7 @@ struct Composer: View {
         present()
     }
 
-    private func unsent(_ voice: AppModel.UnsentVoice) -> some View {
+    private func unsent(_ voice: UnsentVoice) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "waveform").foregroundStyle(ChatPalette.action).accessibilityHidden(true)
             Text(words("Voice")).font(.footnote).lineLimit(1)
