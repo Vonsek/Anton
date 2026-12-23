@@ -10,7 +10,12 @@ final class MemoryVault: LinkVault {
     func saveRecovery(_ data: Data?) { recoveryData = data }
     var draftTexts: [String: String] = [:]
     func saveDrafts(_ texts: [String: String]) { draftTexts = texts }
-    func read() throws -> Pairing? { value }
+    var locked = false
+    var savedAddress: URL? { value?.baseURL }
+    func read() throws -> Pairing? {
+        if locked { throw CocoaError(.fileReadNoPermission) }
+        return value
+    }
     func save(_ link: Pairing) throws { value = link }
     func clear() throws { value = nil }
 }

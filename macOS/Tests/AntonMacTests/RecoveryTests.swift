@@ -105,22 +105,27 @@ final class RecoveryTests: XCTestCase {
         }
     }
 
+    /// Whatever Anton has written since, pressing Send on the same draft must not repeat an order.
     @MainActor
-    func testADraftThatWasAlreadyAnsweredIsSentAsANewMessage() async throws {
-        for answered in [false, true] {
+    func testAnUntouchedDraftIsNeverDeliveredTwice() async throws {
+        for restarted in [false, true] {
             let vault = MemoryVault(), host = RememberingHost()
-            let model = Workspace(vault: vault, transport: host)
+            var model = Workspace(vault: vault, transport: host)
             await model.pair(link)
-            model.draft.text = "Yes"
+            model.draft.text = "Publish it"
             await host.loseNextAnswer()
             await model.send()
-            if answered { await host.reply("Shall I publish it too?") }
+            await host.reply("The tests are green.")
+            if restarted {
+                model = Workspace(vault: vault, transport: host)
+                await model.restore()
+            }
             await model.refresh()
             XCTAssertEqual(model.lines.filter(\.isMine).count, 1)
             await model.send()
             let sent = await host.sent
-            XCTAssertEqual(sent, answered ? 2 : 1, "only a message without an answer is a retry")
-            XCTAssertEqual(model.lines.filter(\.isMine).count, sent)
+            XCTAssertEqual(sent, 1, "restarted: \(restarted)")
+            XCTAssertEqual(model.lines.filter(\.isMine).count, 1)
             XCTAssertFalse(model.draft.hasContent)
             XCTAssertNil(model.alert)
             XCTAssertNil(vault.recoveryData)
@@ -128,13 +133,43 @@ final class RecoveryTests: XCTestCase {
     }
 
     @MainActor
+    func testADraftWhoseFileWasRemovedAndChosenAgainIsANewMessage() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("Synthetic file".utf8).write(to: file)
+        addTeardownBlock { try FileManager.default.removeItem(at: file) }
+        let host = FixtureHost(), model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        model.draft.text = "Look at this"
+        model.draft.file = file
+        // The upload is answered and the message is not.
+        await host.loseNextAnswer()
+        await model.send()
+        XCTAssertNotNil(model.alert)
+        model.draft.file = nil
+        model.draft.file = file
+        await model.send()
+        XCTAssertNil(model.alert)
+        let writes = await host.requests.filter { $0.url?.path == "/api/say" }
+        XCTAssertEqual(Set(writes.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }).count, 2)
+    }
+
+    @MainActor
     func testANewKeyForTheSameComputerKeepsTheRetryThroughARestart() async throws {
+        for restarted in [false, true] { try await retryWithANewKey(afterARestart: restarted) }
+    }
+
+    @MainActor
+    private func retryWithANewKey(afterARestart restarted: Bool) async throws {
         let vault = MemoryVault(), host = FixtureHost()
-        let first = Workspace(vault: vault, transport: host)
+        var first = Workspace(vault: vault, transport: host)
         await first.pair(link)
         first.draft.text = "Check the latest draft"
         await host.loseNextAnswer()
         await first.send()
+        if restarted {
+            first = Workspace(vault: vault, transport: host)
+            await first.restore()
+        }
         await host.respond(with: 401)
         await first.refresh()
         await host.respond(with: 200)
@@ -148,7 +183,7 @@ final class RecoveryTests: XCTestCase {
         let writes = await host.requests.filter { $0.url?.path == "/api/say" }
         let keys = try writes.map { try XCTUnwrap($0.value(forHTTPHeaderField: "Idempotency-Key")) }
         XCTAssertEqual(keys.count, 2)
-        XCTAssertEqual(Set(keys).count, 1, "the message can already be there")
+        XCTAssertEqual(Set(keys).count, 1, "the message can already be there, restarted: \(restarted)")
     }
 
     @MainActor

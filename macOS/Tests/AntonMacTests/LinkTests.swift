@@ -84,6 +84,18 @@ final class LinkTests: XCTestCase {
     }
 
     @MainActor
+    func testWhatWasSaidForAnArchivedThreadWaitsInTheMainChat() async throws {
+        let host = LinkHost(), model = await paired(host)
+        await model.dictate("Call the garage", into: .team(old))
+        XCTAssertEqual(model.chat, .jarvis)
+        XCTAssertEqual(model.draft.text, "Call the garage", "the owner chooses where it goes")
+        await model.dictate("Buy a map", into: .team(map))
+        XCTAssertEqual(model.draft.text, "Call the garage")
+        let paths = await host.paths
+        XCTAssertFalse(paths.contains("/api/say"), "nothing is sent by itself")
+    }
+
+    @MainActor
     func testEveryLinkIsOneStepAndAnotherWayToAChatEndsThem() async throws {
         let model = await paired(LinkHost())
         await model.follow(try link(map), from: nil)

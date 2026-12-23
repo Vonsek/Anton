@@ -65,6 +65,24 @@ final class RefusalTests: XCTestCase {
     }
 
     @MainActor
+    func testPairingAgainAfterAKeychainFailureBringsBackTheDraftsOfThatComputer() async {
+        for (address, kept) in [(renewed, "From yesterday"), (link.replacingOccurrences(of: "pc.", with: "second."), "")] {
+            let vault = MemoryVault()
+            await Workspace(vault: vault, transport: ChangingHost()).pair(link)
+            vault.draftTexts = ["": "From yesterday"]
+            vault.locked = true
+            let model = Workspace(vault: vault, transport: ChangingHost())
+            await model.restore()
+            XCTAssertFalse(model.paired)
+            XCTAssertNotNil(model.alert)
+            XCTAssertEqual(vault.draftTexts, ["": "From yesterday"])
+            await model.pair(address)
+            XCTAssertTrue(model.online)
+            XCTAssertEqual(model.draft.text, kept)
+        }
+    }
+
+    @MainActor
     func testANewKeyForTheSameComputerKeepsDraftsAndAnotherComputerDoesNot() async {
         let host = ChangingHost(), vault = MemoryVault()
         let model = Workspace(vault: vault, transport: host)
