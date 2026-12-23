@@ -200,7 +200,7 @@ final class InterruptionTests: XCTestCase {
         XCTAssertTrue(mixed != waiting, "An independent working member must remain stoppable")
         await model.stopWork()
         let interrupted = await host.stopped
-        XCTAssertEqual(interrupted, ["p-lead", "p-worker"], "the waiting lead would go on after an answer")
+        XCTAssertEqual(interrupted, ["p"], "the host stops the whole team, the waiting lead too")
         XCTAssertEqual(model.approval?.id, "confirm")
         if let folder = ProcessInfo.processInfo.environment["ANTON_SCREENSHOTS"] {
             let output = URL(fileURLWithPath: folder, isDirectory: true)
@@ -227,7 +227,7 @@ final class InterruptionTests: XCTestCase {
         XCTAssertTrue(stale.isEmpty, "the button belonged to a turn that has ended")
         await model.stopWork(model.stopTarget)
         let stopped = await host.stopped
-        XCTAssertEqual(stopped, ["p-worker"])
+        XCTAssertEqual(stopped, ["p"])
         model.disconnect()
         await model.pair(link)
         await model.open(.team("p"))
@@ -263,7 +263,8 @@ final class InterruptionTests: XCTestCase {
         defer { window.contentView = nil }
         root.frame = box
         root.layoutSubtreeIfNeeded()
-        try await Task.sleep(for: .milliseconds(200))
+        // The buttons of a request wait for half a second.
+        try await Task.sleep(for: .milliseconds(900))
         root.layoutSubtreeIfNeeded()
         root.displayIfNeeded()
         let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: box))
@@ -317,10 +318,10 @@ private actor ProjectWorkHost: HostTransport {
                         {"id":"\(team)-worker","lead":false,"status":"\(member)","at":1100}],
              "messages":[{"id":"question","from":"user","to":"lead","text":"Check the draft","at":55}]}
             """
-        case "/api/interrupt":
-            struct Stop: Decodable { let member: String }
+        case "/api/stop-work":
+            struct Stop: Decodable { let team: String }
             let value = try JSONDecoder().decode(Stop.self, from: request.httpBody ?? Data())
-            stopped.append(value.member)
+            stopped.append(value.team)
             json = #"{"ok":true}"#
         default: return (404, Data())
         }

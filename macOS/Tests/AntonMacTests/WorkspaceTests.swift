@@ -17,13 +17,11 @@ final class MemoryVault: LinkVault {
 
 actor FixtureHost: HostTransport {
     var requests: [URLRequest] = []
-    private var interruptStatus: Int?
+    private var stopStatus = 200
     private var pendingApproval = false
     func offerApproval() { pendingApproval = true }
     private var waitAfterDecision = false
-    func interruptsRespond(with status: Int) { interruptStatus = status }
-    private var secondStatus = "working"
-    func secondMemberWaits() { secondStatus = "waiting" }
+    func stopResponds(with status: Int) { stopStatus = status }
     func holdAfterDecision() { waitAfterDecision = true }
     private var projectStatus = 200
     func projectResponds(with status: Int) { projectStatus = status }
@@ -68,10 +66,6 @@ actor FixtureHost: HostTransport {
             json = #"{"first_name":"Alex","jarvis_team":"home","supports_read_through":\#(precise),"teams":[{"id":"home","jarvis":true},{"id":"p","name":"Atlas","launched":true,"unread":\#(unread)}],"jarvis":[{"id":"l1","from":"user","text":"Hello","at":55}]}"#
         case "/api/team":
             if projectStatus != 200 { return (projectStatus, Data()) }
-            if interruptStatus != nil {
-                json = #"{"id":"p","name":"Atlas","launched":true,"members":[{"id":"first","status":"working"},{"id":"idle","status":"idle"},{"id":"second","status":"\#(secondStatus)"}]}"#
-                break
-            }
             if receipt && ownRow {
                 json = #"{"id":"p","name":"Atlas","launched":true,"messages":[{"id":"upload1","from":"user","to":"lead","text":"See note\nBifogad fil: uploads/p/note.txt","at":77},{"id":"mac-row","from":"user","to":"lead","text":"Edited on Windows","at":77}]}"#
                 break
@@ -92,12 +86,9 @@ actor FixtureHost: HostTransport {
             throw URLError(.networkConnectionLost)
         case "/api/say" where receipt:
             json = #"{"ok":true,"message_id":"mac-row"}"#
-        case "/api/interrupt":
-            if let status = interruptStatus {
-                interruptStatus = 200
-                if status != 200 { return (status, Data()) }
-            }
-            json = #"{"ok":true}"#
+        case "/api/stop-work":
+            if stopStatus != 200 { return (stopStatus, Data()) }
+            json = #"{"ok":true,"message":"Arbetet har stoppats.","stopped":2}"#
         case "/api/decide":
             pendingApproval = false
             if waitAfterDecision { delayed = true; waitAfterDecision = false }
@@ -492,44 +483,27 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertFalse(model.paired)
     }
 
+    /// The host stops everyone in the team, also those that wait for approval. Stopping a
+    /// member by itself would keep a project worker stopped until the owner resumes it there.
     @MainActor
-    func testStopAlsoReachesAnAgentThatWaitsForApproval() async {
-        let host = FixtureHost()
-        let model = Workspace(vault: MemoryVault(), transport: host)
-        await model.pair(link)
-        await model.open(.team("p"))
-        await host.interruptsRespond(with: 200)
-        await host.secondMemberWaits()
-        let shown = model.stopTarget
-        await model.open(.jarvis)
-        await model.stopWork(shown)
-        let late = await host.requests.filter { $0.url?.path == "/api/interrupt" }
-        XCTAssertTrue(late.isEmpty, "the button belonged to another chat")
-        await model.open(.team("p"))
-        await model.stopWork(model.stopTarget)
-        let stopped = await host.requests.filter { $0.url?.path == "/api/interrupt" }
-        XCTAssertEqual(stopped.count, 2)
-    }
-
-    @MainActor
-    func testStopReachesEveryBusyMemberAndKeepsTheFirstFailureVisible() async throws {
-        for status in [409, 401] {
-            let host = FixtureHost()
-            let model = Workspace(vault: MemoryVault(), transport: host)
-            await model.pair(link)
-            await model.open(.team("p"))
-            await host.interruptsRespond(with: status)
-            await model.stopWork()
-            let requests = await host.requests.filter { $0.url?.path == "/api/interrupt" }
-            let members = try requests.map { request -> String in
-                let body = try XCTUnwrap(request.httpBody)
-                return try XCTUnwrap(JSONDecoder().decode([String: String].self, from: body)["member"])
+    func testStopIsOneRequestForTheOpenChatAndShowsAFailure() async throws {
+        for (chat, team) in [(ChatID.jarvis, "home"), (.team("p"), "p")] {
+            for status in [200, 409, 401] {
+                let host = FixtureHost()
+                let model = Workspace(vault: MemoryVault(), transport: host)
+                await model.pair(link)
+                await model.open(chat)
+                await host.stopResponds(with: status)
+                await model.stopWork()
+                let writes = await host.requests.filter { $0.httpMethod == "POST" }
+                XCTAssertEqual(writes.map { $0.url?.path }, ["/api/stop-work"])
+                let body = try XCTUnwrap(writes.first?.httpBody)
+                XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: body), ["team": team])
+                XCTAssertTrue(model.paired)
+                XCTAssertNil(model.refusal, "the next answer shows that the link still works")
+                XCTAssertEqual(model.alert == nil, status == 200)
+                XCTAssertFalse(model.working)
             }
-            XCTAssertEqual(members, status == 401 ? ["first"] : ["first", "second"])
-            XCTAssertTrue(model.paired)
-            XCTAssertNil(model.refusal, "the next answer shows that the link still works")
-            XCTAssertNotNil(model.alert)
-            XCTAssertFalse(model.working)
         }
     }
 

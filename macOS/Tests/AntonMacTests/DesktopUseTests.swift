@@ -10,6 +10,7 @@ private actor DeskHost: HostTransport {
     private var answer = "Ready"
     private var project = "harbor"
     private var failure: URLError.Code?
+    private(set) var allowed = [String]()
     func wait(_ needs: String...) { self.needs = needs.joined(separator: ",") }
     func reply(_ text: String) { answer = text }
     func group(_ name: String) { project = name }
@@ -17,6 +18,12 @@ private actor DeskHost: HostTransport {
 
     func load(_ request: URLRequest) async throws -> (Int, Data) {
         if let failure { throw URLError(failure) }
+        if request.url?.path == "/api/decide" {
+            struct Decision: Decodable { let id: String, allow: Bool }
+            let decision = try JSONDecoder().decode(Decision.self, from: request.httpBody ?? Data())
+            if decision.allow { allowed.append(decision.id) }
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
         guard request.url?.path == "/api/state" else {
             return (200, Data(#"{"ok":true,"id":"t1","launched":true,"messages":[]}"#.utf8))
         }
@@ -66,6 +73,14 @@ private final class Drag: NSObject, NSDraggingInfo {
     func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions, for view: NSView?, classes: [AnyClass],
                                 searchOptions: [NSPasteboard.ReadingOptionKey: Any],
                                 using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
+}
+
+/// The card that asks for approval, as a conversation shows it.
+private struct RequestCard: View {
+    @ObservedObject var model: Workspace
+    var body: some View {
+        if let request = model.approval { PermissionView(request: request, model: model) }
+    }
 }
 
 /// Gets clicks like the window in front, although the test process is not the active app.
@@ -264,6 +279,52 @@ final class DesktopUseTests: XCTestCase {
         let hit = window.contentView?.hitTest(CGPoint(x: size.width - 20, y: size.height / 2))
         XCTAssertEqual(NSPasteboard.general.string(forType: .string), "let tide = 2",
                        "clicked \(hit.map { "\(type(of: $0)) \($0.gestureRecognizers)" } ?? "nothing")")
+    }
+
+    @MainActor
+    func testAPressMeantForOneRequestDoesNotAllowTheNext() async throws {
+        func ask(_ id: String) -> String {
+            #"{"kind":"approve","team":"home","at":10,"perm":{"id":"\#(id)","team":"home","member":"m","tool":"terminalen","detail":"tide","at":10}}"#
+        }
+        let host = DeskHost()
+        await host.wait(ask("one"))
+        let model = await paired(host)
+        let window = self.window(RequestCard(model: model), size: CGSize(width: 420, height: 200), front: true)
+        defer { window.close() }
+        window.orderFrontRegardless()
+        try await settle(window)
+        try await Task.sleep(for: .milliseconds(600))
+        // Allow is the first button from the left at the bottom of the card.
+        var allow: CGPoint?
+        for y in stride(from: 8.0, through: 192, by: 8) where allow == nil {
+            try await click(window, CGPoint(x: 45, y: y))
+            try await Task.sleep(for: .milliseconds(60))
+            if await host.allowed == ["one"] { allow = CGPoint(x: 45, y: y) }
+        }
+        let point = try XCTUnwrap(allow, "Allow works once the request has been on screen")
+
+        await host.wait(ask("two"))
+        await model.refresh()
+        XCTAssertEqual(model.approval?.id, "two")
+        try await settle(window)
+        try await Task.sleep(for: .milliseconds(600))
+        await host.wait(ask("three"))
+        await model.refresh()
+        let changed = Date()
+        try await Task.sleep(for: .milliseconds(30))
+        window.contentView?.layoutSubtreeIfNeeded()
+        try await click(window, point)
+        let passed = Date().timeIntervalSince(changed)
+        try await Task.sleep(for: .milliseconds(100))
+        let early = await host.allowed
+        XCTAssertEqual(early, ["one"], "the owner was reading another request \(passed) seconds ago")
+        XCTAssertEqual(model.approval?.id, "three")
+
+        try await Task.sleep(for: .milliseconds(700))
+        try await click(window, point)
+        try await Task.sleep(for: .milliseconds(200))
+        let late = await host.allowed
+        XCTAssertEqual(late, ["one", "three"])
     }
 
     @MainActor

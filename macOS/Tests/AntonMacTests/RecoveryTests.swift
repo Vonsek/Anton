@@ -3,6 +3,38 @@ import JarvisKit
 import XCTest
 @testable import AntonMac
 
+/// Keeps what it was sent, and recognizes a delivery it already has, as Windows does.
+private actor RememberingHost: HostTransport {
+    private var rows = [(id: String, from: String, text: String)]()
+    private var deliveries = [String: String]()
+    private var dropNext = false
+    var sent: Int { rows.filter { $0.from == "user" }.count }
+    func loseNextAnswer() { dropNext = true }
+    func reply(_ text: String) { rows.append((id: "row-\(rows.count)", from: "lead", text: text)) }
+
+    func load(_ request: URLRequest) async throws -> (Int, Data) {
+        guard request.url?.path == "/api/say" else {
+            let lines = rows.enumerated().map { index, row in
+                #"{"id":"\#(row.id)","from":"\#(row.from)","to":"\#(row.from == "user" ? "lead" : "user")","text":"\#(row.text)","at":\#(index + 1)}"#
+            }
+            let state = #"{"jarvis_team":"home","teams":[{"id":"home","jarvis":true}],"jarvis":[\#(lines.joined(separator: ","))]}"#
+            return (200, Data(state.utf8))
+        }
+        struct Say: Decodable { let text: String }
+        let text = try JSONDecoder().decode(Say.self, from: request.httpBody ?? Data()).text
+        let key = request.value(forHTTPHeaderField: "Idempotency-Key") ?? ""
+        if deliveries[key] == nil {
+            deliveries[key] = "row-\(rows.count)"
+            rows.append((id: "row-\(rows.count)", from: "user", text: text))
+        }
+        if dropNext {
+            dropNext = false
+            throw URLError(.networkConnectionLost)
+        }
+        return (200, Data(#"{"ok":true,"message_id":"\#(deliveries[key] ?? "")"}"#.utf8))
+    }
+}
+
 final class RecoveryTests: XCTestCase {
     private let link = "https://pc.example.test/?k=" + String(repeating: "a", count: 64)
 
@@ -45,6 +77,78 @@ final class RecoveryTests: XCTestCase {
             XCTAssertEqual(keys[0], keys[1], "A lost reply must not start a second turn after restarting")
             XCTAssertNotEqual(keys[1], keys[2], "An acknowledged delivery must not absorb a later identical message")
         }
+    }
+
+    @MainActor
+    func testTheSameWordsWrittenAgainAreANewMessage() async throws {
+        for restarted in [false, true] {
+            let vault = MemoryVault(), host = RememberingHost()
+            var model = Workspace(vault: vault, transport: host)
+            await model.pair(link)
+            model.draft.text = "Yes"
+            await host.loseNextAnswer()
+            await model.send()
+            XCTAssertNotNil(model.alert)
+            if restarted {
+                model = Workspace(vault: vault, transport: host)
+                await model.restore()
+            }
+            XCTAssertEqual(model.draft.text, "Yes")
+            // The owner sees that the first one arrived, clears it and answers a later question.
+            model.draft.text = ""
+            model.draft.text = "Yes"
+            await model.send()
+            let sent = await host.sent
+            XCTAssertEqual(sent, 2, "restarted: \(restarted)")
+            XCTAssertNil(model.alert)
+            XCTAssertNil(vault.recoveryData)
+        }
+    }
+
+    @MainActor
+    func testADraftThatWasAlreadyAnsweredIsSentAsANewMessage() async throws {
+        for answered in [false, true] {
+            let vault = MemoryVault(), host = RememberingHost()
+            let model = Workspace(vault: vault, transport: host)
+            await model.pair(link)
+            model.draft.text = "Yes"
+            await host.loseNextAnswer()
+            await model.send()
+            if answered { await host.reply("Shall I publish it too?") }
+            await model.refresh()
+            XCTAssertEqual(model.lines.filter(\.isMine).count, 1)
+            await model.send()
+            let sent = await host.sent
+            XCTAssertEqual(sent, answered ? 2 : 1, "only a message without an answer is a retry")
+            XCTAssertEqual(model.lines.filter(\.isMine).count, sent)
+            XCTAssertFalse(model.draft.hasContent)
+            XCTAssertNil(model.alert)
+            XCTAssertNil(vault.recoveryData)
+        }
+    }
+
+    @MainActor
+    func testANewKeyForTheSameComputerKeepsTheRetryThroughARestart() async throws {
+        let vault = MemoryVault(), host = FixtureHost()
+        let first = Workspace(vault: vault, transport: host)
+        await first.pair(link)
+        first.draft.text = "Check the latest draft"
+        await host.loseNextAnswer()
+        await first.send()
+        await host.respond(with: 401)
+        await first.refresh()
+        await host.respond(with: 200)
+        await first.pair("https://pc.example.test/?k=" + String(repeating: "b", count: 64))
+        XCTAssertTrue(first.online)
+
+        let reopened = Workspace(vault: vault, transport: host)
+        await reopened.restore()
+        XCTAssertEqual(reopened.draft.text, "Check the latest draft")
+        await reopened.send()
+        let writes = await host.requests.filter { $0.url?.path == "/api/say" }
+        let keys = try writes.map { try XCTUnwrap($0.value(forHTTPHeaderField: "Idempotency-Key")) }
+        XCTAssertEqual(keys.count, 2)
+        XCTAssertEqual(Set(keys).count, 1, "the message can already be there")
     }
 
     @MainActor
