@@ -60,7 +60,7 @@ jobs:
           xcrun simctl ui "$phone" appearance dark
           xcrun simctl launch --terminate-running-process "$phone" org.antonlocal.app
           sleep 15
-          xcrun simctl io "$phone" screenshot "$TEST_RUNNER_SCREENSHOTS/iphone-10-start-dark.png"
+          xcrun simctl io "$phone" screenshot "$TEST_RUNNER_SCREENSHOTS/iphone-12-start-dark.png"
       - run: bash scripts/build-mac.sh
         if: ${{ !cancelled() }}
       # The owner signs this package with a free Apple account when installing it.

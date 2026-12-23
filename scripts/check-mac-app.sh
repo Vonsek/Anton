@@ -29,7 +29,7 @@ finish() {
 trap finish EXIT
 
 cat > "$work/look.swift" <<'SWIFT'
-// look windows|texts|press PID [LABEL]
+// look windows|texts|press PID [LABEL INDEX]|click PID TEXT
 import ApplicationServices
 import Foundation
 let arguments = CommandLine.arguments
@@ -64,6 +64,28 @@ case "press":
     print("\(found.count) buttons named \(arguments[3])")
     let index = Int(arguments[4]) ?? 0
     guard found.indices.contains(index), AXUIElementPerformAction(found[index], "AXPress" as CFString) == .success else { exit(1) }
+case "click":
+    // A real click on the last word of a text, which is where the sample has its link.
+    var found: AXUIElement?
+    _ = (read(app, "AXWindows") as? [AXUIElement] ?? []).contains {
+        walk($0) { element, labels in
+            guard read(element, "AXRole") as? String == "AXStaticText", labels.contains(where: { $0.contains(arguments[3]) }) else { return false }
+            found = element
+            return true
+        }
+    }
+    var corner = CGPoint.zero, size = CGSize.zero
+    guard let text = found, let position = read(text, "AXPosition"), let extent = read(text, "AXSize"),
+          AXValueGetValue(position as! AXValue, .cgPoint, &corner), AXValueGetValue(extent as! AXValue, .cgSize, &size) else {
+        print("No text \(arguments[3])")
+        exit(1)
+    }
+    let point = CGPoint(x: corner.x + size.width - 30, y: corner.y + min(size.height / 2, 12))
+    print("Click at \(point) in \(CGRect(origin: corner, size: size))")
+    for kind in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+        CGEvent(mouseEventSource: nil, mouseType: kind, mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(150_000)
+    }
 default: exit(2)
 }
 SWIFT
@@ -151,4 +173,12 @@ open "$app"
 expect_windows 1
 expect_text "I started a thread for the tide tables."
 screencapture -x "$shots/packaged-reopened.png"
+
+echo "Follow a link in an answer and go back"
+"$work/look" click "$(pgrep -x Anton)" "I started a thread for the tide tables." || missing=1
+expect_text "March matches the printed table"
+screencapture -x "$shots/packaged-linked.png"
+"$work/look" press "$(pgrep -x Anton)" "Back, Anton" 0 || missing=1
+expect_text "I started a thread for the tide tables."
+screencapture -x "$shots/packaged-back.png"
 exit "$missing"

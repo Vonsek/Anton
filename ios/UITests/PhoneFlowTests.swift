@@ -65,6 +65,19 @@ final class PhoneFlowTests: XCTestCase {
         XCTAssertTrue(any("I started a thread for the tide tables").waitForExistence(timeout: 15), "the main chat opens")
         shot("9-main-chat")
         XCTAssertTrue(any("tide --month 3").exists, "code has its own box")
+
+        // The bubble is one element for VoiceOver, so look for its link from the first line down.
+        let answer = any("I started a thread for the tide tables"), thread = any("March matches the printed table")
+        let corner = answer.coordinate(withNormalizedOffset: .zero), width = answer.frame.width
+        for y in stride(from: 8.0, through: 92, by: 12) where !thread.exists {
+            corner.withOffset(CGVector(dx: width * 0.6, dy: y)).tap()
+            _ = thread.waitForExistence(timeout: 2)
+        }
+        XCTAssertTrue(thread.exists, "a name in an answer opens its thread")
+        shot("10-linked")
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(answer.waitForExistence(timeout: 15), "Back returns to the chat with the link")
+        shot("11-back")
     }
 
     private func button(_ text: String) -> XCUIElement {
