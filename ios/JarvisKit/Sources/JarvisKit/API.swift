@@ -191,6 +191,8 @@ public enum JarvisError: Error, Equatable, Sendable {
     case refused(String)
     /// 503: the PC has not started on the request, so the same one can be sent again.
     case busy
+    /// 422: nobody spoke in the recording.
+    case unheard
     /// The PC answered with `{"error": "…"}`.
     case server(String)
     case badStatus(Int)
@@ -200,7 +202,9 @@ public enum JarvisError: Error, Equatable, Sendable {
 
     public var message: String {
         switch self {
-        case .unauthorized, .switchedOff: return "The connection was refused. Check your settings on Windows."
+        case .unauthorized: return "The connection was refused. Check your settings on Windows."
+        case .switchedOff: return "Turned off on the computer."
+        case .unheard: return "No speech was heard. Try again."
         case .busy: return "The computer is busy. Try again in a moment."
         case .server(let reason), .refused(let reason): return reason
         case .badStatus: return "The Windows PC could not perform this action."
@@ -245,6 +249,8 @@ public enum Response {
             if let problem = problem(body) { throw JarvisError.refused(problem) }
             let text = String(data: body, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw JarvisError.switchedOff(text.hasPrefix("<") ? "" : text)
+        case 422:
+            throw JarvisError.unheard
         case 503:
             throw JarvisError.busy
         default:

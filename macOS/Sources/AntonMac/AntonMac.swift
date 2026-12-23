@@ -76,6 +76,7 @@ struct Desktop: View {
     @State private var inspector = false
     @State private var confirm = false
     @State private var settings = false
+    @State private var connecting = false
     @State private var showSearch = false
     @State private var searchTerm = ""
     private var palette: Palette { Palette(dark: scheme == .dark) }
@@ -117,6 +118,21 @@ struct Desktop: View {
             model.closeSearch()
         }) {
             ConversationSearchView(model: model, presented: $showSearch, query: $searchTerm)
+        }
+        // A new link for the same computer keeps the drafts.
+        .sheet(isPresented: $connecting) {
+            VStack(spacing: 0) {
+                HStack {
+                    Spacer()
+                    Button(words("Close")) { connecting = false }.keyboardShortcut(.cancelAction)
+                }.padding([.top, .horizontal], 20)
+                PairWindow(model: model)
+                if let message = model.alert { Text(words(message)).padding(.bottom, 24) }
+            }
+            .frame(width: 640, height: 560)
+        }
+        .onChange(of: model.refusal) { _, refusal in
+            if refusal == nil { connecting = false }
         }
         .sheet(isPresented: $settings) {
             VStack(alignment: .leading, spacing: 22) {
@@ -288,6 +304,7 @@ struct Desktop: View {
 
     /// Why Windows does not answer, when the reason says more than the status.
     private var offlineReason: String? {
+        if let refusal = model.refusal { return refusal }
         guard case .offline(let reason) = model.state.connection, reason != "Offline" else { return nil }
         return reason
     }
@@ -302,10 +319,13 @@ struct Desktop: View {
             }.padding(12).background(palette.copper.opacity(0.09), in: .rect(cornerRadius: 12))
                 .padding(.horizontal, 22)
         } else if let offlineReason {
-            Label(words(offlineReason), systemImage: "wifi.exclamationmark")
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(12).background(palette.copper.opacity(0.09), in: .rect(cornerRadius: 12))
-                .padding(.horizontal, 22)
+            HStack(spacing: 12) {
+                Label(words(offlineReason), systemImage: "wifi.exclamationmark")
+                    .fixedSize(horizontal: false, vertical: true)
+                if model.refusal != nil { Button(words("Connect")) { connecting = true } }
+            }
+            .padding(12).background(palette.copper.opacity(0.09), in: .rect(cornerRadius: 12))
+            .padding(.horizontal, 22)
         }
     }
 }

@@ -31,6 +31,9 @@ struct Composer: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            if !model.isTranscribing {
+                ForEach(model.unsentVoice.filter { $0.chat == chat }) { unsent($0) }
+            }
             if let file = draft.file {
                 chip(file.lastPathComponent, icon: "paperclip", action: words("Remove attachment")) { desk.draft.file = nil }
             }
@@ -118,6 +121,22 @@ struct Composer: View {
         guard current, let target = desk.attachmentDestination else { return }
         destination = target
         present()
+    }
+
+    private func unsent(_ voice: AppModel.UnsentVoice) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "waveform").foregroundStyle(ChatPalette.action).accessibilityHidden(true)
+            Text(words("Voice")).font(.footnote).lineLimit(1)
+            Spacer(minLength: 0)
+            Button(words("Try again")) { Task { await model.transcribe(voice) } }
+                .font(.footnote).buttonStyle(.bordered)
+                .disabled(!desk.online || model.isRecording)
+            Button { model.discard(voice) } label: {
+                Image(systemName: "xmark").frame(width: buttonSize, height: 32).contentShape(Rectangle())
+            }
+            .accessibilityLabel(words("Remove attachment"))
+        }
+        .padding(.leading, 12)
     }
 
     private func chip(_ text: String, icon: String, action: String, clear: @escaping () -> Void) -> some View {

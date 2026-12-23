@@ -9,6 +9,7 @@ struct ChatListView: View {
     @Environment(\.verticalSizeClass) private var verticalSize
     @State private var path: [ChatID] = []
     @State private var showSettings = false
+    @State private var connecting = false
     @Environment(\.scenePhase) private var phase
     @State private var shared: SharedDraft?
     @State private var drafts: [SharedDraft] = []
@@ -51,6 +52,8 @@ struct ChatListView: View {
                     ChatView(chat: chat)
                 }
                 .sheet(isPresented: $showSettings) { SettingsView() }
+                // A new link for the same computer keeps the drafts.
+                .background { Color.clear.sheet(isPresented: $connecting) { PairingView() } }
         }
         .sheet(item: $shared, onDismiss: { loadShared(open: false) }) { draft in
             SharedDraftView(draft: draft)
@@ -90,6 +93,7 @@ struct ChatListView: View {
                 } actions: {
                     Button(words("Try again")) { Task { await desk.refresh() } }
                         .buttonStyle(.borderedProminent)
+                    if desk.refusal != nil { Button(words("Connect")) { connecting = true } }
                 }
             } else {
                 ProgressView(words("Connecting…"))
@@ -124,7 +128,11 @@ struct ChatListView: View {
             if let problem {
                 VStack(alignment: .leading, spacing: 10) {
                     Label(words(problem), systemImage: "wifi.exclamationmark")
-                    Button(words("Try again")) { Task { await desk.refresh() } }.buttonStyle(.bordered)
+                    HStack {
+                        Button(words("Try again")) { Task { await desk.refresh() } }
+                        if desk.refusal != nil { Button(words("Connect")) { connecting = true } }
+                    }
+                    .buttonStyle(.bordered)
                 }
                 .padding(.vertical, 4)
                 .listRowBackground(ChatPalette.surface)

@@ -21,8 +21,10 @@ final class Background: NSObject, NSApplicationDelegate, UNUserNotificationCente
     }
 
     /// Seconds between two looks at Windows.
-    static func pace(watching: Bool, failures: Int) -> Int {
-        watching ? min(15, 2 + failures * 2) : min(60, 20 + failures * 10)
+    static func pace(watching: Bool, failures: Int, refused: Bool = false) -> Int {
+        // The computer has said no. Nothing changes until the owner turns access on there.
+        if refused { return watching ? 30 : 60 }
+        return watching ? min(15, 2 + failures * 2) : min(60, 20 + failures * 10)
     }
 
     private var watching: Bool {
@@ -45,7 +47,7 @@ final class Background: NSObject, NSApplicationDelegate, UNUserNotificationCente
         await openWanted()
         let words = Words(UserDefaults.standard.string(forKey: "language") ?? "en")
         await Self.attention.update(model, watching: watching, words: words)
-        let seconds = Self.pace(watching: watching, failures: model.state.failures)
+        let seconds = Self.pace(watching: watching, failures: model.state.failures, refused: model.refusal != nil)
         let rest = Task { _ = try? await Task.sleep(for: .seconds(seconds)) }
         pause = rest
         await rest.value

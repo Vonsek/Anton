@@ -315,20 +315,3 @@ struct Conversation: View {
         Task { await model.send(); typing = true }
     }
 }
-
-/// The turn that a visible Stop button belongs to. A click that arrives after
-/// the chat or the turn has changed must not stop something else.
-struct StopTarget: Equatable {
-    fileprivate let connection: UUID
-    fileprivate let chat: ChatID
-    fileprivate let started: Int64?
-}
-
-extension Workspace {
-    var stopTarget: StopTarget { StopTarget(connection: connectionID, chat: chat, started: activity?.startedAt) }
-
-    func stopWork(_ shown: StopTarget) async {
-        guard shown == stopTarget else { return }
-        await stopWork()
-    }
-}

@@ -58,6 +58,12 @@ final class Workspace: ObservableObject {
 
     var paired: Bool { service != nil }
     var online: Bool { state.connection == .online }
+    /// Why the computer turns this device away right now. The link and the drafts
+    /// stay, because the owner may only have paused access there.
+    var refusal: String? {
+        guard case .refused(let reason) = state.connection else { return nil }
+        return reason
+    }
     var host: String { service?.api.pairing.baseURL.host ?? "" }
     var chat: ChatID { state.openChat ?? .jarvis }
     private struct EarlierPage {
@@ -345,7 +351,8 @@ final class Workspace: ObservableObject {
 
     func changeResources(_ change: ResourceChange, from displayed: ResourceControls) async {
         guard canChangeResources, displayed == resourceControls, !change.matches(displayed.settings),
-              let timestamp = state.snapshot?.now else { return }
+              state.snapshot != nil else { return }
+        let timestamp = hostClock
         resourceIssue = nil
         await runControl(change.request) { _ in
             pendingResource = ResourceReceipt(original: displayed, change: change, after: timestamp)
@@ -369,8 +376,25 @@ final class Workspace: ObservableObject {
     private func reduce(_ action: AppAction) -> [Effect] {
         var next = state
         let effects = AppReducer.reduce(&next, action, automaticReads: false)
-        if state != next { state = next }
+        if case .stateLoaded(let snapshot, _) = action { hostClock = snapshot.now }
+        if state != next, !onlyTimePassed(to: next) { state = next }
         return effects
+    }
+
+    private var hostClock: Int64 = 0
+
+    /// Every answer carries the computer's clock. Publishing it alone would draw
+    /// every view again at each look, so an idle screen follows it more slowly.
+    private func onlyTimePassed(to next: AppState) -> Bool {
+        guard let old = state.snapshot, let new = next.snapshot, new.now >= old.now, new.now - old.now < 30_000 else { return false }
+        var same = next
+        same.snapshot?.now = old.now
+        guard same == state else { return false }
+        // The first minute of a turn is counted in seconds, and an unread reply
+        // asks for its receipt again at the next look.
+        return !new.teams.contains { team in
+            team.unread > 0 || team.live?.startedAt.map { new.now - $0 < 60_000 } == true
+        }
     }
 
     private var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
@@ -390,7 +414,7 @@ final class Workspace: ObservableObject {
     }
 
     func pair(_ text: String) async {
-        guard !paired, !working else { return }
+        guard !paired || refusal != nil, !working else { return }
         guard case .success(let link) = Pairing.desktopLink(address: text) else {
             alert = "This link is invalid. Copy a new link from Windows."
             return
@@ -409,16 +433,34 @@ final class Workspace: ObservableObject {
                 return
             }
             vault.saveRecovery(nil)
-            service = candidate
+            if service?.api.pairing.baseURL == link.baseURL {
+                // A new key for the same computer. Keep the drafts and the open chat.
+                generation = UUID()
+                poll = nil
+                requested = [:]
+                service = candidate
+            } else {
+                if paired { forget() }
+                service = candidate
+                _ = reduce(.openChat(.jarvis))
+            }
+            working = false
             _ = reduce(.stateLoaded(snapshot, at: now))
-            _ = reduce(.openChat(.jarvis))
         } catch {
             guard identity == generation else { return }
             fail(error, fallback: "The connection was refused. Check your settings on Windows.")
         }
     }
 
+    /// Only the owner's own button ends the pairing. A refusal never does.
     func disconnect() {
+        forget()
+        vault.saveRecovery(nil)
+        do { try vault.clear() }
+        catch { alert = "Unable to open the Keychain." }
+    }
+
+    private func forget() {
         closeSearch()
         showLatest()
         generation = UUID()
@@ -436,17 +478,16 @@ final class Workspace: ObservableObject {
         resourceIssue = nil
         working = false
         alert = nil
+        hostClock = 0
         _ = reduce(.unpaired)
-        vault.saveRecovery(nil)
-        do { try vault.clear() }
-        catch { alert = "Unable to open the Keychain." }
     }
 
     private func fail(_ error: Error, fallback: String) {
-        switch error as? JarvisError {
+        let problem = error as? JarvisError
+        switch problem {
         case .unauthorized?, .switchedOff?:
-            if paired { disconnect() }
-            alert = "The connection was refused. Check your settings on Windows."
+            if paired, let problem { _ = reduce(.stateFailed(problem)) }
+            alert = problem?.message
         case .decoding?: alert = "The server returned an unexpected response."
         case .busy?: alert = JarvisError.busy.message
         case .server(let reason)?, .refused(let reason)?: alert = reason
@@ -504,6 +545,7 @@ final class Workspace: ObservableObject {
         switch error as? JarvisError {
         case .unauthorized?, .switchedOff?:
             fail(error, fallback: "The connection was refused. Check your settings on Windows.")
+            searchIssue = alert
         case .decoding?: searchIssue = "The server returned an unexpected response."
         default: searchIssue = "The Windows PC could not perform this action."
         }
@@ -667,9 +709,9 @@ final class Workspace: ObservableObject {
             let problem = JarvisError.wrap(error)
             _ = reduce(.stateFailed(problem))
             switch problem {
-            case .unauthorized, .switchedOff, .decoding:
+            case .decoding:
                 fail(problem, fallback: "The server returned an unexpected response.")
-            default: break // AppReducer keeps a visible offline state while polls back off.
+            default: break // AppReducer keeps a visible offline or refused state while polls back off.
             }
         }
     }
@@ -828,7 +870,8 @@ final class Workspace: ObservableObject {
             let team = try await service.decode(TeamDetail.self, service.api.team(id))
             guard team.id == id else { throw JarvisError.decoding }
             var problem: Error?
-            for member in team.members where member.status == "working" {
+            // An agent that waits for approval would go on as soon as it gets an answer.
+            for member in team.members where ["working", "waiting"].contains(member.status) {
                 guard identity == generation else { return }
                 try Task.checkCancellation()
                 if member.id.isEmpty {
@@ -852,6 +895,13 @@ final class Workspace: ObservableObject {
             fail(error, fallback: "The Windows PC could not perform this action.")
         }
         await finishControl(identity)
+    }
+
+    var stopTarget: StopTarget { StopTarget(connection: generation, chat: chat, started: activity?.startedAt) }
+
+    func stopWork(_ shown: StopTarget) async {
+        guard shown == stopTarget else { return }
+        await stopWork()
     }
 
     // Until Windows sends the next snapshot, stale buttons can still be
@@ -889,6 +939,14 @@ final class Workspace: ObservableObject {
         }
         await finishControl(identity)
     }
+}
+
+/// The turn that a visible Stop button belongs to. A click that arrives after
+/// the chat or the turn has changed must not stop something else.
+struct StopTarget: Equatable {
+    fileprivate let connection: UUID
+    fileprivate let chat: ChatID
+    fileprivate let started: Int64?
 }
 
 private extension Service {

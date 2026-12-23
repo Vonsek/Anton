@@ -33,6 +33,7 @@ final class LiveTests: XCTestCase {
         XCTAssertEqual(problem(403, #"{"error":"Wrong address"}"#), .refused("Wrong address"))
         XCTAssertEqual(problem(403, "Off"), .switchedOff("Off"))
         XCTAssertEqual(problem(503, #"{"error":"Busy"}"#), .busy)
+        XCTAssertEqual(problem(422, #"{"error":"Silence"}"#), .unheard, "nothing to try again with")
         let api = API(pairing: Fixture.pairing)
         XCTAssertTrue(Response.canRepeat(api.newThread(), after: 503))
         XCTAssertTrue(Response.canRepeat(api.say("Hi", to: .jarvis), after: 503))

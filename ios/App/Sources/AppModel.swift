@@ -22,6 +22,14 @@ final class AppModel {
     private(set) var isRecording = false
     private(set) var isTranscribing = false
     private(set) var recordingChat: ChatID?
+    /// Recordings that could not be written down yet. They stay until the computer
+    /// has answered or the owner removes them.
+    struct UnsentVoice: Identifiable {
+        let id = UUID()
+        let wav: Data
+        let chat: ChatID
+    }
+    private(set) var unsentVoice: [UnsentVoice] = []
 
     @ObservationIgnored private let recorder = Recorder()
 
@@ -41,7 +49,8 @@ final class AppModel {
                 await desk.refresh()
                 publish()
             }
-            do { try await Task.sleep(for: .seconds(min(15, 2 + desk.state.failures * 2))) }
+            let pause = desk.refusal == nil ? min(15, 2 + desk.state.failures * 2) : 30
+            do { try await Task.sleep(for: .seconds(pause)) }
             catch { return }
         }
     }
@@ -72,6 +81,7 @@ final class AppModel {
     /// Nothing about the previous computer stays in the widget or notifications.
     func disconnected() {
         cancelRecording()
+        unsentVoice = []
         speaker.stop()
         publicStatus.setEnabled(false)
         attention.forget()
@@ -132,27 +142,41 @@ final class AppModel {
         let chat = recordingChat
         isRecording = false
         recordingChat = nil
-        guard let chat, let service = desk.service, let audio = recorder.stop() else { return }
+        guard let chat, let audio = recorder.stop() else { return }
         guard audio.seconds >= 0.5 else {
             show(words("The recording was too short. Try again."), error: true)
             return
         }
-        let connection = desk.connectionID
+        do {
+            let voice = UnsentVoice(wav: try WAV.canonical(audio.data), chat: chat)
+            unsentVoice.append(voice)
+            await transcribe(voice)
+        } catch {
+            show(words(JarvisError.wrap(error).message), error: true)
+        }
+    }
+
+    func discard(_ voice: UnsentVoice) { unsentVoice.removeAll { $0.id == voice.id } }
+
+    func transcribe(_ voice: UnsentVoice) async {
+        guard !isTranscribing, let service = desk.service else { return }
         isTranscribing = true
         defer { isTranscribing = false }
         do {
-            let wav = try WAV.canonical(audio.data)
-            let reply = try await service.decode(VoiceReply.self, service.api.voice(wav: wav))
-            guard connection == desk.connectionID else { return }
+            let reply = try await service.decode(VoiceReply.self, service.api.voice(wav: voice.wav))
+            // The owner removed it or disconnected while the computer was listening.
+            guard unsentVoice.contains(where: { $0.id == voice.id }) else { return }
             let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else {
-                show(words("No speech was heard. Try again."), error: true)
-                return
-            }
+            guard !text.isEmpty else { throw JarvisError.unheard }
+            discard(voice)
             show(words("You") + " · " + text)
-            await desk.dictate(text, into: chat)
+            // The text is a draft from here on, so a failed send keeps it.
+            await desk.dictate(text, into: voice.chat)
         } catch {
-            show(words(JarvisError.wrap(error).message), error: true)
+            guard unsentVoice.contains(where: { $0.id == voice.id }) else { return }
+            let problem = JarvisError.wrap(error)
+            if problem == .unheard { discard(voice) }
+            show(words(problem.message), error: true)
         }
     }
 

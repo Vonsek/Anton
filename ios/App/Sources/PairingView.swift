@@ -6,6 +6,7 @@ import JarvisKit
 struct PairingView: View {
     @EnvironmentObject private var desk: Workspace
     @Environment(\.words) private var words
+    @Environment(\.dismiss) private var dismiss
     @State private var link = ""
     @State private var cameraDenied = false
     @State private var scanning = false
@@ -59,6 +60,16 @@ struct PairingView: View {
             .background(ChatPalette.paper)
             .navigationTitle(words("Connect to your Windows PC"))
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if desk.paired {
+                    ToolbarItem(placement: .cancellationAction) { Button(words("Cancel")) { dismiss() } }
+                }
+            }
+            // Shown as a sheet, this page covers the app's own message line.
+            .overlay(alignment: .bottom) { if desk.paired { ToastView() } }
+            .onChange(of: desk.refusal) { _, refusal in
+                if refusal == nil { dismiss() }
+            }
             .sheet(isPresented: $scanning) {
                 ScannerSheet { code in
                     scanning = false

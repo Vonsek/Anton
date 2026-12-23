@@ -207,6 +207,8 @@ final class DesktopUseTests: XCTestCase {
         XCTAssertEqual(Background.pace(watching: false, failures: 0), 20)
         XCTAssertEqual(Background.pace(watching: false, failures: 50), 60)
         XCTAssertEqual(Background.pace(watching: true, failures: 50), 15)
+        XCTAssertEqual(Background.pace(watching: true, failures: 1, refused: true), 30)
+        XCTAssertEqual(Background.pace(watching: false, failures: 1, refused: true), 60)
     }
 
     @MainActor

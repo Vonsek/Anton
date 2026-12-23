@@ -45,7 +45,7 @@ struct ChatView: View {
 
     /// The line above the composer says what happens now, so the title does not repeat it.
     private var subtitle: String {
-        guard desk.online else { return words("Offline") }
+        guard desk.online else { return words(desk.refusal ?? "Offline") }
         guard words.live(chat, in: snapshot) != nil else { return words.status(chat, in: snapshot) }
         return chat.teamID.flatMap { snapshot?.team($0)?.project } ?? words("Working")
     }
@@ -173,7 +173,8 @@ struct ChatView: View {
                         .accessibilityHidden(true)
                     LiveLine(model: desk, text: live).font(.subheadline)
                     Spacer(minLength: 4)
-                    Button(words("Stop")) { Task { await desk.stopWork() } }
+                    let shown = desk.stopTarget
+                    Button(words("Stop")) { Task { await desk.stopWork(shown) } }
                         .buttonStyle(.bordered)
                         .disabled(!desk.online || desk.working)
                 }

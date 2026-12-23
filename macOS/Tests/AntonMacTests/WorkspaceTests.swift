@@ -22,6 +22,8 @@ actor FixtureHost: HostTransport {
     func offerApproval() { pendingApproval = true }
     private var waitAfterDecision = false
     func interruptsRespond(with status: Int) { interruptStatus = status }
+    private var secondStatus = "working"
+    func secondMemberWaits() { secondStatus = "waiting" }
     func holdAfterDecision() { waitAfterDecision = true }
     private var projectStatus = 200
     func projectResponds(with status: Int) { projectStatus = status }
@@ -67,7 +69,7 @@ actor FixtureHost: HostTransport {
         case "/api/team":
             if projectStatus != 200 { return (projectStatus, Data()) }
             if interruptStatus != nil {
-                json = #"{"id":"p","name":"Atlas","launched":true,"members":[{"id":"first","status":"working"},{"id":"idle","status":"idle"},{"id":"second","status":"working"}]}"#
+                json = #"{"id":"p","name":"Atlas","launched":true,"members":[{"id":"first","status":"working"},{"id":"idle","status":"idle"},{"id":"second","status":"\#(secondStatus)"}]}"#
                 break
             }
             if receipt && ownRow {
@@ -491,6 +493,25 @@ final class WorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testStopAlsoReachesAnAgentThatWaitsForApproval() async {
+        let host = FixtureHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        await model.open(.team("p"))
+        await host.interruptsRespond(with: 200)
+        await host.secondMemberWaits()
+        let shown = model.stopTarget
+        await model.open(.jarvis)
+        await model.stopWork(shown)
+        let late = await host.requests.filter { $0.url?.path == "/api/interrupt" }
+        XCTAssertTrue(late.isEmpty, "the button belonged to another chat")
+        await model.open(.team("p"))
+        await model.stopWork(model.stopTarget)
+        let stopped = await host.requests.filter { $0.url?.path == "/api/interrupt" }
+        XCTAssertEqual(stopped.count, 2)
+    }
+
+    @MainActor
     func testStopReachesEveryBusyMemberAndKeepsTheFirstFailureVisible() async throws {
         for status in [409, 401] {
             let host = FixtureHost()
@@ -505,7 +526,8 @@ final class WorkspaceTests: XCTestCase {
                 return try XCTUnwrap(JSONDecoder().decode([String: String].self, from: body)["member"])
             }
             XCTAssertEqual(members, status == 401 ? ["first"] : ["first", "second"])
-            XCTAssertEqual(model.paired, status != 401)
+            XCTAssertTrue(model.paired)
+            XCTAssertEqual(model.refusal != nil, status == 401)
             XCTAssertNotNil(model.alert)
             XCTAssertFalse(model.working)
         }
@@ -580,8 +602,8 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertTrue(model.state.pending[.jarvis, default: []].isEmpty)
         await host.respond(with: 401)
         await model.refresh()
-        XCTAssertFalse(model.paired)
-        XCTAssertNil(model.state.snapshot)
+        XCTAssertNotNil(model.refusal)
+        XCTAssertEqual(model.draft.text, "Check once")
     }
 
     @MainActor
