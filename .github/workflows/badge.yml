@@ -1,0 +1,22 @@
+# Temporary: finds out when the Dock shows an app's badge. Removed after the answer.
+name: Dock badge
+on:
+  push:
+    branches: [test/apple-keep]
+permissions:
+  contents: read
+jobs:
+  badge:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/badge-probe.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: badge-${{ github.run_number }}
+          path: ${{ runner.temp }}/badge/*.png
+          retention-days: 1
