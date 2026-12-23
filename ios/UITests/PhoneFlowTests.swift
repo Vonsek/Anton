@@ -64,7 +64,7 @@ final class PhoneFlowTests: XCTestCase {
         main.tap()
         XCTAssertTrue(any("I started a thread for the tide tables").waitForExistence(timeout: 15), "the main chat opens")
         shot("9-main-chat")
-        XCTAssertTrue(any("tide --month 3").exists, "code has its own box")
+        XCTAssertTrue(any("tide --month 3").exists, "VoiceOver reads the code too, not only: " + any("I started a thread").label)
 
         // The bubble is one element for VoiceOver, so look for its link from the first line down.
         let answer = any("I started a thread for the tide tables"), thread = any("March matches the printed table")

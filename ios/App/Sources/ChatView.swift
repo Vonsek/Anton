@@ -311,6 +311,9 @@ struct ReplyText: View {
                     }
                     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                     .background(ChatPalette.surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    // VoiceOver reads the bubble as one text and would leave out what is in a scroll view.
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(Text(verbatim: code))
                     // Code keeps its order when the app's language is written from the right.
                     .environment(\.layoutDirection, .leftToRight)
                 }
