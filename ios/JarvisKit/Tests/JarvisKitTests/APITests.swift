@@ -142,7 +142,7 @@ final class ResponseTests: XCTestCase {
         let off = "Mobilappen är avstängd i Jarvis (Inställningar › Kopplingar)."
         XCTAssertThrowsError(try Response.check(status: 403, body: Data(off.utf8))) {
             XCTAssertEqual($0 as? JarvisError, .switchedOff(off))
-            XCTAssertEqual(($0 as? JarvisError)?.message, "The connection was refused. Check your settings on Windows.")
+            XCTAssertEqual(($0 as? JarvisError)?.message, "Turned off on the computer.")
         }
         XCTAssertThrowsError(try Response.check(status: 400, body: Fixture.data("action-error"))) {
             XCTAssertEqual($0 as? JarvisError, .server("Skriv något först"))
