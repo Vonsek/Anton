@@ -68,6 +68,12 @@ private final class Drag: NSObject, NSDraggingInfo {
                                 using block: @escaping (NSDraggingItem, Int, UnsafeMutablePointer<ObjCBool>) -> Void) {}
 }
 
+/// Gets clicks like the window in front, although the test process is not the active app.
+private final class FrontWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var isKeyWindow: Bool { true }
+}
+
 final class DesktopUseTests: XCTestCase {
     private let link = "https://pc.example.test/?k=" + String(repeating: "a", count: 64)
     private let answer = """
@@ -245,7 +251,7 @@ final class DesktopUseTests: XCTestCase {
     @MainActor
     func testTheCodeButtonCopiesOnlyTheCode() async throws {
         let size = CGSize(width: 420, height: 90)
-        let window = self.window(MessageBody(text: "```\nlet tide = 2\n```", mine: false), size: size)
+        let window = self.window(MessageBody(text: "```\nlet tide = 2\n```", mine: false), size: size, front: true)
         defer { window.close() }
         window.orderFrontRegardless()
         try await settle(window)
@@ -255,7 +261,9 @@ final class DesktopUseTests: XCTestCase {
             try await click(window, CGPoint(x: size.width - 20, y: y))
             if NSPasteboard.general.string(forType: .string) != "before" { break }
         }
-        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "let tide = 2")
+        let hit = window.contentView?.hitTest(CGPoint(x: size.width - 20, y: size.height / 2))
+        XCTAssertEqual(NSPasteboard.general.string(forType: .string), "let tide = 2",
+                       "clicked \(hit.map { "\(type(of: $0)) \($0.gestureRecognizers)" } ?? "nothing")")
     }
 
     @MainActor
@@ -394,7 +402,8 @@ final class DesktopUseTests: XCTestCase {
     }
 
     @MainActor
-    private func window(_ view: some View, size: CGSize, language: String = "en", dark: Bool = false) -> NSWindow {
+    private func window(_ view: some View, size: CGSize, language: String = "en", dark: Bool = false,
+                        front: Bool = false) -> NSWindow {
         _ = NSApplication.shared
         let words = Words(language)
         let root = NSHostingView(rootView: view
@@ -404,7 +413,9 @@ final class DesktopUseTests: XCTestCase {
             .environment(\.colorScheme, dark ? .dark : .light)
             .frame(width: size.width, height: size.height)
             .background(Palette(dark: dark).surface))
-        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless, backing: .buffered, defer: false)
+        let frame = CGRect(origin: .zero, size: size)
+        let window = front ? FrontWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+            : NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         window.contentView = root
@@ -419,17 +430,23 @@ final class DesktopUseTests: XCTestCase {
         window.contentView?.displayIfNeeded()
     }
 
-    /// The test process is not the active app, so the view gets the click directly.
+    /// Goes through the window, because SwiftUI's buttons listen with gesture recognizers.
+    /// The release is queued first, so a view that waits for it cannot stop the test.
     @MainActor
     private func click(_ window: NSWindow, _ point: CGPoint) async throws {
-        guard let view = window.contentView?.hitTest(point) else { return }
-        for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            guard let event = NSEvent.mouseEvent(
+        func event(_ kind: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
                 with: kind, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1) else { continue }
-            if kind == .leftMouseDown { view.mouseDown(with: event) } else { view.mouseUp(with: event) }
-            try await Task.sleep(for: .milliseconds(40))
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
         }
+        let app = NSApplication.shared
+        app.postEvent(try event(.leftMouseUp), atStart: false)
+        window.sendEvent(try event(.leftMouseDown))
+        try await Task.sleep(for: .milliseconds(40))
+        if let release = app.nextEvent(matching: .leftMouseUp, until: nil, inMode: .default, dequeue: true) {
+            window.sendEvent(release)
+        }
+        try await Task.sleep(for: .milliseconds(40))
     }
 
     @MainActor

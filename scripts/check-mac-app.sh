@@ -121,8 +121,10 @@ echo "Connect to the sample host"
 python3 -u ios/scripts/sample-host.py "$work/host" 8443 > "$work/host.log" 2>&1 &
 host=$!
 for _ in $(seq 20); do [ -s "$work/host/link" ] && break; sleep 0.5; done
-sudo security authorizationdb write com.apple.trust-settings.admin allow
-sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "$work/host/localhost.crt"
+# Newer systems refuse a changed rule for trust settings, but root may add one. The alarm
+# ends a password question that nobody can answer.
+sudo perl -e 'alarm 60; exec @ARGV' security add-trusted-cert -d -r trustRoot \
+  -k /Library/Keychains/System.keychain "$work/host/localhost.crt" || { echo "The certificate is not trusted."; exit 1; }
 pbcopy < "$work/host/link"
 osascript -e 'tell application id "org.antonlocal.mac" to activate' -e 'delay 1' \
   -e 'tell application "System Events" to keystroke "v" using command down' -e 'delay 1' \

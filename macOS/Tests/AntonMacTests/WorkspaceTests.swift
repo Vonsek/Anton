@@ -527,7 +527,7 @@ final class WorkspaceTests: XCTestCase {
             }
             XCTAssertEqual(members, status == 401 ? ["first"] : ["first", "second"])
             XCTAssertTrue(model.paired)
-            XCTAssertEqual(model.refusal != nil, status == 401)
+            XCTAssertNil(model.refusal, "the next answer shows that the link still works")
             XCTAssertNotNil(model.alert)
             XCTAssertFalse(model.working)
         }

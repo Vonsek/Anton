@@ -180,7 +180,7 @@ final class InterruptionTests: XCTestCase {
     }
 
     @MainActor
-    func testApprovalWaitIsNotStoppableButIndependentWorkStillIs() async throws {
+    func testApprovalWaitAloneHasNoStopButIndependentWorkStillHas() async throws {
         let host = ProjectWorkHost()
         let model = Workspace(vault: MemoryVault(), transport: host)
         await host.show(worker: false, approval: true)
@@ -188,8 +188,8 @@ final class InterruptionTests: XCTestCase {
         await model.open(.team("p"))
         XCTAssertEqual(model.approval?.id, "confirm")
         let prompt = try await image(model)
-        // Windows counts a waiting lead as busy. Only "working" members
-        // can be interrupted, so flipping the summary must not add Stop.
+        // Windows counts a waiting lead as busy. A decision has its own
+        // buttons, so flipping the summary must not add Stop.
         await host.show(worker: false, approval: true, leadBusy: true)
         await model.refresh()
         let waiting = try await image(model)
@@ -200,7 +200,7 @@ final class InterruptionTests: XCTestCase {
         XCTAssertTrue(mixed != waiting, "An independent working member must remain stoppable")
         await model.stopWork()
         let interrupted = await host.stopped
-        XCTAssertEqual(interrupted, ["p-worker"])
+        XCTAssertEqual(interrupted, ["p-lead", "p-worker"], "the waiting lead would go on after an answer")
         XCTAssertEqual(model.approval?.id, "confirm")
         if let folder = ProcessInfo.processInfo.environment["ANTON_SCREENSHOTS"] {
             let output = URL(fileURLWithPath: folder, isDirectory: true)
