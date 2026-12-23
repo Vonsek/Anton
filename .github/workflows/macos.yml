@@ -57,6 +57,10 @@ jobs:
           TEST_RUNNER_SAMPLE_LINK="$(cat build/sample-host/link)" xcodebuild test -project Jarvis.xcodeproj -scheme Jarvis \
             -destination "id=$phone" -derivedDataPath build/DerivedData \
             -retry-tests-on-failure -test-iterations 2 CODE_SIGN_IDENTITY=-
+          xcrun simctl ui "$phone" appearance dark
+          xcrun simctl launch --terminate-running-process "$phone" org.antonlocal.app
+          sleep 15
+          xcrun simctl io "$phone" screenshot "$TEST_RUNNER_SCREENSHOTS/iphone-10-start-dark.png"
       - run: bash scripts/build-mac.sh
         if: ${{ !cancelled() }}
       # The owner signs this package with a free Apple account when installing it.
