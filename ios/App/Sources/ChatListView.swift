@@ -13,6 +13,13 @@ struct ChatListView: View {
     @State private var shared: SharedDraft?
     @State private var drafts: [SharedDraft] = []
     @State private var query = ""
+    /// The questions have just moved, so a tap could land on another one than the owner read.
+    @State private var needsMoved = 0
+    @State private var settling = false
+
+    private var needs: [Need] {
+        desk.state.urgentNeeds.filter { desk.listedApproval(for: $0) != nil || desk.listedInterruption(for: $0) != nil }
+    }
 
     private func loadShared(open: Bool) {
         guard Extras.sharing else { return }
@@ -129,11 +136,12 @@ struct ChatListView: View {
                 .padding(.vertical, 4)
                 .listRowBackground(ChatPalette.surface)
             }
-            let needs = desk.state.urgentNeeds.filter { desk.listedApproval(for: $0) != nil || desk.listedInterruption(for: $0) != nil }
             if !needs.isEmpty {
                 Section {
                     ForEach(needs) { need in
-                        NeedCard(need: need) { path = [$0] }.listRowBackground(ChatPalette.surface)
+                        NeedCard(need: need) { path = [$0] }
+                            .disabled(settling)
+                            .listRowBackground(ChatPalette.surface)
                     }
                 } header: { title("Needs your attention") }
             }
@@ -175,6 +183,14 @@ struct ChatListView: View {
         .scrollContentBackground(.hidden)
         .background(ChatPalette.paper)
         .refreshable { await desk.refresh() }
+        .onChange(of: needs.map(\.id)) { _, _ in
+            settling = true
+            needsMoved += 1
+        }
+        .task(id: needsMoved) {
+            try? await Task.sleep(for: .milliseconds(500))
+            if !Task.isCancelled { settling = false }
+        }
     }
 
     private func threads(_ group: ThreadGroup) -> some View {
