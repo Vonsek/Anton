@@ -24,13 +24,12 @@ final class AppModel {
     private(set) var recordingChat: ChatID?
     /// Recordings that could not be written down yet. They stay until the computer
     /// has answered or the owner removes them.
-    struct UnsentVoice: Identifiable {
-        let id = UUID()
-        let wav: Data
-        let chat: ChatID
-    }
     private(set) var unsentVoice: [UnsentVoice] = []
 
+    @ObservationIgnored private let shelf = VoiceShelf(
+        URL.applicationSupportDirectory.appendingPathComponent("recordings", isDirectory: true))
+    @ObservationIgnored private var computer: URL?
+    @ObservationIgnored private var limit: Task<Void, Never>?
     @ObservationIgnored private let recorder = Recorder()
 
     init() {
@@ -66,6 +65,10 @@ final class AppModel {
         attention.see(snapshot)
         let reply = desk.latestReplyID.flatMap { id in desk.lines.last { $0.messageID == id } }
         speaker.observe(reply, in: desk.chat, language: words.choice.id)
+        // Nobody can send a recording for a thread that is gone.
+        for voice in unsentVoice where voice.chat.teamID.map({ snapshot.archived?.contains($0) == true }) == true {
+            discard(voice)
+        }
     }
 
     /// iOS decides when this runs. It reads the state once and never sends anything.
@@ -78,10 +81,18 @@ final class AppModel {
         await attention.notify(snapshot, words: words)
     }
 
-    /// Nothing about the previous computer stays in the widget or notifications.
-    func disconnected() {
+    /// Follows the paired computer. A new key for the same one changes nothing here.
+    func connected(to next: URL?) {
+        guard next != computer else { return }
+        if computer != nil { forget() }
+        computer = next
+        unsentVoice = next.map { shelf.waiting(for: $0) } ?? []
+    }
+
+    /// Nothing about the previous computer stays in recordings, the widget or notifications.
+    private func forget() {
         cancelRecording()
-        unsentVoice = []
+        shelf.removeAll()
         speaker.stop()
         publicStatus.setEnabled(false)
         attention.forget()
@@ -89,8 +100,8 @@ final class AppModel {
 
     // MARK: - Shared drafts
 
-    /// The draft's own ID follows it through every retry and restart, so the
-    /// host can recognize a file or message it has already accepted.
+    /// The draft's own ID follows its file through every retry and restart, and the
+    /// message's ID follows its text, so the host can recognize what it already has.
     func sendShared(_ draft: SharedDraft, message: String) async throws {
         guard let service = desk.service, let id = UUID(uuidString: draft.id) else { throw JarvisError.unauthorized }
         let connection = desk.connectionID
@@ -102,7 +113,8 @@ final class AppModel {
         }
         guard connection == desk.connectionID else { throw JarvisError.unauthorized }
         let text = [message, draft.text].filter { !$0.isEmpty }.joined(separator: "\n")
-        try await service.action(service.api.say(text, to: .jarvis, files: files, deliveryID: id))
+        let delivery = API.deliveryID(of: id, text: text)
+        try await service.action(service.api.say(text, to: .jarvis, files: files, deliveryID: delivery))
         guard connection == desk.connectionID else { return }
         ShortcutNavigation.shared.route.request()
         await desk.refresh()
@@ -126,6 +138,10 @@ final class AppModel {
             try await recorder.start()
             isRecording = true
             recordingChat = chat
+            limit = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(Recorder.longest))
+                if !Task.isCancelled { await self?.finishRecording(full: true) }
+            }
         } catch {
             show(words("Cannot access the microphone"), error: true)
         }
@@ -133,39 +149,51 @@ final class AppModel {
 
     func cancelRecording() {
         guard isRecording else { return }
+        limit?.cancel()
         recorder.cancel()
         isRecording = false
         recordingChat = nil
     }
 
-    private func finishRecording() async {
+    /// A full recording is kept but not sent, because the owner may have forgotten it.
+    private func finishRecording(full: Bool = false) async {
+        guard isRecording else { return }
         let chat = recordingChat
+        limit?.cancel()
         isRecording = false
         recordingChat = nil
-        guard let chat, let audio = recorder.stop() else { return }
+        guard let chat, let computer, let audio = recorder.stop() else { return }
         guard audio.seconds >= 0.5 else {
             show(words("The recording was too short. Try again."), error: true)
             return
         }
         do {
-            let voice = UnsentVoice(wav: try WAV.canonical(audio.data), chat: chat)
+            let voice = shelf.keep(try WAV.canonical(audio.data), in: chat, for: computer)
             unsentVoice.append(voice)
-            await transcribe(voice)
+            if full {
+                show(words("The recording stopped after 10 minutes and has not been sent."))
+            } else {
+                await transcribe(voice)
+            }
         } catch {
             show(words(JarvisError.wrap(error).message), error: true)
         }
     }
 
-    func discard(_ voice: UnsentVoice) { unsentVoice.removeAll { $0.id == voice.id } }
+    func discard(_ voice: UnsentVoice) {
+        shelf.remove(voice)
+        unsentVoice.removeAll { $0.id == voice.id }
+    }
 
     func transcribe(_ voice: UnsentVoice) async {
-        guard !isTranscribing, let service = desk.service else { return }
+        guard !isTranscribing, let service = desk.service, voice.computer == service.api.pairing.baseURL else { return }
         isTranscribing = true
         defer { isTranscribing = false }
         do {
-            let reply = try await service.decode(VoiceReply.self, service.api.voice(wav: voice.wav))
-            // The owner removed it or disconnected while the computer was listening.
-            guard unsentVoice.contains(where: { $0.id == voice.id }) else { return }
+            let reply = try await service.decode(VoiceReply.self, service.api.voice(wav: voice.wav()))
+            // The owner removed it or changed computer while the first one was listening.
+            guard unsentVoice.contains(where: { $0.id == voice.id }),
+                  voice.computer == desk.service?.api.pairing.baseURL else { return }
             let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { throw JarvisError.unheard }
             discard(voice)

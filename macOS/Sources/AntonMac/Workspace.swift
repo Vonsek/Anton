@@ -48,6 +48,10 @@ final class Workspace: ObservableObject {
         let files: [String]?
         let file: UploadSource.Identity?
         let uploadID: UUID?
+
+        var operation: DeliveryRecovery.Operation { uploadID.map(DeliveryRecovery.Operation.attachment) ?? .message }
+        /// A file that the host did not confirm by ID cannot be recognized after a restart.
+        var signed: String? { files == nil || uploadID != nil ? draft.message : nil }
     }
     private var unconfirmed: [ChatID: Delivery] = [:]
 
@@ -91,9 +95,20 @@ final class Workspace: ObservableObject {
     var draft: Draft {
         get { drafts[chat]?.contents ?? Draft() }
         set {
-            guard paired, drafts[chat]?.contents != newValue else { return }
+            let old = draft
+            guard paired, old != newValue else { return }
+            // The same words written again are a new message, not a retry. The host would drop them.
+            if old.text != newValue.text, old.editing == nil, newValue.editing == nil { forgetDelivery(in: chat) }
             drafts[chat] = DraftRevision(contents: newValue)
         }
+    }
+
+    private func forgetDelivery(in chat: ChatID) {
+        unconfirmed[chat] = nil
+        guard let service, let saved = vault.recoveryData,
+              let record = try? DeliveryRecovery(saved: saved, pairing: service.api.pairing, chat: chat,
+                                                 text: nil, inMemoryID: nil) else { return }
+        vault.saveRecovery(record.withoutMessage)
     }
 
     /// Keep unsent text through an app update. Files, quotes and edits belong
@@ -276,6 +291,13 @@ final class Workspace: ObservableObject {
         await open(.team(created))
     }
 
+    /// Archiving removes this device's draft and stops the thread, and only Windows can bring it back.
+    func archivingLosesSomething(_ id: String) -> Bool {
+        let chat = ChatID.team(id), team = state.snapshot?.team(id)
+        return drafts[chat]?.contents.hasContent == true || beforeEdit[chat]?.hasContent == true
+            || team?.isThinking == true || team?.live != nil || team?.working ?? 0 > 0
+    }
+
     /// Windows keeps the history. Only this device's draft is removed.
     func archiveThread(_ id: String) async {
         guard state.snapshot?.team(id)?.isThread == true else { return }
@@ -431,7 +453,17 @@ final class Workspace: ObservableObject {
                 alert = "Unable to open the Keychain."
                 return
             }
-            vault.saveRecovery(nil)
+            // The record is signed with the key. Sign what may already have arrived again,
+            // so that a restart does not send it twice.
+            var record: Data?
+            if service?.api.pairing.baseURL == link.baseURL {
+                for (chat, delivery) in unconfirmed {
+                    let renewed = try? DeliveryRecovery(saved: record, pairing: link, chat: chat, text: delivery.signed,
+                                                        inMemoryID: delivery.id, operation: delivery.operation)
+                    record = renewed?.pending ?? record
+                }
+            }
+            vault.saveRecovery(record)
             if service?.api.pairing.baseURL == link.baseURL {
                 // A new key for the same computer. Keep the drafts and the open chat.
                 generation = UUID()
@@ -869,16 +901,30 @@ final class Workspace: ObservableObject {
             paths = [receipt.path]
         }
 
-        let operation = uploadID.map(DeliveryRecovery.Operation.attachment) ?? .message
-        let text = paths == nil || uploadID != nil ? contents.message : nil
-        let recovery = try plan(operation, text: text, previousID: previous?.id)
-        let delivery = Delivery(id: recovery.id, draft: contents, files: paths, file: source?.identity, uploadID: uploadID)
-        return (delivery, recovery)
+        func delivery(_ id: UUID) -> Delivery {
+            Delivery(id: id, draft: contents, files: paths, file: source?.identity, uploadID: uploadID)
+        }
+        let draft = delivery(UUID())
+        let recovery = try plan(draft.operation, text: draft.signed, previousID: previous?.id)
+        return (delivery(recovery.id), recovery)
     }
 
     func send() async {
-        guard canSend, let service, let submitted = drafts[chat] else { return }
-        let target = chat, contents = submitted.contents, identity = generation
+        guard canSend, let submitted = drafts[chat] else { return }
+        await send(submitted, to: chat)
+    }
+
+    /// The owner's messages in the open chat that already have a reply after them.
+    private var repliedTo: Set<String> {
+        let shown = lines
+        guard let reply = shown.lastIndex(where: { !$0.isMine }) else { return [] }
+        return Set(shown[..<reply].filter(\.isMine).compactMap(\.messageID))
+    }
+
+    private func send(_ submitted: DraftRevision, to target: ChatID) async {
+        guard let service else { return }
+        let contents = submitted.contents, identity = generation
+        let settled = chat == target ? repliedTo : []
         let pending = UUID().uuidString
         working = true
         poll = nil
@@ -924,6 +970,12 @@ final class Workspace: ObservableObject {
                     _ = reduce(.sendAcknowledged(target, localID: pending, messageID: reply.messageID, at: now))
                 }
                 unconfirmed[target] = nil
+                // The owner had already seen this message and its reply. Sending the
+                // same words then is a new message, which the host took for a retry.
+                if recovery.retry, let id = reply.messageID, settled.contains(id) {
+                    await send(submitted, to: target)
+                    return
+                }
             }
             guard identity == generation else { return }
             if chat == target { showLatest() }
@@ -967,41 +1019,11 @@ final class Workspace: ObservableObject {
         homeActivity = team.live
     }
 
+    /// The host stops everyone in the team, also those that wait for approval, and keeps
+    /// the team ready for the next message.
     func stopWork() async {
-        guard let service, let id = state.teamID(for: chat), !working, online else { return }
-        let identity = generation
-        poll = nil
-        working = true
-        alert = nil
-        do {
-            let team = try await service.decode(TeamDetail.self, service.api.team(id))
-            guard team.id == id else { throw JarvisError.decoding }
-            var problem: Error?
-            // An agent that waits for approval would go on as soon as it gets an answer.
-            for member in team.members where ["working", "waiting"].contains(member.status) {
-                guard identity == generation else { return }
-                try Task.checkCancellation()
-                if member.id.isEmpty {
-                    problem = problem ?? JarvisError.decoding
-                    continue
-                }
-                do {
-                    try await service.action(service.api.interrupt(member: member.id))
-                } catch {
-                    // A turn may have finished between the snapshot and our
-                    // interrupt. Other members still need their own request.
-                    switch error as? JarvisError {
-                    case .unauthorized?, .switchedOff?: throw error
-                    default: problem = problem ?? error
-                    }
-                }
-            }
-            if let problem { throw problem }
-        } catch {
-            guard identity == generation else { return }
-            fail(error, fallback: "The Windows PC could not perform this action.")
-        }
-        await finishControl(identity)
+        guard let id = state.teamID(for: chat) else { return }
+        await runControl { $0.stopWork(team: id) }
     }
 
     var stopTarget: StopTarget { StopTarget(connection: generation, chat: chat, started: activity?.startedAt) }

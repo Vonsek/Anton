@@ -1,10 +1,20 @@
 import SwiftUI
 import JarvisKit
 
+/// Every request gets a card of its own, so a press that began on one never counts for the next.
 struct PermissionView: View {
+    let request: Workspace.Approval
+    let model: Workspace
+
+    var body: some View { PermissionCard(request: request, model: model).id(request.id) }
+}
+
+private struct PermissionCard: View {
     let request: Workspace.Approval
     @ObservedObject var model: Workspace
     @Environment(\.words) var words
+    /// The next request takes the same place, so its buttons wait until it can have been seen.
+    @State private var seen = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -13,13 +23,17 @@ struct PermissionView: View {
             // The text font joins two hyphens into one dash, which would misstate a command.
             Text(verbatim: Permission.visible(request.permission.detail)).font(.callout.monospaced())
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-            if let full = request.permission.full { RequestText(text: Permission.visible(full)).id(request.id) }
+            if let full = request.permission.full { RequestText(text: Permission.visible(full)) }
             HStack {
                 Button(words("Allow")) { decide(true) }.buttonStyle(.borderedProminent)
                 Button(words("Deny")) { decide(false) }
-            }.disabled(!model.online || model.working)
+            }.disabled(!model.online || model.working || !seen)
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
             .background(.regularMaterial, in: .rect(cornerRadius: 16))
+            .task {
+                try? await Task.sleep(for: .milliseconds(500))
+                if !Task.isCancelled { seen = true }
+            }
     }
 
     private func decide(_ allowed: Bool) {

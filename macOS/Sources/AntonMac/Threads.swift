@@ -108,13 +108,45 @@ extension Words {
 }
 
 extension View {
-    /// Links to other conversations open in the app. Web links go to the browser as before.
+    /// Links to other conversations open in the app and web pages in the browser. Nothing else opens.
     func opensChats(_ model: Workspace, from line: String?) -> some View {
         environment(\.openURL, OpenURLAction { url in
-            guard let link = ChatLink(url) else { return .systemAction }
+            guard let link = ChatLink(url) else {
+                return ChatLink.isWebPage(url) ? .systemAction : .discarded
+            }
             Task { await model.follow(link, from: line) }
             return .handled
         })
+    }
+}
+
+/// Archives a thread, and asks first when that would lose something.
+@MainActor
+struct Archiving {
+    let model: Workspace
+    @Binding var question: String?
+
+    func callAsFunction(_ id: String, asking: Bool = false) {
+        if asking || model.archivingLosesSomething(id) { question = id } else { Task { await model.archiveThread(id) } }
+    }
+}
+
+struct ArchiveQuestion: ViewModifier {
+    let model: Workspace
+    @Binding var question: String?
+    @Environment(\.words) private var words
+
+    func body(content: Content) -> some View {
+        content.confirmationDialog(
+            words("Archive this thread?"),
+            isPresented: Binding(get: { question != nil }, set: { if !$0 { question = nil } }),
+            titleVisibility: .visible, presenting: question
+        ) { id in
+            Button(words("Archive"), role: .destructive) { Task { await model.archiveThread(id) } }
+            Button(words("Cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(words("Work in progress stops, and what you have not sent is removed."))
+        }
     }
 }
 

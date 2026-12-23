@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// A chat in the app: the one with Jarvis, or the one with a team's lead.
@@ -66,6 +67,13 @@ public struct API: Sendable {
         return request
     }
 
+    /// The host refuses a known ID with another text. A shared draft keeps its ID
+    /// through restarts, so the text decides the rest.
+    public static func deliveryID(of draft: UUID, text: String) -> UUID {
+        let hash = SHA256.hash(data: Data((draft.uuidString + text).utf8))
+        return hash.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
+
     public func edit(_ chat: ChatID, id: String, expected: String, text: String) -> URLRequest {
         let team: String
         switch chat {
@@ -92,8 +100,8 @@ public struct API: Sendable {
         post("api/decide", DecideBody(id: id, allow: allow))
     }
 
-    public func interrupt(member: String) -> URLRequest {
-        post("api/interrupt", MemberBody(member: member))
+    public func stopWork(team: String) -> URLRequest {
+        post("api/stop-work", TeamBody(team: team))
     }
 
     public func retry(member: MemberInfo) -> URLRequest {
@@ -143,7 +151,6 @@ public struct API: Sendable {
     struct TeamBody: Encodable { let team: String }
     struct ReadBody: Encodable { let team: String; let through: String? }
     struct DecideBody: Encodable { let id: String; let allow: Bool }
-    struct MemberBody: Encodable { let member: String }
     struct RetryBody: Encodable { let member: String; let at: Int64? }
 
     func url(_ path: String, query: String?) -> URL {

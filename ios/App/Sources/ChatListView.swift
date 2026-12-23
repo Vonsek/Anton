@@ -14,6 +14,8 @@ struct ChatListView: View {
     @State private var shared: SharedDraft?
     @State private var drafts: [SharedDraft] = []
     @State private var query = ""
+    @State private var archiving: String?
+    private var archive: Archiving { Archiving(model: desk, question: $archiving) }
     /// The questions have just moved, so a tap could land on another one than the owner read.
     @State private var needsMoved = 0
     @State private var settling = false
@@ -62,6 +64,7 @@ struct ChatListView: View {
                 // A new link for the same computer keeps the drafts.
                 .background { Color.clear.sheet(isPresented: $connecting) { PairingView() } }
         }
+        .modifier(ArchiveQuestion(model: desk, question: $archiving))
         .sheet(item: $shared, onDismiss: { loadShared(open: false) }) { draft in
             SharedDraftView(draft: draft)
         }
@@ -214,10 +217,12 @@ struct ChatListView: View {
 
     private func threads(_ group: ThreadGroup) -> some View {
         ForEach(group.rows) { row in
-            link(row).swipeActions {
+            link(row).swipeActions(allowsFullSwipe: false) {
                 if let id = row.id.teamID {
-                    Button(words("Archive"), systemImage: "archivebox") { Task { await desk.archiveThread(id) } }
-                        .disabled(!desk.online || desk.working)
+                    Button(words("Archive"), systemImage: "archivebox") {
+                        archive(id, asking: model.unsentVoice.contains { $0.chat == .team(id) })
+                    }
+                    .disabled(!desk.online || desk.working)
                 }
             }
         }

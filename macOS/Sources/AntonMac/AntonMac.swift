@@ -78,6 +78,8 @@ struct Desktop: View {
     @State private var settings = false
     @State private var connecting = false
     @State private var showSearch = false
+    @State private var archiving: String?
+    private var archive: Archiving { Archiving(model: model, question: $archiving) }
     @State private var searchTerm = ""
     private var palette: Palette { Palette(dark: scheme == .dark) }
 
@@ -113,6 +115,7 @@ struct Desktop: View {
         .onChange(of: model.paired) { _, connected in
             if !connected { showSearch = false; searchTerm = "" }
         }
+        .modifier(ArchiveQuestion(model: model, question: $archiving))
         .sheet(isPresented: $showSearch, onDismiss: {
             searchTerm = ""
             model.closeSearch()
@@ -243,7 +246,7 @@ struct Desktop: View {
                 .help(words.status(row.id, in: model.state.current))
                 .contextMenu {
                     if let id = row.id.teamID {
-                        Button(words("Archive")) { Task { await model.archiveThread(id) } }
+                        Button(words("Archive")) { archive(id) }
                             .disabled(!model.online || model.working)
                     }
                 }
@@ -301,7 +304,7 @@ struct Desktop: View {
                 Button(words("Try again")) { Task { await model.refresh() } }
             }
             if model.inThread, let id = model.chat.teamID {
-                Button { Task { await model.archiveThread(id) } } label: {
+                Button { archive(id) } label: {
                     Image(systemName: "archivebox").font(.title3).padding(5)
                 }
                 .buttonStyle(.plain).disabled(!model.online || model.working)

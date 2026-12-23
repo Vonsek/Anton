@@ -84,11 +84,11 @@
    "at": 1766400150000
   }
  },
- "interrupt": {
+ "stop-work": {
   "method": "POST",
-  "path": "/api/interrupt",
+  "path": "/api/stop-work",
   "body": {
-   "member": "e10000000001"
+   "team": "4d5e6f708192"
   }
  },
  "start": {

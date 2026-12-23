@@ -21,6 +21,8 @@ struct DeliveryRecovery {
     let retry: Bool
     let pending: Data?
     let confirmed: Data?
+    /// The saved record when the owner has given up on this chat's message. The file can still be reused.
+    let withoutMessage: Data?
 
     init(saved: Data?, pairing: Pairing, chat: ChatID, text: String?, inMemoryID: UUID?,
          operation: Operation = .message) throws {
@@ -52,6 +54,8 @@ struct DeliveryRecovery {
         }
 
         var entries = try saved.map { try JSONDecoder().decode([Marker].self, from: $0) } ?? []
+        let others = entries.filter { $0.scope != messageScope }
+        withoutMessage = others.isEmpty ? nil : try encoder.encode(others)
         let prior = entries.first { $0.scope == scope }
         entries.removeAll { $0.scope == scope }
         // Keep both markers through an interrupted send. Acknowledging the

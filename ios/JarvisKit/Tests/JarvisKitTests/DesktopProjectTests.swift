@@ -59,12 +59,12 @@ final class DesktopProjectTests: XCTestCase {
         let file = api.upload(Data([1, 2]), named: "a & b.png", to: .team("demo one"))
         XCTAssertEqual(file.url?.query, "team=demo%20one&name=a%20%26%20b.png")
     }
-    func testStopTargetsOnlyTheRequestedMember() throws {
+    func testStopTargetsOnlyTheRequestedTeam() throws {
         let link = "https://pc.example.test/?k=" + String(repeating: "d", count: 64)
         let api = API(pairing: try Pairing.desktopLink(address: link).get())
-        let request = api.interrupt(member: "worker")
-        XCTAssertEqual(request.url?.path, "/api/interrupt")
+        let request = api.stopWork(team: "p")
+        XCTAssertEqual(request.url?.path, "/api/stop-work")
         let bytes = try XCTUnwrap(request.httpBody)
-        XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: bytes), ["member":"worker"])
+        XCTAssertEqual(try JSONDecoder().decode([String:String].self, from: bytes), ["team":"p"])
     }
 }

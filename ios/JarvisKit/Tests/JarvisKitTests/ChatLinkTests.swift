@@ -29,17 +29,30 @@ final class ChatLinkTests: XCTestCase {
         }
     }
 
-    func testAnAnswerShowsTheTitleAndLeavesOtherLinksAlone() throws {
+    func testAnAnswerShowsTheTitleAndKeepsLinksToWebPages() throws {
         let text = "Started **[Fix the map](#\(id))** and [Rome](#\(id)/brief-1). `[not](#\(id))`, [web](https://a.example/x) and [title](#install)."
         let shown = MessageBlock.inline(text)
         XCTAssertEqual(String(shown.characters), "Started Fix the map and Rome. [not](#\(id)), web and title.")
         let addresses = shown.runs[\.link].compactMap { $0.0 }
-        XCTAssertEqual(addresses.map { ChatLink($0)?.team }, [id, id, nil, nil])
+        XCTAssertEqual(addresses.map { ChatLink($0)?.team }, [id, id, nil])
         XCTAssertEqual(addresses[2].absoluteString, "https://a.example/x")
 
         let found = MessageBlock.links(in: "## See [Fix `app.js`](#\(id))\n- [Rome](#\(id)/brief-1)\n```\n[code](#\(id))\n```")
         XCTAssertEqual(found.map(\.title), ["Fix app.js", "Rome"], "code inside a title does not split the link")
         XCTAssertEqual(found.map(\.link.message), [nil, "brief-1"])
+    }
+
+    func testOnlyWebPagesOpenOutsideTheApp() throws {
+        for address in ["https://a.example/x", "http://a.example", "HTTPS://a.example:8443/?q=1#top"] {
+            XCTAssertTrue(ChatLink.isWebPage(try XCTUnwrap(URL(string: address))), address)
+        }
+        for address in ["file:///Applications/Notes.app", "smb://a.example/share", "x-apple.systempreferences:", "shortcuts://run",
+                        "tel:123", "mailto:a@b.example", "javascript:alert(1)", "https:///x", "https://a.example@b.example/", "readme.md", "#install"] {
+            XCTAssertFalse(ChatLink.isWebPage(try XCTUnwrap(URL(string: address))), address)
+            let shown = MessageBlock.inline("See [the page](\(address)).")
+            XCTAssertEqual(String(shown.characters), "See the page.")
+            XCTAssertTrue(shown.runs.allSatisfy { $0.link == nil }, address)
+        }
     }
 
     func testTheLinkedTextIsOnlyForShowing() throws {

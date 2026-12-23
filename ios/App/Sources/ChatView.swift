@@ -5,12 +5,15 @@ import JarvisKit
 /// One conversation: what needs an answer on top, the messages, a live line while
 /// Anton works and the composer pinned at the bottom.
 struct ChatView: View {
+    @Environment(AppModel.self) private var model
     @EnvironmentObject private var desk: Workspace
     @Environment(\.words) private var words
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let chat: ChatID
     @State private var atBottom = true
     @State private var showingGoal = false
+    @State private var archiving: String?
+    private var archive: Archiving { Archiving(model: desk, question: $archiving) }
 
     private var snapshot: JarvisState? { desk.state.current }
 
@@ -33,6 +36,7 @@ struct ChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .solidBar()
         .toolbar { header }
+        .modifier(ArchiveQuestion(model: desk, question: $archiving))
         .sheet(isPresented: $showingGoal) {
             NavigationStack {
                 ProjectPanel(model: desk)
@@ -62,8 +66,10 @@ struct ChatView: View {
         if let id = chat.teamID {
             ToolbarItem(placement: .topBarTrailing) {
                 if snapshot?.team(id)?.isThread == true {
-                    Button(words("Archive"), systemImage: "archivebox") { Task { await desk.archiveThread(id) } }
-                        .disabled(!desk.online || desk.working)
+                    Button(words("Archive"), systemImage: "archivebox") {
+                        archive(id, asking: model.unsentVoice.contains { $0.chat == .team(id) })
+                    }
+                    .disabled(!desk.online || desk.working)
                 } else {
                     Button(words("Goals"), systemImage: "checklist") { showingGoal = true }
                 }

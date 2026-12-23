@@ -28,6 +28,11 @@ public struct ChatLink: Hashable, Sendable {
         URL(string: "\(Self.scheme)://open#" + [team, message].compactMap { $0 }.joined(separator: "/"))!
     }
 
+    /// An answer can hold any address behind a harmless title. Only web pages may leave the app.
+    public static func isWebPage(_ url: URL) -> Bool {
+        ["http", "https"].contains(url.scheme?.lowercased()) && url.host()?.isEmpty == false && url.user() == nil
+    }
+
     private static func plain(_ part: String) -> Bool {
         !part.isEmpty && part.allSatisfy { $0 == "-" || ($0.isASCII && ($0.isLetter || $0.isNumber)) }
     }
@@ -36,15 +41,19 @@ public struct ChatLink: Hashable, Sendable {
 extension MessageBlock {
     /// Bold text, code and links inside a line. A link to a conversation gets an
     /// address that the app opens itself, and is bold so that colour is not its only sign.
+    /// Every other address than a web page is shown as plain text.
     public static func inline(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         guard var shown = try? AttributedString(markdown: text, options: options) else { return AttributedString(text) }
-        var links = [(range: Range<AttributedString.Index>, link: ChatLink)]()
+        var links = [(range: Range<AttributedString.Index>, link: ChatLink?)]()
         for run in shown.runs {
-            if let url = run.link, let link = ChatLink(url) { links.append((range: run.range, link: link)) }
+            guard let url = run.link else { continue }
+            let link = ChatLink(url)
+            if link != nil || !ChatLink.isWebPage(url) { links.append((range: run.range, link: link)) }
         }
         for (range, link) in links {
-            shown[range].link = link.url
+            shown[range].link = link?.url
+            guard link != nil else { continue }
             shown[range].inlinePresentationIntent = (shown[range].inlinePresentationIntent ?? []).union(.stronglyEmphasized)
         }
         return shown

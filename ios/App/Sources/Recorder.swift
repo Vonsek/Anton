@@ -14,6 +14,9 @@ final class Recorder {
         let seconds: Double
     }
 
+    /// The computer takes 25 MB, which is about 13 minutes.
+    static let longest: TimeInterval = 600
+
     private var recorder: AVAudioRecorder?
     private var startedAt = Date()
     private let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis-rec.wav")
@@ -34,7 +37,7 @@ final class Recorder {
         ]
         let r = try AVAudioRecorder(url: fileURL, settings: settings)
         r.isMeteringEnabled = true
-        guard r.record() else { throw RecorderError.failed }
+        guard r.record(forDuration: Self.longest) else { throw RecorderError.failed }
         recorder = r
         startedAt = Date()
     }

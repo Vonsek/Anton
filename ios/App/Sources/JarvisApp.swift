@@ -73,9 +73,9 @@ struct RootView: View {
             model.show(words(problem), error: true)
             desk.alert = nil
         }
-        .onChange(of: desk.paired) { _, paired in
-            // The host can refuse the key at any time, not only from Settings.
-            if !paired { model.disconnected() }
+        // Another computer can take the place of the first one without a disconnect between them.
+        .onChange(of: desk.service?.api.pairing.baseURL, initial: true) { _, computer in
+            model.connected(to: computer)
         }
     }
 }

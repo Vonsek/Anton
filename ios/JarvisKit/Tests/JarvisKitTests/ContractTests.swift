@@ -135,7 +135,7 @@ final class ContractTests: XCTestCase {
             "read": api.read(team: thread, through: "b10000000002"),
             "decide": api.decide(permission: "6f70819203a4", allow: false),
             "retry": api.retry(member: "5e6f708192a3", at: 1_766_400_150_000),
-            "interrupt": api.interrupt(member: "e10000000001"),
+            "stop-work": api.stopWork(team: "4d5e6f708192"),
             "start": api.start(team: "4d5e6f708192"),
             "new-thread": api.newThread(requestID: id),
             "new-thread in a project": api.newThread(project: "C:/Work/harbor", requestID: id),

@@ -51,10 +51,10 @@ final class PhoneFlowTests: XCTestCase {
         request.tap()
         let allow = app.buttons["Allow"]
         XCTAssertTrue(allow.waitForExistence(timeout: 15))
-        allow.tap()
+        press(allow)
         XCTAssertTrue(any("--speed 3").waitForExistence(timeout: 15), "the next request is shown whole")
         shot("7-request")
-        app.buttons["Deny"].tap()
+        press(app.buttons["Deny"])
         XCTAssertTrue(allow.waitForNonExistence(timeout: 15))
         shot("8-answered")
 
@@ -78,6 +78,13 @@ final class PhoneFlowTests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(answer.waitForExistence(timeout: 15), "Back returns to the chat with the link")
         shot("11-back")
+    }
+
+    /// The buttons of a request wait for a moment, so that a tap never lands on the next one.
+    private func press(_ element: XCUIElement) {
+        let ready = expectation(for: NSPredicate(format: "isEnabled == true"), evaluatedWith: element)
+        wait(for: [ready], timeout: 10)
+        element.tap()
     }
 
     private func button(_ text: String) -> XCUIElement {

@@ -11,6 +11,8 @@ private actor ThreadHost: HostTransport {
     func refuse(_ statuses: [Int]) { refusals = statuses }
     private var dropThread = false
     private var older = false
+    private var busy = true
+    func finish() { busy = false }
     func loseNextThread() { dropThread = true }
     func loseNextMessage() { dropSay = true }
     func emulateOlderHost() { older = true }
@@ -32,7 +34,7 @@ private actor ThreadHost: HostTransport {
         case "/api/state":
             let flag = older ? "" : #","thread":false"#
             let rows = older ? "" : threads.map {
-                #",{"id":"\#($0)","name":"Ny tråd","launched":false,"thread":true,"project":"atlas","lead_busy":true,"activity":"Reads a file"}"#
+                #",{"id":"\#($0)","name":"Ny tråd","launched":false,"thread":true,"project":"atlas","lead_busy":\#(busy),"activity":"Reads a file"}"#
             }.joined()
             let folders = older ? "" : #""projects":[{"path":"sample/project","name":"project"}],"#
             return (200, Data(#"{\#(folders)"jarvis_team":"home","teams":[{"id":"home","jarvis":true\#(flag)},{"id":"p","name":"Atlas","launched":true\#(flag)}\#(rows)],"jarvis":[]}"#.utf8))
@@ -163,6 +165,21 @@ final class ThreadTests: XCTestCase {
         await model.refresh()
         XCTAssertEqual(model.chat, .jarvis)
         XCTAssertEqual(model.alert, "The thread is archived")
+    }
+
+    @MainActor
+    func testArchivingAsksOnlyWhenWorkOrADraftWouldBeLost() async {
+        let host = ThreadHost()
+        let model = Workspace(vault: MemoryVault(), transport: host)
+        await model.pair(link)
+        XCTAssertTrue(model.archivingLosesSomething("home-a"), "Anton is working in it")
+        await host.finish()
+        await model.refresh()
+        XCTAssertFalse(model.archivingLosesSomething("home-a"))
+        await model.open(.team("home-a"))
+        model.draft.text = "Not sent"
+        await model.open(.jarvis)
+        XCTAssertTrue(model.archivingLosesSomething("home-a"))
     }
 
     @MainActor
