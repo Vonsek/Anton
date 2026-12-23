@@ -29,6 +29,7 @@
   "teams[].live.updated_at",
   "teams[].live.steps",
   "teams[].live.steps_more",
+  "archived",
   "projects[].path",
   "projects[].name",
   "needs[].kind",
@@ -56,6 +57,7 @@
   "jarvis[].from",
   "jarvis[].to",
   "jarvis[].text",
+  "jarvis[].linked",
   "jarvis[].at",
   "jarvis_team",
   "supports_read_through",
@@ -84,6 +86,7 @@
   "messages[].from",
   "messages[].to",
   "messages[].text",
+  "messages[].linked",
   "messages[].at",
   "tasks[].n",
   "tasks[].title",
@@ -128,6 +131,7 @@
   "messages[].from",
   "messages[].to",
   "messages[].text",
+  "messages[].linked",
   "messages[].at"
  ],
  "search": [

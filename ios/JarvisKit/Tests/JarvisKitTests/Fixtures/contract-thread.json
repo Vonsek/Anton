@@ -66,6 +66,7 @@
    "id": "b10000000002",
    "to": "user",
    "text": "March matches the printed table. I am running the tests now.",
+   "linked": "March matches [the printed table](#anton-direct/a10000000001). I am running the tests now.",
    "at": 1766400060000,
    "from": "Anton"
   },

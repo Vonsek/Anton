@@ -53,6 +53,12 @@ final class ContractTests: XCTestCase {
         XCTAssertEqual(Words("en").live(tide, in: model.state.current), "Anton is running tests · 2 min")
         XCTAssertEqual(model.steps.map { Words("en").step($0) }, ["Reading march.csv", "Editing tides.ts", "Running tests"])
 
+        await model.open(.jarvis)
+        let named = try XCTUnwrap(model.lines.flatMap { MessageBlock.links(in: $0.shown) }.first)
+        await model.follow(named.link, from: nil)
+        XCTAssertEqual(model.chat, tide)
+        XCTAssertEqual(model.trail.map(\.chat), [.jarvis])
+
         await model.searchConversations("tide")
         XCTAssertEqual(model.searchHits.map(\.chat), [.jarvis, tide])
         let opened = await model.openSearchHit(try XCTUnwrap(model.searchHits.last))

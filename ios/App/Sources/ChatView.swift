@@ -100,6 +100,7 @@ struct ChatView: View {
                     }
                     ForEach(lines) { line in
                         Bubble(line: line, sender: words.sender(line, in: chat, state: snapshot))
+                            .opensChats(desk, from: atBottom ? nil : line.id)
                             .background {
                                 if let latestReply, latestReply == line.messageID {
                                     VisibleReply(chat: chat, message: latestReply)
@@ -127,6 +128,11 @@ struct ChatView: View {
                     .padding(8)
                     .accessibilityLabel(words("Latest message"))
                 }
+            }
+            .onAppear {
+                guard let line = desk.returnLine else { return }
+                atBottom = false
+                proxy.scrollTo(line, anchor: .center)
             }
             .onChange(of: lines.last?.id) { _, _ in
                 // Someone reading older messages stays put. At the bottom, follow new ones.
@@ -229,6 +235,7 @@ private struct VisibleReply: View {
 
 struct Bubble: View {
     @Environment(\.words) private var words
+    @Environment(\.openURL) private var openURL
     let line: ThreadLine
     let sender: String
 
@@ -253,7 +260,7 @@ struct Bubble: View {
                             .lineSpacing(1)
                             .textSelection(.enabled)
                     } else {
-                        ReplyText(text: content.caption)
+                        ReplyText(text: line.shown)
                     }
                 }
                 ForEach(content.filenames.indices, id: \.self) { index in
@@ -273,6 +280,13 @@ struct Bubble: View {
             if !line.isMine { Spacer(minLength: 0) }
         }
         .accessibilityElement(children: .combine)
+        // VoiceOver reads the bubble as one text, so its links are actions.
+        .accessibilityActions {
+            let links = line.shown == line.text ? [] : MessageBlock.links(in: line.shown)
+            ForEach(links.indices, id: \.self) { index in
+                Button { openURL(links[index].link.url) } label: { Text(verbatim: links[index].title) }
+            }
+        }
     }
 }
 
@@ -285,11 +299,11 @@ struct ReplyText: View {
             ForEach(Array(MessageBlock.parse(text).enumerated()), id: \.offset) { _, block in
                 switch block {
                 case .text(let text):
-                    Text(Self.render(text))
+                    Text(MessageBlock.inline(text))
                         .font(.custom("Manrope-Medium", size: 17, relativeTo: .body))
                         .lineSpacing(4)
                 case .heading(let title):
-                    Text(Self.render(title))
+                    Text(MessageBlock.inline(title))
                         .font(.custom("Manrope-Medium", size: 19, relativeTo: .title3)).bold()
                 case .code(let code):
                     ScrollView(.horizontal) {
@@ -303,11 +317,6 @@ struct ReplyText: View {
             }
         }
         .textSelection(.enabled)
-    }
-
-    static func render(_ text: String) -> AttributedString {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        return (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
     }
 }
 

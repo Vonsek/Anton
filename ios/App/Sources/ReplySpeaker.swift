@@ -28,7 +28,7 @@ final class ReplySpeaker {
         let before = last
         last = (chat, reply?.id)
         guard enabled, let before, before.chat == chat, let reply, reply.id != before.id else { return }
-        let utterance = AVSpeechUtterance(string: String(ReplyText.render(reply.text).characters))
+        let utterance = AVSpeechUtterance(string: String(MessageBlock.inline(reply.text).characters))
         let prefix = language.prefix(2)
         utterance.voice = AVSpeechSynthesisVoice.speechVoices().first { $0.language.hasPrefix(prefix) }
         voice.speak(utterance)

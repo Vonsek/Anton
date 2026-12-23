@@ -238,6 +238,8 @@ final class DesktopUseTests: XCTestCase {
         let typed = try await picture(MessageBody(text: "## Tide", mine: true), size: size)
         XCTAssertNotEqual(heading, plain)
         XCTAssertNotEqual(heading, typed, "the owner's own text stays as typed")
+        let link = try await picture(MessageBody(text: "[Tide](#anton-direct-1a2b3c)", mine: false), size: size)
+        XCTAssertNotEqual(link, plain, "a link to a conversation is visible")
     }
 
     @MainActor

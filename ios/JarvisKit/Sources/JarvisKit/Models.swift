@@ -35,6 +35,8 @@ public struct ChatLine: Decodable, Equatable, Hashable, Sendable {
     public var from: String
     public var to: String?
     public var text: String
+    /// The same text with its links to other chats. The host sends it only when there are any.
+    public var linked: String?
     /// Milliseconds since 1970 on the PC's clock.
     public var at: Int64
 
@@ -45,7 +47,7 @@ public struct ChatLine: Decodable, Equatable, Hashable, Sendable {
         self.at = at
     }
 
-    enum CodingKeys: String, CodingKey { case id, from, to, text, at }
+    enum CodingKeys: String, CodingKey { case id, from, to, text, linked, at }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -53,6 +55,7 @@ public struct ChatLine: Decodable, Equatable, Hashable, Sendable {
         from = c.value(.from, "")
         to = c.value(.to, nil as String?)
         text = c.value(.text, "")
+        linked = c.value(.linked, nil as String?)
         at = c.value(.at, 0)
     }
 
@@ -264,6 +267,8 @@ public struct HostProject: Decodable, Equatable, Identifiable, Sendable {
 /// `GET /api/state`: everything the chat list needs in one poll.
 public struct JarvisState: Decodable, Equatable, Sendable {
     public var teams: [TeamSummary]
+    /// IDs of archived threads, which are not in `teams`. Older hosts omit the list.
+    public var archived: [String]?
     /// Older hosts omit the list.
     public var projects: [HostProject]
     public var needs: [Need]
@@ -276,11 +281,12 @@ public struct JarvisState: Decodable, Equatable, Sendable {
     public var firstName: String?
     public var now: Int64
 
-    enum CodingKeys: String, CodingKey { case teams, projects, needs, feed, jarvis, jarvisTeam, firstName, now, supportsReadThrough, resources }
+    enum CodingKeys: String, CodingKey { case teams, archived, projects, needs, feed, jarvis, jarvisTeam, firstName, now, supportsReadThrough, resources }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         teams = c.value(.teams, [])
+        archived = c.value(.archived, nil as [String]?)
         projects = c.value(.projects, [])
         needs = c.value(.needs, [])
         feed = c.value(.feed, [])

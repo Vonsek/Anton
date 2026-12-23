@@ -107,6 +107,17 @@ extension Words {
     }
 }
 
+extension View {
+    /// Links to other conversations open in the app. Web links go to the browser as before.
+    func opensChats(_ model: Workspace, from line: String?) -> some View {
+        environment(\.openURL, OpenURLAction { url in
+            guard let link = ChatLink(url) else { return .systemAction }
+            Task { await model.follow(link, from: line) }
+            return .handled
+        })
+    }
+}
+
 /// A new thread works on its own or in a folder that the host already knows.
 struct NewThreadChoices: View {
     @Environment(\.words) private var words

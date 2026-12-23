@@ -66,7 +66,7 @@ final class Workspace: ObservableObject {
     }
     var host: String { service?.api.pairing.baseURL.host ?? "" }
     var chat: ChatID { state.openChat ?? .jarvis }
-    private struct EarlierPage {
+    fileprivate struct EarlierPage {
         let until: String
         let newer: [String]
         let rows: [ThreadLine]
@@ -287,8 +287,7 @@ final class Workspace: ObservableObject {
             requested[target] = nil
             guard chat == target else { return }
             closeSearch()
-            showLatest()
-            navigation = UUID()
+            leaveTrail()
             _ = reduce(.openChat(.jarvis))
         }
     }
@@ -462,7 +461,7 @@ final class Workspace: ObservableObject {
 
     private func forget() {
         closeSearch()
-        showLatest()
+        leaveTrail()
         generation = UUID()
         poll = nil
         service = nil
@@ -497,14 +496,134 @@ final class Workspace: ObservableObject {
 
     func open(_ choice: ChatID) async {
         guard service != nil else { return }
+        trail = []
+        await show(choice)
+    }
+
+    private func show(_ choice: ChatID, at origin: Origin? = nil) async {
         // Any opened thread or project ends the wait for a lost answer.
         if choice != .jarvis { threadRequest = nil }
         closeSearch()
         showLatest()
+        previous = origin?.page
+        landing = origin?.line
         navigation = UUID()
         poll = nil
         _ = reduce(.openChat(choice))
         await refresh()
+    }
+
+    /// Where a link was pressed: the chat, the page and the message, if the
+    /// reader was not at the end.
+    struct Origin {
+        let chat: ChatID
+        fileprivate let page: EarlierPage?
+        fileprivate let line: String?
+    }
+
+    /// The chats that links led through, newest last. Any other way to a chat ends it.
+    @Published private(set) var trail = [Origin]()
+    private var landing: String?
+
+    /// The message to scroll to after a step back, while it is still shown.
+    var returnLine: String? {
+        guard let landing, lines.contains(where: { $0.id == landing }) else { return nil }
+        return landing
+    }
+
+    /// Also ends a link that is still being opened.
+    func leaveTrail() {
+        trail = []
+        showLatest()
+        navigation = UUID()
+    }
+
+    func leadsBack(_ steps: Int, to target: ChatID) -> Bool {
+        steps > 0 && trail.count >= steps && trail[trail.count - steps].chat == target
+    }
+
+    func goBack(_ steps: Int = 1) async {
+        guard service != nil, steps > 0, trail.count >= steps else { return }
+        let origin = trail[trail.count - steps]
+        trail.removeLast(steps)
+        await show(origin.chat, at: origin)
+    }
+
+    private func destination(_ link: ChatLink) -> ChatID? {
+        if link.team == state.snapshot?.jarvisTeam { return .jarvis }
+        return state.snapshot?.team(link.team).map { ChatID.team($0.id) }
+    }
+
+    /// Opens the chat that a link in an answer names. `line` is the message to
+    /// return to, or nil when the reader is at the end.
+    func follow(_ link: ChatLink, from line: String?) async {
+        guard let service else { return }
+        let place = navigation, identity = generation
+        func unmoved() -> Bool { navigation == place && generation == identity && !Task.isCancelled }
+        if destination(link) == nil {
+            // A thread that was just started may not have reached this device yet.
+            while working && unmoved() { try? await Task.sleep(for: .milliseconds(100)) }
+            guard unmoved() else { return }
+            poll = nil
+            await refresh()
+            guard unmoved() else { return }
+        }
+        guard let target = destination(link) else {
+            alert = unreachable(link)
+            return
+        }
+        let origin = Origin(chat: chat, page: previous, line: line)
+        var page: MessagePage?
+        if let message = link.message, let team = state.teamID(for: target) {
+            // Without the message, the link still leads to its chat.
+            page = try? await messagePage(target, team: team, until: message, using: service, while: unmoved)
+            guard unmoved() else { return }
+        }
+        if target != chat { trail.append(origin) }
+        if let page { present(page) } else { await show(target) }
+    }
+
+    private func unreachable(_ link: ChatLink) -> String {
+        if state.failures > 0 { return refusal ?? "Offline" }
+        guard let archived = state.snapshot?.archived else { return "Unavailable" }
+        if archived.contains(link.team) { return "The thread is archived" }
+        return link.isThread ? "The conversation no longer exists" : "The project is no longer available."
+    }
+
+    private struct MessagePage {
+        let chat: ChatID
+        let until: String
+        let detail: TeamDetail?
+        let rows: [ThreadLine]
+    }
+
+    /// A chat up to one message, checked before the screen changes. Returns nil
+    /// when the owner has moved on.
+    private func messagePage(_ target: ChatID, team hostTeam: String, until message: String, using service: Service,
+                             while current: @MainActor () -> Bool) async throws -> MessagePage? {
+        var detail: TeamDetail?
+        if let id = target.teamID {
+            let loaded = try await service.decode(TeamDetail.self, service.api.team(id))
+            guard current() else { return nil }
+            guard loaded.id == id else { throw JarvisError.decoding }
+            detail = loaded
+        }
+        let page = try await service.decode(HistoryPage.self, service.api.history(team: hostTeam, until: message))
+        guard current(), state.teamID(for: target) == hostTeam else { return nil }
+        let lead = detail?.members.first(where: { $0.isLead && !$0.name.isEmpty })?.name ?? "lead"
+        let rows = try page.rows(for: target, hostTeam: hostTeam, until: message, lead: lead,
+                                 direct: state.snapshot?.team(hostTeam)?.isThread == true)
+        return MessagePage(chat: target, until: message, detail: detail, rows: rows)
+    }
+
+    private func present(_ page: MessagePage) {
+        showLatest()
+        poll = nil
+        navigation = UUID()
+        previous = EarlierPage(until: page.until, newer: [], rows: page.rows)
+        _ = reduce(.openChat(page.chat))
+        if let detail = page.detail { _ = reduce(.detailLoaded(detail, at: now)) }
+        closeSearch()
     }
 
     @Published private(set) var searchHits = [ConversationMatch]()
@@ -554,38 +673,24 @@ final class Workspace: ObservableObject {
     func openSearchHit(_ hit: ConversationMatch) async -> Bool {
         guard let service, let request = searchRequest, !searching, !working, online,
               searchHits.contains(hit), hit.hostTeam == state.teamID(for: hit.chat) else { return false }
-        let hostTeam = hit.hostTeam
         searching = true
         searchIssue = nil
         defer { if searchRequest == request { searching = false } }
         do {
-            var detail: TeamDetail?
             if let id = hit.chat.teamID {
                 guard let project = state.snapshot?.team(id), !project.isJarvis, id != state.snapshot?.jarvisTeam else {
                     searchIssue = "The project is no longer available."
                     return false
                 }
-                let loaded = try await service.decode(TeamDetail.self, service.api.team(id))
-                guard searchRequest == request, !Task.isCancelled else { return false }
-                guard loaded.id == id else { throw JarvisError.decoding }
-                detail = loaded
             }
-            let page = try await service.decode(HistoryPage.self, service.api.history(team: hostTeam, until: hit.boundary))
-            guard searchRequest == request, !Task.isCancelled, !working,
-                  state.teamID(for: hit.chat) == hostTeam else { return false }
-            let lead = detail?.members.first(where: { $0.isLead && !$0.name.isEmpty })?.name ?? "lead"
-            let records = try page.rows(for: hit.chat, hostTeam: hostTeam, until: hit.boundary, lead: lead,
-                                        direct: state.snapshot?.team(hostTeam)?.isThread == true)
+            guard let page = try await messagePage(hit.chat, team: hit.hostTeam, until: hit.boundary, using: service,
+                                                   while: { searchRequest == request && !Task.isCancelled }),
+                  !working else { return false }
 
             // Open only after validating the exact hit. Showing the live chat
             // first could acknowledge unread replies newer than this result.
-            poll = nil
-            paging = nil
-            navigation = UUID()
-            previous = EarlierPage(until: hit.boundary, newer: [], rows: records)
-            _ = reduce(.openChat(hit.chat))
-            if let detail { _ = reduce(.detailLoaded(detail, at: now)) }
-            closeSearch()
+            trail = []
+            present(page)
             return true
         } catch {
             guard searchRequest == request, !Task.isCancelled else { return false }
@@ -597,6 +702,7 @@ final class Workspace: ObservableObject {
     func showLatest() {
         paging = nil
         previous = nil
+        landing = nil
     }
 
     func earlier() async {
@@ -623,6 +729,7 @@ final class Workspace: ObservableObject {
             guard paging == request, !Task.isCancelled, target == chat, team == state.teamID(for: chat) else { return }
             let lead = state.detail?.members.first(where: { $0.isLead && !$0.name.isEmpty })?.name ?? "lead"
             let messages = try result.rows(for: target, hostTeam: team, until: boundary, lead: lead, direct: inThread)
+            landing = nil
             previous = EarlierPage(until: boundary, newer: newer, rows: messages)
         } catch {
             guard paging == request, !Task.isCancelled else { return }

@@ -14,9 +14,9 @@ struct MessageBody: View {
             } else {
                 ForEach(Array(MessageBlock.parse(text).enumerated()), id: \.offset) { index, block in
                     switch block {
-                    case .text(let text): Text(Self.inline(text))
+                    case .text(let text): Text(MessageBlock.inline(text))
                     case .heading(let title):
-                        Text(Self.inline(title)).font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                        Text(MessageBlock.inline(title)).font(.system(size: 19, weight: .semibold)).accessibilityAddTraits(.isHeader)
                             .padding(.top, index == 0 ? 0 : 9)
                     case .code(let code): CodeBlock(code: code)
                     }
@@ -24,11 +24,6 @@ struct MessageBody: View {
             }
         }
         .font(.system(size: 16)).lineSpacing(5).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-    }
-
-    static func inline(_ text: String) -> AttributedString {
-        (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(text)
     }
 
     static func copy(_ text: String) -> Bool {

@@ -153,7 +153,7 @@ struct Conversation: View {
         .padding(.horizontal, 34).padding(.bottom, 26).frame(maxWidth: 794)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .overlay { FileCatcher(model: model, over: $dropping).allowsHitTesting(false).accessibilityHidden(true) }
-        .onChange(of: model.chat) { _, _ in follow = true; typing = true }
+        .onChange(of: model.chat) { _, _ in follow = model.returnLine == nil; typing = true }
         .fileImporter(isPresented: $files, allowedContentTypes: [.data]) { result in
             guard let destination = fileDestination else { return }
             fileDestination = nil
@@ -183,6 +183,7 @@ struct Conversation: View {
                     }
                     ForEach(lines) { line in
                         message(line)
+                            .opensChats(model, from: follow ? nil : line.id)
                             .background {
                                 if let latestReply, latestReply == line.messageID {
                                     VisibleReply(model: model, chat: model.chat, message: latestReply)
@@ -201,7 +202,14 @@ struct Conversation: View {
                     }.buttonStyle(.plain).accessibilityLabel(words("Latest message"))
                 }
             }
-            .onAppear { reader.scrollTo("end", anchor: .bottom) }
+            .onAppear {
+                if let line = model.returnLine {
+                    follow = false
+                    reader.scrollTo(line, anchor: .center)
+                } else {
+                    reader.scrollTo("end", anchor: .bottom)
+                }
+            }
             .onChange(of: lines.last?.id) { _, _ in
                 guard follow || lines.last?.isMine == true else { return }
                 withAnimation(reduced ? nil : .smooth(duration: 0.28)) { reader.scrollTo("end", anchor: .bottom) }
@@ -226,7 +234,7 @@ struct Conversation: View {
                 }
                 VStack(alignment: .leading, spacing: 7) {
                     if !content.caption.isEmpty {
-                        MessageBody(text: content.caption, mine: line.isMine)
+                        MessageBody(text: line.isMine ? content.caption : line.shown, mine: line.isMine)
                     }
                     ForEach(content.filenames.indices, id: \.self) { index in
                         HStack(spacing: 6) {

@@ -20,7 +20,7 @@ public struct HistoryPage: Decodable, Sendable {
             }
             return ThreadLine(id: id, sender: Present.senderName(message.from, chat: chat),
                               text: message.text, at: message.at, isMine: message.isFromOwner,
-                              isPending: false, messageID: id)
+                              isPending: false, messageID: id, linked: message.isFromOwner ? nil : message.linked)
         }
     }
 }

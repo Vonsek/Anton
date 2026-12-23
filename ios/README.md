@@ -50,7 +50,7 @@ Checked against Sideloadly 0.80.0 and its website on 22 December 2026. The site 
 1. On Windows, open **Settings → Connections** and enable remote access. Follow the steps for Tailscale.
 2. In the app, scan the QR code or paste the private link. The key stays in the iPhone Keychain and is only sent to your computer.
 
-The app shows the main chat, threads grouped by project folder, and projects. It handles approvals, attachments, dictation, search, earlier messages and project goals. The app follows the phone's language, and you can choose any of the 21 languages in **Settings**.
+The app shows the main chat, threads grouped by project folder, and projects. Tap the name of a thread in an answer to open it, and go back to return to the answer. It handles approvals, attachments, dictation, search, earlier messages and project goals. The app follows the phone's language, and you can choose any of the 21 languages in **Settings**.
 
 Notifications come from a background check that iOS schedules. They never show the request itself, so they offer **Deny** but not **Allow**. They can be late, and they stop while Tailscale is off or the app is force quit.
 

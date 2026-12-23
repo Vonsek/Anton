@@ -68,22 +68,33 @@ struct ChatListView: View {
         .onChange(of: phase, initial: true) { _, value in
             if value == .active { loadShared(open: true) }
         }
-        .onChange(of: path) { _, now in
+        .onChange(of: path) { before, now in
             let target = now.last ?? .jarvis
-            if now.isEmpty { desk.showLatest() }
+            if now.isEmpty { desk.leaveTrail() }
+            let steps = before.count - now.count
+            if desk.leadsBack(steps, to: target) {
+                Task { await desk.goBack(steps) }
+                return
+            }
             guard target != desk.chat else { return }
             Task { await desk.open(target) }
         }
         .onChange(of: desk.chat) { _, chat in
             // The model leaves a conversation that was archived or removed.
             guard let shown = path.last, shown != chat else { return }
-            path = chat == .jarvis ? [] : [chat]
+            // A link opens on top of the chat it was pressed in.
+            if desk.trail.last?.chat == shown {
+                path.append(chat)
+            } else {
+                path = chat == .jarvis ? [] : [chat]
+            }
         }
         .onChange(of: ShortcutNavigation.shared.route.pending, initial: true) { _, requested in
             guard requested else { return }
             var destination = path
             if ShortcutNavigation.shared.route.consume(into: &destination) {
                 showSettings = false
+                desk.leaveTrail()
                 path = destination
             }
         }

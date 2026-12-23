@@ -277,6 +277,19 @@ struct Desktop: View {
 
     private var header: some View {
         HStack(spacing: 10) {
+            if let origin = model.trail.last {
+                let name = words.title(origin.chat, in: model.state.snapshot)
+                Button { Task { await model.goBack() } } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.backward")
+                        Text(verbatim: name).lineLimit(1).truncationMode(.tail)
+                    }
+                    .foregroundStyle(palette.copper).padding(.vertical, 5).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).keyboardShortcut("[", modifiers: .command)
+                .help(words("Back") + " (⌘[)").accessibilityLabel(words("Back") + ", " + name)
+                Divider().frame(height: 16)
+            }
             Text(verbatim: words.title(model.chat, in: model.state.snapshot)).font(.headline).lineLimit(1)
             Spacer()
             HStack(spacing: 6) {

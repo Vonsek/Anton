@@ -43,6 +43,11 @@ final class ContractTests: XCTestCase {
         XCTAssertEqual(state.resources?.availability, .ready)
         XCTAssertEqual(state.jarvis.map(\.id), ["a10000000001", "a10000000002", "a10000000003"])
 
+        let links = Present.lines(for: .jarvis, state: state, detail: nil).flatMap { MessageBlock.links(in: $0.shown) }
+        XCTAssertEqual(links.map(\.title), ["the tide tables"])
+        XCTAssertNotNil(state.team(try XCTUnwrap(links.first?.link.team)))
+        XCTAssertEqual(state.archived?.count, 1)
+
         XCTAssertEqual(app.threadGroups.map(\.project), [nil, "harbor"])
         XCTAssertEqual(app.threadGroups[0].rows.map(\.name), ["Plan the ferry trip"])
         XCTAssertEqual(app.threadGroups[1].rows.map(\.name), [untitledThread, "Compare the tide tables"])
@@ -77,6 +82,7 @@ final class ContractTests: XCTestCase {
         XCTAssertNil(thread.goal?.percent)
         let lines = Present.lines(for: .team(thread.id), state: state, detail: thread)
         XCTAssertEqual(lines.map(\.sender), [briefSender, "Anton", "Du"])
+        XCTAssertEqual(MessageBlock.links(in: lines[1].shown).map(\.link.message), ["a10000000001"])
 
         let project = try decode(TeamDetail.self, "project")
         XCTAssertEqual(project.perms, state.needs.compactMap(\.permission))

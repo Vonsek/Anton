@@ -36,6 +36,10 @@ public struct ThreadLine: Identifiable, Equatable, Sendable {
     /// Sent from this phone but not yet seen in the PC's answer.
     public var isPending: Bool
     public var messageID: String? = nil
+    var linked: String? = nil
+
+    /// What the chat shows. `text` is for speech, copies, quotes and edits.
+    public var shown: String { linked ?? text }
 }
 
 extension TeamSummary {
@@ -137,7 +141,7 @@ public enum Present {
             let n = seen[base, default: 0]
             seen[base] = n + 1
             return ThreadLine(id: m.id ?? "\(base)-\(n)", sender: senderName(m.from, chat: chat), text: m.text, at: m.at,
-                              isMine: m.isFromOwner, isPending: false, messageID: m.id)
+                              isMine: m.isFromOwner, isPending: false, messageID: m.id, linked: m.isFromOwner ? nil : m.linked)
         }
         for p in pending {
             out.append(ThreadLine(id: "pending-\(p.localID)", sender: "Du", text: p.text, at: p.sentAt, isMine: true, isPending: true))
