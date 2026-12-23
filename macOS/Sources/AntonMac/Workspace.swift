@@ -98,7 +98,9 @@ final class Workspace: ObservableObject {
             let old = draft
             guard paired, old != newValue else { return }
             // The same words written again are a new message, not a retry. The host would drop them.
-            if old.text != newValue.text, old.editing == nil, newValue.editing == nil { forgetDelivery(in: chat) }
+            // An untouched draft keeps its ID, and so does one whose file is chosen again after a restart.
+            let changed = old.text != newValue.text || old.file != nil && old.file != newValue.file
+            if changed, old.editing == nil, newValue.editing == nil { forgetDelivery(in: chat) }
             drafts[chat] = DraftRevision(contents: newValue)
         }
     }
@@ -314,15 +316,23 @@ final class Workspace: ObservableObject {
         }
     }
 
+    /// An archived thread cannot be opened here. What was said for it waits in the main
+    /// chat, where the owner can send it or remove it.
+    func place(for chat: ChatID) -> ChatID {
+        guard let id = chat.teamID, state.snapshot?.archived?.contains(id) == true else { return chat }
+        return .jarvis
+    }
+
     /// Spoken text uses the composer's delivery path, so a lost answer can be
     /// retried without a duplicate. An unfinished draft is never sent unseen.
-    func dictate(_ text: String, into target: ChatID) async {
+    func dictate(_ text: String, into spokenTo: ChatID) async {
         guard paired else { return }
+        let target = place(for: spokenTo)
         let existing = drafts[target]?.contents ?? Draft()
         var next = existing
         next.text = [existing.text, text].filter { !$0.isEmpty }.joined(separator: " ")
         drafts[target] = DraftRevision(contents: next)
-        guard existing == Draft(), chat == target, canSend else { return }
+        guard existing == Draft(), chat == target, target == spokenTo, canSend else { return }
         await send()
     }
 
@@ -424,14 +434,36 @@ final class Workspace: ObservableObject {
         guard !paired, !working else { return }
         do {
             guard let saved = try vault.read() else { return }
-            var kept = [ChatID: DraftRevision]()
-            for (team, text) in vault.draftTexts {
-                kept[team.isEmpty ? .jarvis : .team(team)] = DraftRevision(contents: Draft(text: text))
-            }
-            drafts = kept
+            restoreDrafts()
             service = Service(api: API(pairing: saved), transport: transport)
             await open(.jarvis)
         } catch { alert = "Unable to open the Keychain." }
+    }
+
+    private func restoreDrafts() {
+        var kept = [ChatID: DraftRevision]()
+        for (team, text) in vault.draftTexts {
+            kept[team.isEmpty ? .jarvis : .team(team)] = DraftRevision(contents: Draft(text: text))
+        }
+        drafts = kept
+    }
+
+    /// The saved record is signed with the key. Sign it again with the new one, so that a
+    /// message that may already have arrived is not sent twice after a restart.
+    private func record(for link: Pairing) -> Data? {
+        guard let old = service?.api.pairing, old.baseURL == link.baseURL else { return nil }
+        let saved = vault.recoveryData
+        var record: Data?
+        for chat in Set(unconfirmed.keys).union(drafts.keys) {
+            let delivery = unconfirmed[chat], text = delivery.map(\.signed) ?? drafts[chat]?.contents.message
+            // After a restart only the old record knows the ID.
+            let known = try? DeliveryRecovery(saved: saved, pairing: old, chat: chat, text: text, inMemoryID: nil)
+            guard let id = delivery?.id ?? known.flatMap({ $0.retry ? $0.id : nil }) else { continue }
+            let renewed = try? DeliveryRecovery(saved: record, pairing: link, chat: chat, text: text,
+                                                inMemoryID: id, operation: delivery?.operation ?? .message)
+            record = renewed?.pending ?? record
+        }
+        return record
     }
 
     func pair(_ text: String) async {
@@ -448,22 +480,14 @@ final class Workspace: ObservableObject {
         do {
             let snapshot = try await candidate.snapshot()
             guard identity == generation, !Task.isCancelled else { return }
+            // The Keychain could not be read, but the drafts of this computer are still there.
+            let unread = !paired && vault.savedAddress == link.baseURL
             do { try vault.save(link) }
             catch {
                 alert = "Unable to open the Keychain."
                 return
             }
-            // The record is signed with the key. Sign what may already have arrived again,
-            // so that a restart does not send it twice.
-            var record: Data?
-            if service?.api.pairing.baseURL == link.baseURL {
-                for (chat, delivery) in unconfirmed {
-                    let renewed = try? DeliveryRecovery(saved: record, pairing: link, chat: chat, text: delivery.signed,
-                                                        inMemoryID: delivery.id, operation: delivery.operation)
-                    record = renewed?.pending ?? record
-                }
-            }
-            vault.saveRecovery(record)
+            vault.saveRecovery(record(for: link))
             if service?.api.pairing.baseURL == link.baseURL {
                 // A new key for the same computer. Keep the drafts and the open chat.
                 generation = UUID()
@@ -472,6 +496,7 @@ final class Workspace: ObservableObject {
                 service = candidate
             } else {
                 if paired { forget() }
+                if unread { restoreDrafts() }
                 service = candidate
                 _ = reduce(.openChat(.jarvis))
             }
@@ -910,21 +935,8 @@ final class Workspace: ObservableObject {
     }
 
     func send() async {
-        guard canSend, let submitted = drafts[chat] else { return }
-        await send(submitted, to: chat)
-    }
-
-    /// The owner's messages in the open chat that already have a reply after them.
-    private var repliedTo: Set<String> {
-        let shown = lines
-        guard let reply = shown.lastIndex(where: { !$0.isMine }) else { return [] }
-        return Set(shown[..<reply].filter(\.isMine).compactMap(\.messageID))
-    }
-
-    private func send(_ submitted: DraftRevision, to target: ChatID) async {
-        guard let service else { return }
-        let contents = submitted.contents, identity = generation
-        let settled = chat == target ? repliedTo : []
+        guard canSend, let service, let submitted = drafts[chat] else { return }
+        let target = chat, contents = submitted.contents, identity = generation
         let pending = UUID().uuidString
         working = true
         poll = nil
@@ -970,12 +982,6 @@ final class Workspace: ObservableObject {
                     _ = reduce(.sendAcknowledged(target, localID: pending, messageID: reply.messageID, at: now))
                 }
                 unconfirmed[target] = nil
-                // The owner had already seen this message and its reply. Sending the
-                // same words then is a new message, which the host took for a retry.
-                if recovery.retry, let id = reply.messageID, settled.contains(id) {
-                    await send(submitted, to: target)
-                    return
-                }
             }
             guard identity == generation else { return }
             if chat == target { showLatest() }

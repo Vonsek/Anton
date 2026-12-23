@@ -32,7 +32,7 @@ struct Composer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             if !model.isTranscribing {
-                ForEach(model.unsentVoice.filter { $0.chat == chat }) { unsent($0) }
+                ForEach(model.unsentVoice.filter { desk.place(for: $0.chat) == chat }) { unsent($0) }
             }
             if let file = draft.file {
                 chip(file.lastPathComponent, icon: "paperclip", action: words("Remove attachment")) { desk.draft.file = nil }
@@ -126,7 +126,8 @@ struct Composer: View {
     private func unsent(_ voice: UnsentVoice) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "waveform").foregroundStyle(ChatPalette.action).accessibilityHidden(true)
-            Text(words("Voice")).font(.footnote).lineLimit(1)
+            Text(words("Voice") + (voice.chat == chat ? "" : " · " + words("The thread is archived")))
+                .font(.footnote).lineLimit(2)
             Spacer(minLength: 0)
             Button(words("Try again")) { Task { await model.transcribe(voice) } }
                 .font(.footnote).buttonStyle(.bordered)

@@ -48,12 +48,15 @@ protocol LinkVault {
     /// Unsent text by project or thread ID, with an empty ID for the main chat.
     var draftTexts: [String: String] { get }
     func saveDrafts(_ texts: [String: String])
+    /// The computer that the drafts belong to, also when its key cannot be read.
+    var savedAddress: URL? { get }
 }
 
 /// The Mac keeps drafts in memory only.
 extension LinkVault {
     var draftTexts: [String: String] { [:] }
     func saveDrafts(_ texts: [String: String]) {}
+    var savedAddress: URL? { nil }
 }
 
 /// Store the host and key together, so editing preferences cannot redirect a saved key.

@@ -65,10 +65,6 @@ final class AppModel {
         attention.see(snapshot)
         let reply = desk.latestReplyID.flatMap { id in desk.lines.last { $0.messageID == id } }
         speaker.observe(reply, in: desk.chat, language: words.choice.id)
-        // Nobody can send a recording for a thread that is gone.
-        for voice in unsentVoice where voice.chat.teamID.map({ snapshot.archived?.contains($0) == true }) == true {
-            discard(voice)
-        }
     }
 
     /// iOS decides when this runs. It reads the state once and never sends anything.
@@ -183,6 +179,11 @@ final class AppModel {
     func discard(_ voice: UnsentVoice) {
         shelf.remove(voice)
         unsentVoice.removeAll { $0.id == voice.id }
+    }
+
+    /// The owner has archived the thread here and agreed to lose what was not sent.
+    func discardVoice(in thread: String) {
+        for voice in unsentVoice where voice.chat == .team(thread) { discard(voice) }
     }
 
     func transcribe(_ voice: UnsentVoice) async {

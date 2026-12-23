@@ -36,7 +36,7 @@ struct ChatView: View {
         .navigationBarTitleDisplayMode(.inline)
         .solidBar()
         .toolbar { header }
-        .modifier(ArchiveQuestion(model: desk, question: $archiving))
+        .modifier(ArchiveQuestion(model: desk, question: $archiving, archived: model.discardVoice))
         .sheet(isPresented: $showingGoal) {
             NavigationStack {
                 ProjectPanel(model: desk)

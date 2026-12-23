@@ -9,12 +9,12 @@ enum PairingStore {
     private static let account = "desktop-key"
     private static let addressKey = "pairing.baseURL"
 
+    static var address: URL? { UserDefaults.standard.string(forKey: addressKey).flatMap { URL(string: $0) } }
+
     /// Only a missing key means that the phone is not paired. After any other failure
     /// a new pairing would replace the saved drafts.
     static func load() throws -> Pairing? {
-        guard let address = UserDefaults.standard.string(forKey: addressKey),
-              let url = URL(string: address),
-              let key = try readKey()
+        guard let url = address, let key = try readKey()
         else { return nil }
         return Pairing(baseURL: url, key: key)
     }
@@ -79,6 +79,7 @@ struct PhoneVault: LinkVault {
     func saveDrafts(_ texts: [String: String]) {
         UserDefaults.standard.set(texts.isEmpty ? nil : texts, forKey: Self.draftKey)
     }
+    var savedAddress: URL? { PairingStore.address }
     func read() throws -> Pairing? { try PairingStore.load() }
     func save(_ link: Pairing) throws { try PairingStore.save(link) }
     func clear() throws { PairingStore.clear() }

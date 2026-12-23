@@ -64,7 +64,7 @@ struct ChatListView: View {
                 // A new link for the same computer keeps the drafts.
                 .background { Color.clear.sheet(isPresented: $connecting) { PairingView() } }
         }
-        .modifier(ArchiveQuestion(model: desk, question: $archiving))
+        .modifier(ArchiveQuestion(model: desk, question: $archiving, archived: model.discardVoice))
         .sheet(item: $shared, onDismiss: { loadShared(open: false) }) { draft in
             SharedDraftView(draft: draft)
         }

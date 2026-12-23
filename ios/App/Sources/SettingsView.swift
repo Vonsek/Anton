@@ -88,7 +88,7 @@ struct SettingsView: View {
                 }
                 Button(words("Cancel"), role: .cancel) {}
             } message: {
-                Text(words("This removes the saved link and drafts on this iPhone. Your messages stay on Windows."))
+                Text(words("This removes the saved link, drafts and recordings on this iPhone. Your messages stay on Windows."))
             }
         }
     }

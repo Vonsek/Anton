@@ -134,6 +134,8 @@ struct Archiving {
 struct ArchiveQuestion: ViewModifier {
     let model: Workspace
     @Binding var question: String?
+    /// Runs once the thread is gone, after the owner has agreed to lose what was not sent.
+    var archived: @MainActor (String) -> Void = { _ in }
     @Environment(\.words) private var words
 
     func body(content: Content) -> some View {
@@ -142,7 +144,12 @@ struct ArchiveQuestion: ViewModifier {
             isPresented: Binding(get: { question != nil }, set: { if !$0 { question = nil } }),
             titleVisibility: .visible, presenting: question
         ) { id in
-            Button(words("Archive"), role: .destructive) { Task { await model.archiveThread(id) } }
+            Button(words("Archive"), role: .destructive) {
+                Task {
+                    await model.archiveThread(id)
+                    if let snapshot = model.state.snapshot, snapshot.team(id) == nil { archived(id) }
+                }
+            }
             Button(words("Cancel"), role: .cancel) {}
         } message: { _ in
             Text(words("Work in progress stops, and what you have not sent is removed."))
