@@ -1,14 +1,14 @@
-# Anton
+# Anton 0.3.0
 
-A personal AI assistant with one conversation across your devices. Give Anton a goal, let him coordinate project teams and check which milestones have actually been tested.
+Give Anton a goal, follow the work of each project team and review the evidence for each milestone. You can pick up the same conversation on another device.
 
-**Windows is the home base.** It runs the agents and holds your conversations, project boards, memory and provider settings. The Mac app and the iPhone web interface connect to that same instance over your private network. Keep the Windows computer awake and connected while using another device.
+**Windows is the home base.** It runs the agents and holds your conversations, project boards, memory and provider settings. The web interface and native Apple companions connect to that same instance over your private network. Keep the Windows computer awake and connected while using another device.
 
 | Device | How to use Anton |
 | --- | --- |
 | Windows x64 | Run the desktop app. Set up your providers and connect your other devices here. |
-| Mac | The native macOS companion is in development. You can already use the private web interface in Safari. |
-| iPhone | Open the private link in Safari. Use **Share → Add to Home Screen** for quick access. |
+| Mac | Open the private link in Safari or build the [native macOS 14+ companion](macOS/Package.swift) from source. |
+| iPhone | In Safari, use **Share → Add to Home Screen** for quick access. The [iPhone guide](ios/README.md) also covers pairing the native iOS 17+ app built from source. |
 
 [Downloads](https://github.com/Vonsek/Anton/releases) · [Feature guide](docs/feature-map.md) · [Contributing](CONTRIBUTING.md)
 
@@ -25,13 +25,21 @@ Try a first goal in the chat.
 
 > Plan a simple website for a book club. Give me three milestones and a way to verify each one. Show me the plan before you write code.
 
+## Work with Anton
+
+- Press **Ctrl+K** on Windows to search chats, tasks, project files and saved memories. Open the [memory map](docs/memory-map.md) to trace a note back to its source.
+- Press **Ctrl+Alt+P** to select a screen region and preview it before sharing. For hands-free input, set up [local dictation](docs/voice.md).
+- Queue [overnight jobs](docs/overnight.md). Anton runs them one at a time. Review each thread's changes before deciding what to merge.
+
 ## Continue on another device
 
 1. Sign in to your private Tailscale network on the Windows computer and your other device.
 2. On Windows, open **Settings → Connections** and enable remote access. Follow the in-app steps to set up the private HTTPS address.
 3. Use your own pairing link on the other device. Treat the link and QR code like a password. Never post them in an issue, a screenshot or a public chat.
 
-All connected screens talk to the same assistant. Account credentials stay on Windows. The assistant sees what you share with it through Anton. Pairing alone does not grant access to the rest of a phone or Mac.
+All connected screens talk to the same assistant. Provider credentials stay on Windows. Pairing alone does not grant access to the rest of a phone or Mac.
+
+To run the Mac companion from a checkout, open `macOS/Package.swift` in Xcode on macOS 14 or later and run the `AntonMac` scheme. Keep the [shared Apple client library](ios/JarvisKit/Package.swift) in its original location in the checkout.
 
 <p>
   <img src="docs/images/start.png" width="30%" alt="A welcome screen with a glowing black hole and three sample projects">
@@ -46,7 +54,7 @@ All connected screens talk to the same assistant. Account credentials stay on Wi
 - Your profile is normally stored in `data` beside the Windows programs. Back it up before updating. Share the original release zip or a repository link. Never redistribute a used installation folder.
 - Keep conversations, logs, pairing links, database files and configuration out of Git. Avoid screenshots of live projects when reporting a problem.
 - Agents and project commands run with the permissions of your user account. Work only with trusted projects. A copy of a project provides no operating system isolation.
-- Remote access, automatic updates, scheduled self-development and folder monitoring are off by default.
+- Remote access is off by default. Review scheduling and folder monitoring settings before leaving Anton running unattended.
 
 ## Build on Windows
 
