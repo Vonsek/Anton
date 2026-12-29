@@ -688,7 +688,8 @@ fn ios_file(ctx: &Ctx, req: tiny_http::Request, rest: &str, token: &str) {
             };
         }
         "icon.png" => {
-            return match ios::newest(&ctx.data_dir).and_then(|b| b.icon()).and_then(|p| std::fs::File::open(p).ok()) {
+            let Some(build) = ios::newest(&ctx.data_dir) else { return missing(req) };
+            return match build.icon().and_then(|p| std::fs::File::open(p).ok()) {
                 Some(f) => send(req, tiny_http::Response::from_file(f), "image/png", &[]),
                 None => respond(req, 200, "image/png", ICON.to_vec(), &[]),
             };
