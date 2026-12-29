@@ -1,5 +1,5 @@
 //! Handovers: other sessions on the same project leave notes in a shared folder
-//! (chosen in settings). Jarvis watches it and tells the lead of the
+//! (by default R:\DemoAtlas-coord\handover). Jarvis watches it and tells the lead of the
 //! team that owns the project when a note is new or changed, so nothing is left unread.
 
 use crate::model::Team;

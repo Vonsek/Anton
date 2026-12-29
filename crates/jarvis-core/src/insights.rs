@@ -4,6 +4,13 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Debug, Default)]
 pub struct Report {
     pub teams: BTreeMap<String, Evidence>,
+    pub lessons: BTreeMap<String, Vec<crate::lessons::Lesson>>,
+    /// What the owner's corrections have taught Anton.
+    pub taught: Vec<crate::brain::taught::Lesson>,
+    /// Possible rules in older messages, waiting for the owner.
+    pub suggested: Vec<crate::brain::taught::Lesson>,
+    /// Lessons he stopped using because they did not help or nobody needed them.
+    pub dropped: Vec<crate::brain::taught::Lesson>,
 }
 
 #[derive(Debug, Default)]
@@ -19,11 +26,9 @@ pub struct Evidence {
 }
 
 impl Evidence {
-    pub fn comparison(&self) -> Option<String> {
-        (self.attempts == 20).then(|| format!(
-            "Lyckade försök, föregående tio jämfört med senaste tio: {}/10 → {}/10",
-            self.succeeded - self.recent_ok, self.recent_ok
-        ))
+    /// Successful attempts in the previous ten and the latest ten.
+    pub fn comparison(&self) -> Option<(usize, usize)> {
+        (self.attempts == 20).then(|| (self.succeeded - self.recent_ok, self.recent_ok))
     }
 
     pub fn advice(&self) -> Vec<&'static str> {
@@ -88,7 +93,8 @@ pub fn read(path: &Path, now: i64) -> anyhow::Result<Report> {
         }
         let error = row.get::<_, Option<String>>(3)?;
         match error.as_deref() {
-            Some("context_limit") => evidence.context += 1,
+            // Older profiles still hold the previous code.
+            Some("context_overflow" | "context_limit") => evidence.context += 1,
             Some("rate_limit") => evidence.limited += 1,
             _ => {}
         }
@@ -139,6 +145,33 @@ mod tests {
         assert!(a.shadow.suggestions(crate::shadow::Version::Off).is_empty());
         assert!(report.teams["b"].shadow.suggestions(crate::shadow::Version::LinUcb1).is_empty());
         assert!(a.advice().is_empty());
+    }
+
+    #[test]
+    fn context_overflow_counts_real_failure_and_retry_codes() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("learn.db");
+        let now = jarvis_learning::now_ms();
+        let mut store = LearnStore::open(&db).unwrap();
+        for (outcome, error) in [
+            ("failed", "context_overflow"),
+            ("retried", "context_overflow"),
+            ("cancelled", "context_overflow"),
+            ("failed", "rate_limit"),
+        ] {
+            store.record(&LearnEvent {
+                ts: now,
+                kind: jarvis_learning::KIND_TURN.into(),
+                team_id: Some("fixture".into()),
+                outcome: Some(outcome.into()),
+                error_kind: Some(error.into()),
+                ..Default::default()
+            }).unwrap();
+        }
+        let report = read(&db, now).unwrap();
+        let evidence = &report.teams["fixture"];
+        assert_eq!((evidence.attempts, evidence.context, evidence.limited), (3, 2, 1));
+        assert_eq!(evidence.advice().len(), 1);
     }
 
     #[test]

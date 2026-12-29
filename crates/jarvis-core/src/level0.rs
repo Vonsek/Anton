@@ -177,9 +177,12 @@ pub fn try_answer_team(
 /// using `post_display_message` (no Jarvis lead inbox entry, so the lead is never woken).
 /// Returns `Ok(Some(reply))` when handled locally, or `Ok(None)` when the message should go to the lead.
 pub fn try_answer_jarvis(store: &Store, launched: &[String], jarvis_team_id: &str, text: &str) -> Result<Option<String>> {
-    let to = if jarvis_team_id == crate::assistant::ID { crate::assistant::NAME } else { "lead" };
-    let local = answer(store, launched, text);
-    if local.is_none() && !crate::org::has_route_prefix(text) {
+    let direct = crate::assistant::is_direct(jarvis_team_id);
+    let to = if direct { crate::assistant::NAME } else { "lead" };
+    // A status question needs Anton: he knows the threads and what was said before. So does a request for a project:
+    // he starts it if it is off, writes the brief and gets its report.
+    let local = answer(store, launched, text).filter(|_| !direct || recognize(text) == Some(Intent::Time));
+    if local.is_none() && (direct || !crate::org::has_route_prefix(text)) {
         return Ok(None);
     }
     store.try_interactive_write(|| {
@@ -628,6 +631,35 @@ mod tests {
         assert!(reply.contains("Beslut väntar (1): Arkivera gamla byggmappar."), "{reply}");
         assert!(reply.contains("Senast verifierat: main da3d4ae (OK)."), "{reply}");
         assert!(s.pending_inbox(&jarvis_lead_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn status_uses_only_actual_test_runs_and_never_resurrects_withdrawn_evidence() {
+        let mut s=Store::open_in_memory().unwrap();
+        let id=new_id();
+        let team=Team {
+            id:id.clone(), name:"Test status".into(), project_path:String::new(),
+            description:String::new(), permission_mode:PermissionMode::Ask, isolate_plugins:true,created_at:now_ms(),
+        };
+        s.create_team(&team,&[Member::new(&id,"lead",true)]).unwrap();
+        let insert=|name:&str,origin:&str,kind:&str,verdict:&str| {
+            s.conn().execute("INSERT INTO org_verified_results(id,team_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+                               VALUES(?1,?2,?3,'123abcd','main-'||?1,?4,'','fixture',10,?5)",
+                              rusqlite::params![name,id,kind,verdict,origin]).unwrap();
+        };
+        let report=||answer(&s,&[],"Hur går det?").unwrap();
+        insert("summary","mcp","test","pass");
+        assert!(!report().contains("Senast verifierat"),"a reported result was presented as verified");
+        insert("good","runner","test","pass");
+        insert("failed","runner","test","fail");
+        for (i,(origin,kind)) in [("legacy","test"),("runner","build"),("runner","review"),("mcp","test")].into_iter().enumerate(){
+            insert(&format!("other-{i}"),origin,kind,"pass");
+            let reply=report();
+            assert!(reply.contains("main-failed 123abcd (fel)"),"{reply}");
+            assert!(!reply.contains("main-good") && !reply.contains("main-other-"),"{reply}");
+        }
+        s.conn().execute("INSERT INTO org_retired_tests(result_id) VALUES('failed')",[]).unwrap();
+        assert!(!report().contains("Senast verifierat"),"withdrawal must not revive the older pass");
     }
 
     #[test]

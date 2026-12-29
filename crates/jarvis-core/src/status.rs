@@ -1,21 +1,21 @@
 //! One verified status source for the whole system.
 //!
-//! Status is derived from three real sources only: the task board (SQLite), Git (`main` and
-//! local branches) and the release build metadata. It has exactly five states:
+//! Status is derived from three real sources only: the task board (SQLite), Git (the project's
+//! main branch, called `main` below, and local branches) and the running executable. It has exactly five states:
 //!
 //! `planned` -> `in_progress` -> `implemented` -> `tested` -> `active`
 //!
 //! * `planned`: the task exists on the board and has no claim, branch or commit on `main`.
 //! * `in_progress`: branch/claim or task in progress/review, no matching commit on `main`.
-//! * `implemented`: a commit on `main` matches the task/feature.
+//! * `implemented`: a commit on `main` was made by the task's own run, or names the task or the
+//!   whole feature. Two words shared with the title prove nothing.
 //! * `tested`: a passing test result in `org_verified_results` matches that exact commit.
-//! * `active`: the release build committed the current `main` commit (running build commit
-//!   equals `main`), and the change is tested.
+//! * `active`: Anton is running the exact tested revision of its source on current `main`.
 //!
 //! No free text from agents or quick replies feeds this module.
 
 use crate::model::{Id, Task, TaskStatus};
-use crate::org::{OrgVerifiedResult, VerificationKind, VerificationStatus};
+use crate::org::VerificationStatus;
 use crate::store::Store;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -110,9 +110,35 @@ impl StatusInfo {
 
 #[derive(Debug, Clone, Default)]
 struct GitFacts {
+    /// The project's own name for its main branch.
+    main: Option<String>,
     main_commit: Option<String>,
     commits: Vec<(String, String)>,
     branches: Vec<String>,
+}
+
+/// The project's main branch, as (name, ref, commit).
+fn main_branch<F>(cwd: &Path, git: &F) -> Option<(String, String, String)>
+where
+    F: Fn(&Path, &[String]) -> Result<String>,
+{
+    let read = |argv: &[&str]| {
+        let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+        git(cwd, &argv).ok().map(|out| out.trim().to_owned()).filter(|out| !out.is_empty())
+    };
+    let commit = |name: String| {
+        ["refs/heads/", "refs/remotes/origin/"].iter().find_map(|place| {
+            let full = format!("{place}{name}");
+            let sha = read(&["rev-parse", "--verify", "--quiet", &format!("{full}^{{commit}}")])?;
+            Some((name.clone(), full, sha))
+        })
+    };
+    // What the remote calls its main branch, then the usual names, then what the owner has checked out.
+    read(&["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .and_then(|head| commit(head.strip_prefix("origin/")?.to_owned()))
+        .or_else(|| commit("main".into()))
+        .or_else(|| commit("master".into()))
+        .or_else(|| read(&["symbolic-ref", "--short", "HEAD"]).filter(|b| !b.starts_with("jarvis/")).and_then(commit))
 }
 
 /// Reads main, its recent commit messages and local branches with a read-only git runner.
@@ -125,16 +151,15 @@ where
         return facts;
     }
     let arg = |v: &str| v.to_string();
-    if let Ok(out) = git(cwd, &[arg("rev-parse"), arg("main")]) {
-        let m = out.trim();
-        if !m.is_empty() {
-            facts.main_commit = Some(m.to_string());
-        }
+    let main = main_branch(cwd, git);
+    let log = main.as_ref().and_then(|(_, full, _)| {
+        git(cwd, &[arg("log"), arg(full), arg("-n"), arg("500"), arg("--format=%H%x1f%s%x1f%b%x1e")]).ok()
+    });
+    if let Some((name, _, commit)) = main {
+        facts.main = Some(name);
+        facts.main_commit = Some(commit);
     }
-    if let Ok(out) = git(
-        cwd,
-        &[arg("log"), arg("main"), arg("-n"), arg("500"), arg("--format=%H%x1f%s%x1f%b%x1e")],
-    ) {
+    if let Some(out) = log {
         for entry in out.split('\x1e') {
             let entry = entry.trim();
             if entry.is_empty() {
@@ -155,14 +180,19 @@ where
     facts
 }
 
-fn commits_match(a: Option<&str>, b: Option<&str>) -> bool {
+pub(crate) fn is_full_commit(commit: &str) -> bool {
+    matches!(commit.len(), 40 | 64) && commit.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+pub(crate) fn commits_match(a: Option<&str>, b: Option<&str>) -> bool {
     let (Some(a), Some(b)) = (a, b) else { return false };
-    let a = a.trim().to_ascii_lowercase();
-    let b = b.trim().to_ascii_lowercase();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    a == b || (a.len().min(b.len()) >= 7 && (a.starts_with(&b) || b.starts_with(&a)))
+    is_full_commit(a) && a.eq_ignore_ascii_case(b)
+}
+
+/// The desktop reports its own running build. Other projects have no
+/// deployment evidence from that process, even if they share its Git history.
+pub(crate) fn is_release_project(path: Option<&str>) -> bool {
+    path.is_some_and(|p| !p.trim().is_empty() && crate::selfbuild::is_source_cached(Path::new(p)))
 }
 
 fn short(commit: &str) -> String {
@@ -219,7 +249,7 @@ fn matched_tokens(needles: &[String], haystack: &[String]) -> usize {
     n
 }
 
-fn refers_to_number(text: &str, number: i64) -> bool {
+pub(crate) fn refers_to_number(text: &str, number: i64) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -243,52 +273,56 @@ fn refers_to_number(text: &str, number: i64) -> bool {
     false
 }
 
-fn commit_matches(commit: &(String, String), task: Option<&Task>, query: &str) -> bool {
-    let msg_words = norm_words(&commit.1);
-    if let Some(t) = task {
-        if refers_to_number(&commit.1, t.number) {
-            return true;
-        }
-        let title_tokens = significant(&t.title);
-        if title_tokens.is_empty() {
+/// True when the text clearly names this task: "#7", "task 7", "task-7" or "uppgift #7".
+/// "(#7)", "pull request #7", "fixes #7" and "repo#7" are GitHub's own numbers.
+fn names_task(text: &str, number: i64) -> bool {
+    let text = text.to_lowercase();
+    text.match_indices(|c: char| c.is_ascii_digit()).any(|(at, _)| {
+        let before = &text[..at];
+        if before.ends_with(|c: char| c.is_ascii_digit()) {
             return false;
         }
-        let need = title_tokens.len().min(2);
-        if matched_tokens(&title_tokens, &msg_words) >= need {
-            return true;
-        }
-        // Also accept all significant words from a short query inside the task title.
-        let q = significant(query);
-        if !q.is_empty() && matched_tokens(&q, &msg_words) >= q.len().min(2) && matched_tokens(&q, &msg_words) > 0 {
-            return true;
-        }
-        false
-    } else {
-        let q = significant(query);
-        if q.is_empty() {
+        let digits: String = text[at..].chars().take_while(char::is_ascii_digit).collect();
+        if digits.parse() != Ok(number) {
             return false;
         }
-        let need = if q.len() == 1 { 1 } else { 2 };
-        matched_tokens(&q, &msg_words) >= need
-    }
+        let hash = before.ends_with('#');
+        let before = before.strip_suffix('#').unwrap_or(before);
+        let word = before
+            .trim_end_matches([' ', ':', '-', '_', '/'])
+            .rsplit(|c: char| !c.is_alphabetic())
+            .next()
+            .unwrap_or("");
+        if ["task", "tasks", "uppgift", "uppgiften", "uppgifter"].contains(&word) {
+            return true;
+        }
+        hash && !before.ends_with(|c: char| c == '(' || c.is_alphanumeric())
+            && !["request", "pull", "pr", "mr", "issue", "issues", "gh", "fix", "fixes", "fixed",
+                "close", "closes", "closed", "resolve", "resolves", "resolved"].contains(&word)
+    })
 }
 
-fn branch_matches(branch: &str, task: Option<&Task>, query: &str) -> bool {
-    let words = norm_words(branch);
-    if let Some(t) = task {
-        if refers_to_number(branch, t.number) {
-            return true;
-        }
-        let title_tokens = significant(&t.title);
-        if !title_tokens.is_empty() && matched_tokens(&title_tokens, &words) >= title_tokens.len().min(2) {
-            return true;
-        }
-    }
+/// Every significant word of the question, for features that have no task.
+fn names_feature(text: &str, query: &str) -> bool {
     let q = significant(query);
-    if q.is_empty() {
-        return false;
-    }
-    matched_tokens(&q, &words) >= if q.len() == 1 { 1 } else { 2 }
+    !q.is_empty() && matched_tokens(&q, &norm_words(text)) == q.len()
+}
+
+fn matches(text: &str, task: Option<&Task>, query: &str) -> bool {
+    task.map_or_else(|| names_feature(text, query), |t| names_task(text, t.number))
+}
+
+/// Commits that completed runs for exactly this task left behind. Two runs in one folder can end
+/// on the same commit, and then it says nothing about whose it is.
+fn own_commits(store: &Store, task: &Task) -> Result<Vec<String>> {
+    let mut found = store.conn().prepare(
+        "SELECT head_after FROM org_runs r WHERE team_id=?1 AND task_id=?2 AND status='completed'
+         AND head_after IS NOT NULL AND head_before IS NOT NULL AND head_before<>head_after
+         AND NOT EXISTS(SELECT 1 FROM org_runs o WHERE o.team_id=?1 AND o.head_after=r.head_after
+                        AND o.head_before<>o.head_after AND o.task_id IS NOT r.task_id)",
+    )?;
+    let rows = found.query_map([&task.team_id, &task.id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
 }
 
 fn parse_hash_number(text: &str) -> Option<i64> {
@@ -361,9 +395,8 @@ pub fn derive_state(
     main_commit: Option<&str>,
 ) -> Option<State> {
     if impl_commit.is_some() {
-        // Active is strictly the running release build being on the current main commit;
-        // an older release build never counts as active even when the task is implemented.
-        if main_commit.is_some() && commits_match(release_commit, main_commit) {
+        // A later main build cannot inherit an earlier implementation's test.
+        if tested && commits_match(impl_commit, release_commit) && commits_match(release_commit, main_commit) {
             return Some(State::Active);
         }
         if tested {
@@ -405,25 +438,24 @@ pub fn release_commit_from_dir(dir: &Path) -> Option<String> {
     None
 }
 
-/// Commit of the release build running now. The GUI records its embedded build commit in
-/// `meta.running_build_commit`; release folder metadata is a fallback.
+/// Only a process that has opened the profile can report the running version.
+/// A release directory and the updater's staged commit describe candidates.
 pub fn running_release_commit(store: &Store) -> Option<String> {
-    for key in ["running_build_commit", "release_commit"] {
-        if let Some(c) = store.get_meta(key).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-            return Some(c);
-        }
-    }
-    let source = crate::selfbuild::find_source(store)?;
-    let dir = crate::selfbuild::release_dir(&source);
-    release_commit_from_dir(&dir)
+    store.get_meta("running_build_commit")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != "unknown")
 }
 
-/// Records the commit embedded in this executable as the running build.
-pub fn record_running_build(store: &Store, commit: &str) {
+/// Clear the previous process's version when the new executable has no stamp.
+pub fn record_running_build(store: &Store, commit: &str) -> Result<()> {
     let c = commit.trim();
-    if !c.is_empty() && c != "unknown" {
-        let _ = store.set_meta("running_build_commit", c);
+    if c.is_empty() || c == "unknown" {
+        return store.retry_write(|| {
+            store.conn().execute("DELETE FROM meta WHERE key='running_build_commit'", [])?;
+            Ok(())
+        });
     }
+    store.set_meta("running_build_commit", c)
 }
 
 /// The single read function: status of a task (#number/title) or feature.
@@ -493,24 +525,29 @@ where
     let branch = facts
         .branches
         .iter()
-        .find(|b| branch_matches(b.as_str(), task.as_ref(), query))
+        .find(|b| facts.main.as_ref() != Some(*b) && matches(b, task.as_ref(), query))
         .cloned();
+    let own = task.as_ref().map(|t| own_commits(store, t)).transpose()?.unwrap_or_default();
     let committed = facts
         .commits
         .iter()
-        .find(|c| commit_matches(*c, task.as_ref(), query))
+        .find(|(sha, text)| own.contains(sha) || matches(text, task.as_ref(), query))
         .map(|(sha, _)| sha.clone());
 
     // Tested = a passing test result for the exact implemented commit.
-    let tested_commit = committed.as_ref().and_then(|impl_sha| {
-        crate::org::all_verified_results(store)
-            .unwrap_or_default()
-            .into_iter()
-            .find(|v| v.origin == "runner" && verified_for_task(v, task.as_ref(), impl_sha))
-            .map(|v| v.commit_sha)
-    });
+    let tested_commit = match (committed.as_deref(), team_for_git.as_ref()) {
+        (Some(sha), Some(team)) => crate::org::latest_runner_test(
+            store, &team.id, task.as_ref().map(|t| t.id.as_str()),
+        )?
+        .filter(|v| v.status == VerificationStatus::Pass && commits_match(Some(&v.commit_sha), Some(sha)))
+        .map(|v| v.commit_sha),
+        _ => None,
+    };
 
     let claimed = task.as_ref().and_then(|t| t.checkout_by.clone());
+    let release = running_release_commit(store).filter(|_| {
+        is_release_project(team_for_git.as_ref().map(|t| t.project_path.as_str()))
+    });
     let state = derive_state(
         task.is_some(),
         task.as_ref().map(|t| t.status),
@@ -518,42 +555,44 @@ where
         branch.is_some(),
         committed.as_deref(),
         tested_commit.is_some(),
-        running_release_commit(store).as_deref(),
+        release.as_deref(),
         facts.main_commit.as_deref(),
     );
     let Some(state) = state else { return Ok(None) };
 
-    let release = running_release_commit(store);
+    let main = facts.main.as_deref().unwrap_or("main");
     let detail = match state {
         State::Planned => "finns på tavlan, inte påbörjad".to_string(),
         State::InProgress => {
-            if claimed.is_some() || task.as_ref().is_some_and(|t| t.status == TaskStatus::Review) {
-                "pågår eller i granskning, ingen commit på main".to_string()
+            if let Some(task) = task.as_ref().filter(|t| t.status == TaskStatus::Done) {
+                format!("klar på tavlan, men ingen commit på {main} nämner #{}", task.number)
+            } else if claimed.is_some() || task.as_ref().is_some_and(|t| t.status == TaskStatus::Review) {
+                format!("pågår eller i granskning, ingen commit på {main}")
             } else if branch.is_some() {
-                "branch finns, ingen commit på main".to_string()
+                format!("branch finns, ingen commit på {main}")
             } else {
-                "påbörjad, ingen commit på main".to_string()
+                format!("påbörjad, ingen commit på {main}")
             }
         }
         State::Implemented => format!(
-            "commit {} finns på main, ingen grön fullkörning registrerad",
+            "commit {} finns på {main}, ingen grön fullkörning registrerad",
             short(committed.as_deref().unwrap_or(""))
         ),
         State::Tested => {
             let mut d = format!(
-                "commit {} på main har grön fullkörning",
+                "commit {} på {main} har grön fullkörning",
                 short(committed.as_deref().unwrap_or(""))
             );
             match &release {
                 Some(r) if !facts.main_commit.as_deref().is_some_and(|m| commits_match(Some(r), Some(m))) => {
-                    d.push_str(&format!("; release-builden kör {} som inte är main", short(r)));
+                    d.push_str(&format!("; release-builden kör {} som inte är {main}", short(r)));
                 }
-                Some(_) => d.push_str("; release-builden kör main"),
+                Some(r) => d.push_str(&format!(" · release-builden kör {main} {}", short(r))),
                 None => d.push_str("; release-builden har ingen känd commit"),
             }
             d
         }
-        State::Active => format!("release-builden kör main {}", short(facts.main_commit.as_deref().unwrap_or(""))),
+        State::Active => format!("release-builden kör {main} {}", short(facts.main_commit.as_deref().unwrap_or(""))),
     };
     let (team_id, team_name) = if let Some(t) = &task {
         let tm = store.team(&t.team_id).ok();
@@ -584,22 +623,10 @@ where
     }))
 }
 
-fn verified_for_task(v: &OrgVerifiedResult, task: Option<&Task>, impl_sha: &str) -> bool {
-    if v.kind != VerificationKind::Test || v.status != VerificationStatus::Pass {
-        return false;
-    }
-    if !commits_match(Some(&v.commit_sha), Some(impl_sha)) {
-        return false;
-    }
-    match (task, v.task_id.as_deref()) {
-        (Some(t), Some(id)) => id == t.id,
-        _ => true,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::org::{OrgVerifiedResult, VerificationKind};
     use crate::model::{new_id, now_ms, Member, PermissionMode, Team};
 
 
@@ -676,11 +703,132 @@ mod tests {
     }
 
     #[test]
+    fn status_requires_scoped_current_runner_evidence() {
+        let (s, team, task, _tmp) = team_and_task(TaskStatus::Done);
+        let rev = "b".repeat(40);
+        let git = fake_git(&rev, &log(&[(&rev, "Implement #1")]), "main");
+        let state = || {
+            status_of_with_git(&s, Some(&team), "#1", &git)
+                .unwrap()
+                .unwrap()
+                .state
+        };
+        let record = |project: &str, item: Option<&str>, status: &str, source: &str, sha: &str| {
+            s.conn().execute("INSERT INTO org_verified_results(id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+                VALUES(?1,?2,?3,'test',?4,'main',?5,'check','fixture',10,?6)",
+                rusqlite::params![new_id(),project,item,sha,status,source]).unwrap();
+        };
+        record("other", Some(&task.id), "pass", "runner", &rev);
+        assert_eq!(state(), State::Implemented, "other team");
+        record(&team, None, "pass", "runner", &rev);
+        assert_eq!(state(), State::Implemented, "project-wide result");
+        record(&team, Some(&task.id), "pass", "mcp", &rev);
+        assert_eq!(state(), State::Implemented, "model-generated proof");
+        record(&team, Some(&task.id), "pass", "runner", &rev[..7]);
+        assert_eq!(state(), State::Implemented, "a prefix is not an exact revision");
+        record(&team, Some(&task.id), "pass", "runner", &rev);
+        assert_eq!(state(), State::Tested);
+        record(&team, Some(&task.id), "fail", "runner", &rev);
+        assert_eq!(
+            state(),
+            State::Implemented,
+            "later failure overrides earlier pass"
+        );
+    }
+
+    #[test]
+    fn status_does_not_skip_newer_evidence_for_the_same_task() {
+        let (s, team, task, _tmp) = team_and_task(TaskStatus::Done);
+        let rev = "b".repeat(40);
+        let git = fake_git(&rev, &log(&[(&rev, "Implement #1")]), "main");
+        for outcome in ["pass", "fail"] {
+            s.conn().execute("INSERT INTO org_verified_results(id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+              VALUES(?1,?2,?3,'test',?4,'main',?5,'check','fixture',10,'runner')",
+              rusqlite::params![new_id(),team,task.id,rev,outcome]).unwrap();
+        }
+        let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+        assert_eq!(info.state, State::Implemented);
+        assert_eq!(info.tested_commit, None);
+    }
+
+    #[test]
+    fn deployed_without_matching_evidence_is_not_active() {
+        let main = "a".repeat(40);
+        let release = |tested: bool, commit: &str| {
+            derive_state(
+                true,
+                Some(TaskStatus::Done),
+                false,
+                false,
+                Some(&main),
+                tested,
+                Some(commit),
+                Some(&main),
+            )
+        };
+        assert_eq!(release(false, &main), Some(State::Implemented));
+        assert_eq!(release(true, &main[..7]), Some(State::Tested));
+        assert_eq!(release(true, &main), Some(State::Active));
+        let earlier = "b".repeat(40);
+        assert_eq!(
+            derive_state(true, Some(TaskStatus::Done), false, false,
+                Some(&earlier), true, Some(&main), Some(&main)),
+            Some(State::Tested),
+            "a passing test for an earlier revision cannot certify a new binary"
+        );
+    }
+
+    fn project_status_and_roadmap(anton_source: bool) -> (StatusInfo, bool) {
+        let (s, team, task, tmp) = team_and_task(TaskStatus::Done);
+        if anton_source {
+            let app = tmp.path().join("crates/jarvis-app");
+            std::fs::create_dir_all(&app).unwrap();
+            std::fs::write(app.join("Cargo.toml"), "").unwrap();
+        }
+        crate::roadmap::execute(&s, "set_roadmap", &serde_json::json!({
+            "team":team,"title":"Delivery","milestones":[
+                {"title":"Release","acceptance":"Check the running revision",
+                 "tasks":[{"team":team,"number":task.number}]}
+            ]
+        })).unwrap();
+        let rev = "f".repeat(40);
+        let git = fake_git(&rev, &log(&[(&rev, "Implement #1")]), "main");
+        s.conn().execute("INSERT INTO org_verified_results(
+            id,team_id,task_id,kind,commit_sha,branch,status,summary,verified_by,verified_at,origin)
+            VALUES(?1,?2,?3,'test',?4,'main','pass','check','fixture',10,'runner')",
+            rusqlite::params![new_id(),team,task.id,rev]).unwrap();
+        record_running_build(&s, &rev.to_ascii_uppercase()).unwrap();
+        let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+        let map = crate::roadmap::read(&s, &team).unwrap().unwrap();
+        let step = &map.milestones[0].tasks[0];
+        assert_eq!(step.tested_revision.as_deref(), Some(rev.as_str()));
+        (info, step.running)
+    }
+
+    #[test]
+    fn running_revision_cannot_certify_an_unrelated_project() {
+        let (info, on_roadmap) = project_status_and_roadmap(false);
+        assert_eq!(info.state, State::Tested);
+        assert!(info.release_commit.is_none(), "the desktop stamp belongs to Anton");
+        assert!(!on_roadmap);
+    }
+
+    #[test]
+    fn running_revision_matches_the_same_full_hex_id_on_the_roadmap() {
+        let (info, on_roadmap) = project_status_and_roadmap(true);
+        assert_eq!(info.state, State::Active);
+        assert!(on_roadmap, "the roadmap and task status should agree on the same Git ID");
+    }
+
+    #[test]
     fn implemented_tested_and_active_follow_git_and_release_commit() {
         let main = "a".repeat(40);
         let impl_sha = "b".repeat(40);
         let older = "c".repeat(40);
-        let (s, team, task, _tmp) = team_and_task(TaskStatus::Done);
+        let (s, team, task, tmp) = team_and_task(TaskStatus::Done);
+        let app = tmp.path().join("crates/jarvis-app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("Cargo.toml"), "").unwrap();
         // Commit on main that references #1 (newest first).
         let main_log = log(&[(&main, "docs: later commit"), (&impl_sha, &format!("Implement status source #{}", task.number)), (&older, "old")]);
         let git = fake_git(&main, &main_log, "main\nstatus-source");
@@ -715,17 +863,36 @@ mod tests {
         let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
         assert_eq!(info.state, State::Tested, "{info:?}");
 
+        // A release may be staged on disk or left over from an older process.
+        s.set_meta("release_commit", &main).unwrap();
+        let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+        assert_eq!(info.state, State::Tested, "a staged build is not running");
+        assert!(info.release_commit.is_none());
+
         // Running build is older than main: active != implemented; it stays tested.
         s.set_meta("running_build_commit", &older).unwrap();
         let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
         assert_eq!(info.state, State::Tested, "older release build must not be active: {info:?}");
         assert_ne!(info.state, State::Active);
 
-        // Running build on the current main commit: active.
+        // The current main commit has not been tested for this task.
         s.set_meta("running_build_commit", &main).unwrap();
         let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+        assert_eq!(info.state, State::Tested, "a different binary inherited the pass: {info:?}");
+        assert_eq!(info.release_commit.as_deref(), Some(main.as_str()));
+        assert_eq!(info.tested_commit.as_deref(), Some(impl_sha.as_str()));
+
+        // A release from the exact tested main revision is active.
+        let exact = fake_git(&impl_sha, &log(&[(&impl_sha, "Implement #1")]), "main");
+        record_running_build(&s, &impl_sha).unwrap();
+        let info = status_of_with_git(&s, Some(&team), "#1", &exact).unwrap().unwrap();
         assert_eq!(info.state, State::Active, "{info:?}");
         assert!(info.describe().contains("active"), "{}", info.describe());
+        for rollback in [older.as_str(), "unknown"] {
+            record_running_build(&s, rollback).unwrap();
+            let info = status_of_with_git(&s, Some(&team), "#1", &exact).unwrap().unwrap();
+            assert_eq!(info.state, State::Tested, "rollback retained an active badge: {info:?}");
+        }
     }
 
     #[test]
@@ -745,6 +912,71 @@ mod tests {
     }
 
     #[test]
+    fn a_planned_task_is_not_done_because_a_commit_shares_words_or_a_github_number() {
+        let (s, team, _, _tmp) = team_and_task(TaskStatus::Todo);
+        let main = "a".repeat(40);
+        for message in [
+            "Fix the source of the status bar",
+            "Move settings (#1)",
+            "Merge pull request #1 from someone/topic",
+            "Follow up on other/repo#1",
+            "Fixes #1",
+            "Implement #12",
+            "Raise the limit to 1",
+        ] {
+            let git = fake_git(&main, &log(&[(&main, message)]), "main\nfix-status-colours");
+            let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+            assert_eq!(info.state, State::Planned, "{message}: {info:?}");
+        }
+        for message in ["Implement #1", "fix: status, task 1", "Merge branch 'task-1'", "Uppgift #1: ny källa", "docs\n\nTask: #1"] {
+            let git = fake_git(&main, &log(&[(&main, message)]), "main");
+            let info = status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap();
+            assert_eq!(info.state, State::Implemented, "{message}: {info:?}");
+        }
+    }
+
+    #[test]
+    fn a_commit_from_the_tasks_own_run_counts_without_its_number() {
+        let (s, team, task, _tmp) = team_and_task(TaskStatus::Done);
+        let (own, main) = ("b".repeat(40), "a".repeat(40));
+        let git = fake_git(&main, &log(&[(&main, "Later work"), (&own, "Read one source")]), "main");
+        let state = || status_of_with_git(&s, Some(&team), "#1", &git).unwrap().unwrap().state;
+        assert_eq!(state(), State::InProgress);
+        s.conn().execute("INSERT INTO org_runs(id,team_id,member,task_id,provider,reason,status,head_before,head_after,started_at)
+            VALUES('r',?1,'dev',?2,'codex','work','completed',?3,?4,1)", rusqlite::params![team, task.id, "0".repeat(40), own]).unwrap();
+        assert_eq!(state(), State::Implemented);
+        // Work outside this task ended on the same commit.
+        s.conn().execute("INSERT INTO org_runs(id,team_id,member,task_id,provider,reason,status,head_before,head_after,started_at)
+            VALUES('o',?1,'other',NULL,'codex','work','completed',?2,?3,1)", rusqlite::params![team, "0".repeat(40), own]).unwrap();
+        assert_eq!(state(), State::InProgress);
+    }
+
+    #[test]
+    fn the_projects_own_main_branch_is_read() {
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args).current_dir(dir).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        for name in ["master", "trunk", "develop"] {
+            let (s, team, _, tmp) = team_and_task(TaskStatus::Done);
+            let dir = tmp.path();
+            git(dir, &["init", "-q", "-b", name]);
+            git(dir, &["commit", "-q", "--allow-empty", "-m", "Implement #1"]);
+            if name == "develop" {
+                // The remote says which one is the main branch, even when a branch is called main.
+                git(dir, &["branch", "main"]);
+                git(dir, &["commit", "-q", "--allow-empty", "-m", "Later"]);
+                git(dir, &["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+                git(dir, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]);
+            }
+            let info = status_of(&s, Some(&team), "#1").unwrap().unwrap();
+            assert_eq!(info.state, State::Implemented, "{name}: {info:?}");
+            assert!(info.detail.contains(name), "{info:?}");
+        }
+    }
+
+    #[test]
     fn release_metadata_is_read_from_the_release_dir() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(release_commit_from_dir(tmp.path()).is_none());
@@ -758,9 +990,11 @@ mod tests {
     #[test]
     fn running_build_commit_meta_wins_and_unknown_is_not_recorded() {
         let (s, _, _, _tmp) = team_and_task(TaskStatus::Todo);
-        record_running_build(&s, "unknown");
+        record_running_build(&s, "unknown").unwrap();
         assert!(s.get_meta("running_build_commit").is_none());
-        record_running_build(&s, "1234567890");
+        record_running_build(&s, "1234567890").unwrap();
         assert_eq!(s.get_meta("running_build_commit").as_deref(), Some("1234567890"));
+        record_running_build(&s, "unknown").unwrap();
+        assert!(running_release_commit(&s).is_none(), "must not inherit a prior process version");
     }
 }

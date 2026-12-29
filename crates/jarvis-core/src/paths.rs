@@ -396,7 +396,7 @@ fn norm_parts(path: &Path) -> Option<Vec<String>> {
     Some(out)
 }
 
-fn path_within(root: &Path, path: &Path) -> bool {
+pub(crate) fn path_within(root: &Path, path: &Path) -> bool {
     let (Some(root), Some(p)) = (norm_parts(root), norm_parts(path)) else {
         return false;
     };
@@ -443,7 +443,12 @@ mod tests {
             "a relative override falls back to local storage"
         );
         // The live data folder never moves with the storage root.
-        assert!(data_dir().to_string_lossy().to_lowercase().contains("data"));
+        let expected = match std::env::var_os("JARVIS_HOME") {
+            Some(home) => PathBuf::from(home),
+            None => std::env::current_exe().unwrap().parent().unwrap().join("data"),
+        };
+        assert_eq!(data_dir(), expected);
+        assert_eq!(db_path(), expected.join("jarvis.db"));
     }
 
     #[test]
@@ -467,7 +472,8 @@ mod tests {
         assert!(p.ensure_within(Category::Temp, Path::new(r"R:\Storage\Temp")).is_ok());
         assert!(p.ensure_within(Category::Temp, Path::new(r"R:\Storage\Temp\..\Models\a")).is_err());
         assert!(p.ensure_within(Category::Temp, Path::new(r"R:\Storage\Models\a")).is_err());
-        assert!(p.ensure_within(Category::Temp, Path::new(r"K:\Program\Jarvis")).is_err());
+        assert!(p.ensure_within(Category::Temp, Path::new(r"R:\Apps\Anton")).is_err());
+        assert!(p.ensure_within(Category::Temp, Path::new(r"T:\Storage\Temp\x")).is_err());
         assert!(p.ensure_within(Category::Models, Path::new(r"R:\Storage\Temp\a")).is_err());
         assert!(p.ensure_within(Category::Temp, Path::new(r"R:\Storage\Temporary\a")).is_err());
         assert!(p.ensure_within(Category::Temp, Path::new(r"relative\path")).is_err());
@@ -620,12 +626,12 @@ mod tests {
     }
     #[test]
     fn qa_strict_run_path() {
-        let p = Paths::with_root(r"K:\fixture");
-        assert!(!p.is_run_temp_dir(Path::new(r"K:\fixture\Temp\runs\other\..\victim")));
+        let p = Paths::with_root(r"R:\fixture");
+        assert!(!p.is_run_temp_dir(Path::new(r"R:\fixture\Temp\runs\other\..\victim")));
     }
     #[test]
     fn qa_reject_device_names() {
-        let p = Paths::with_root(r"K:\fixture");
+        let p = Paths::with_root(r"R:\fixture");
         assert!(p.model_file("model", &"f".repeat(64), "NUL.bin").is_err());
     }
     #[test]
@@ -636,11 +642,11 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn ambiguous_storage_roots_cannot_redirect_run_folders() {
-        for root in [r"K:", r"K:\fixture\..", r"K:\fixture\.\store"] {
+        for root in [r"R:", r"R:\fixture\..", r"R:\fixture\.\store"] {
             let paths = Paths::with_root(root);
             assert!(paths.run_temp_dir("run1").is_err(), "accepted root {root}");
         }
-        let drive = Paths::with_root(r"K:\");
-        assert_eq!(drive.run_temp_dir("run1").unwrap(), Path::new(r"K:\Temp\runs\run1"));
+        let drive = Paths::with_root(r"R:\");
+        assert_eq!(drive.run_temp_dir("run1").unwrap(), Path::new(r"R:\Temp\runs\run1"));
     }
 }

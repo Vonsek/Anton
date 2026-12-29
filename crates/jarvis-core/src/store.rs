@@ -7,18 +7,55 @@ use anyhow::{anyhow, bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+#[cfg(test)]
+mod cleanup_tests;
+mod device_delivery;
+pub mod drafts;
+#[cfg(test)]
+mod plan_tests;
+mod private_retry;
+mod revisions;
+
+pub(crate) enum TurnDelivery<'a> {
+    Pending(&'a [String]),
+    Reserved(&'a [String]),
+}
+
+/// Saved with the start of a turn and removed with its end.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RunningTurn {
+    /// Its place in the run ledger.
+    run: Option<String>,
+    ids: Vec<String>,
+}
 
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    // Only the desktop delivery worker may wait for a competing writer.
+    // Other interactive callers must return immediately with their draft.
+    delivery_cancelled: Option<Arc<AtomicBool>>,
+    device_request: Option<device_delivery::Receipt>,
+    sent_drafts: Option<(String, Vec<drafts::Draft>)>,
+    phone_place: Option<crate::connect::PhoneReplyCursor>,
+    /// The longest wait for another program's write. None is the usual patience.
+    limit: Option<Duration>,
 }
+
+/// What the write-ahead log may keep on disk between writes. It is normally 4 MB.
+const WAL_LIMIT: i64 = 16 * 1024 * 1024;
 
 /// Every connection waits this long for another connection's write.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
+/// A click may wait this long for an agent's write. Longer holds return the draft at once.
+/// An ordinary write takes 15 to 40 ms on a busy disk, and the window may not stand still for 100 ms.
+pub const CLICK_WAIT: Duration = Duration::from_millis(60);
 /// Upper bound on the whole wait for one retried write, including all its tries.
-const BUSY_DEADLINE: Duration = Duration::from_secs(15);
+pub(crate) const BUSY_DEADLINE: Duration = Duration::from_secs(15);
 
-fn is_busy(e: &rusqlite::Error) -> bool {
+pub(crate) fn is_busy(e: &rusqlite::Error) -> bool {
     matches!(
         e,
         rusqlite::Error::SqliteFailure(err, _)
@@ -26,7 +63,11 @@ fn is_busy(e: &rusqlite::Error) -> bool {
     )
 }
 
-fn is_busy_anyhow(e: &anyhow::Error) -> bool {
+/// What a click says when another program held the database for longer than a click waits.
+pub const NOT_SAVED: &str = "Databasen är upptagen. Ändringen sparades inte. Försök igen.";
+
+/// Another program held the database too long. The same read or write can work a moment later.
+pub fn is_busy_anyhow(e: &anyhow::Error) -> bool {
     e.downcast_ref::<rusqlite::Error>().is_some_and(is_busy)
 }
 
@@ -35,6 +76,19 @@ fn busy_timeout_of(conn: &Connection) -> Duration {
     let ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0)).unwrap_or(0);
     Duration::from_millis(ms.max(1) as u64)
 }
+
+/// Followed by the id of a removed workspace whose activity log is not gone yet.
+const LOGS_TO_REMOVE: &str = "logs_to_remove:";
+
+// Old profiles gain checkout columns in migrate, so these indexes must run after SCHEMA.
+const TASK_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS tasks_by_team ON tasks(team_id,number);
+CREATE INDEX IF NOT EXISTS tasks_by_checkout ON tasks(team_id,checkout_at,updated_at,checkout_by)
+    WHERE checkout_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS tasks_by_quiet_time ON tasks(team_id,updated_at,id)
+    WHERE status='in_progress' AND checkout_by IS NULL AND assignee IS NOT NULL;
+CREATE INDEX IF NOT EXISTS comments_by_task_time ON task_comments(task_id,created_at);
+"#;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -45,6 +99,13 @@ CREATE TABLE IF NOT EXISTS teams (
   id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE, description TEXT NOT NULL,
   project_path TEXT NOT NULL, permission_mode TEXT NOT NULL, isolate_plugins INTEGER NOT NULL,
   created_at INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS lab_project_changed AFTER UPDATE OF project_path ON teams
+WHEN NEW.project_path <> OLD.project_path BEGIN
+  DELETE FROM meta WHERE key IN ('lab:trust:' || OLD.id,'lab:queued:' || OLD.id,'lab_result:' || OLD.id);
+END;
+CREATE TRIGGER IF NOT EXISTS lab_project_removed AFTER DELETE ON teams BEGIN
+  DELETE FROM meta WHERE key IN ('lab:trust:' || OLD.id,'lab:queued:' || OLD.id,'lab_result:' || OLD.id);
+END;
 CREATE TABLE IF NOT EXISTS members (
   id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   name TEXT NOT NULL, is_lead INTEGER NOT NULL, prompt TEXT NOT NULL, provider TEXT NOT NULL,
@@ -59,7 +120,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   number INTEGER NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL,
   assignee TEXT, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-  checkout_by TEXT, checkout_at INTEGER);
+  checkout_by TEXT, checkout_at INTEGER, goal_id TEXT REFERENCES org_goals(id) ON DELETE SET NULL);
 CREATE TABLE IF NOT EXISTS task_comments (
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   author TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -67,10 +128,32 @@ CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
   sender TEXT NOT NULL, recipient TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS messages_team ON messages(team_id, created_at);
+DROP INDEX IF EXISTS messages_owner;
+CREATE INDEX IF NOT EXISTS messages_chat ON messages(team_id, created_at)
+    WHERE recipient='user' OR sender IN ('user','discord','@anton');
+CREATE INDEX IF NOT EXISTS messages_requests ON messages(team_id,created_at) WHERE sender='@anton';
+CREATE TABLE IF NOT EXISTS chat_revisions (team_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TRIGGER IF NOT EXISTS chat_added AFTER INSERT ON messages BEGIN
+  DELETE FROM chat_revisions WHERE team_id=NEW.team_id;
+  INSERT INTO chat_revisions VALUES(NEW.team_id,random());
+END;
+CREATE TRIGGER IF NOT EXISTS chat_edited AFTER UPDATE ON messages BEGIN
+  DELETE FROM chat_revisions WHERE team_id=NEW.team_id;
+  INSERT INTO chat_revisions VALUES(NEW.team_id,random());
+END;
+CREATE TRIGGER IF NOT EXISTS chat_shortened AFTER DELETE ON messages
+WHEN EXISTS(SELECT 1 FROM teams WHERE id=OLD.team_id) BEGIN
+  DELETE FROM chat_revisions WHERE team_id=OLD.team_id;
+  INSERT INTO chat_revisions VALUES(OLD.team_id,random());
+END;
+CREATE TRIGGER IF NOT EXISTS chat_removed AFTER DELETE ON teams BEGIN
+  DELETE FROM chat_revisions WHERE team_id=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS inbox (
   message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
   delivered_at INTEGER, PRIMARY KEY(message_id, member_id));
+CREATE INDEX IF NOT EXISTS inbox_pending_member ON inbox(member_id,message_id) WHERE delivered_at IS NULL;
 CREATE TABLE IF NOT EXISTS logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL, member TEXT NOT NULL,
   kind TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -78,6 +161,7 @@ CREATE INDEX IF NOT EXISTS logs_team ON logs(team_id, id);
 CREATE TABLE IF NOT EXISTS permissions (
   id TEXT PRIMARY KEY, team_id TEXT NOT NULL, member TEXT NOT NULL, tool TEXT NOT NULL,
   input TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, created_at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS permissions_pending_time ON permissions(created_at,team_id) WHERE state='pending';
 CREATE TABLE IF NOT EXISTS templates (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL,
   lead_prompt TEXT NOT NULL, members_json TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -90,21 +174,47 @@ CREATE TABLE IF NOT EXISTS spend (
   month TEXT NOT NULL, team TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
   account TEXT NOT NULL, cost_usd REAL NOT NULL, tokens INTEGER NOT NULL,
   PRIMARY KEY(month, team, provider, model, account));
+CREATE TABLE IF NOT EXISTS spend_day (
+  day TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, team TEXT NOT NULL,
+  tokens INTEGER NOT NULL, PRIMARY KEY(day, provider, account, team));
 CREATE TABLE IF NOT EXISTS workday (
   team_id TEXT PRIMARY KEY REFERENCES teams(id) ON DELETE CASCADE,
   notes TEXT NOT NULL DEFAULT '', assignment TEXT, due INTEGER, last_sent INTEGER);
+CREATE TABLE IF NOT EXISTS reminders (
+  id TEXT PRIMARY KEY, team_id TEXT NOT NULL, text TEXT NOT NULL, asked INTEGER NOT NULL, due INTEGER NOT NULL, delivered INTEGER);
+CREATE TABLE IF NOT EXISTS night_jobs (
+  id TEXT PRIMARY KEY, text TEXT NOT NULL, project TEXT NOT NULL, place INTEGER NOT NULL, state TEXT NOT NULL,
+  asked INTEGER NOT NULL, deferred_until INTEGER, thread TEXT, morning INTEGER, started INTEGER, ended INTEGER,
+  said TEXT NOT NULL DEFAULT '', used REAL NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0, source_team TEXT);
+CREATE INDEX IF NOT EXISTS night_jobs_thread ON night_jobs(thread);
+CREATE INDEX IF NOT EXISTS night_jobs_morning ON night_jobs(morning);
+CREATE TABLE IF NOT EXISTS recipes (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, text TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', icon INTEGER NOT NULL DEFAULT 0,
+  answers TEXT NOT NULL DEFAULT '{}', created INTEGER NOT NULL, runs INTEGER NOT NULL DEFAULT 0, last_run INTEGER);
 CREATE TABLE IF NOT EXISTS go_reviews (
   id INTEGER PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
   team_id TEXT NOT NULL, category TEXT NOT NULL, run_id TEXT NOT NULL,
   approved INTEGER, submitted INTEGER NOT NULL, service TEXT);
 CREATE INDEX IF NOT EXISTS go_reviews_team ON go_reviews(team_id,category,id);
 CREATE INDEX IF NOT EXISTS go_reviews_task ON go_reviews(task_id,approved);
+CREATE TABLE IF NOT EXISTS review_outcomes (
+  id INTEGER PRIMARY KEY, team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL, kind TEXT, comment INTEGER NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS review_outcomes_team ON review_outcomes(team_id,at);
+CREATE INDEX IF NOT EXISTS review_outcomes_task ON review_outcomes(task_id);
+CREATE TABLE IF NOT EXISTS lessons_given (
+  task_id TEXT NOT NULL, kind TEXT NOT NULL,
+  team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  at INTEGER NOT NULL, last_review_id INTEGER, PRIMARY KEY(task_id,kind));
+CREATE INDEX IF NOT EXISTS lessons_given_team ON lessons_given(team_id,at);
 CREATE TABLE IF NOT EXISTS turn_usage (
   id INTEGER PRIMARY KEY AUTOINCREMENT, team_id TEXT NOT NULL, member TEXT NOT NULL,
   provider TEXT NOT NULL, usage_mode TEXT NOT NULL, tier INTEGER NOT NULL,
   model TEXT NOT NULL, effort TEXT NOT NULL, input_tokens INTEGER NOT NULL,
   output_tokens INTEGER NOT NULL, created_at INTEGER NOT NULL, run_id TEXT);
 CREATE INDEX IF NOT EXISTS turn_usage_team ON turn_usage(team_id, created_at);
+CREATE INDEX IF NOT EXISTS turn_usage_member ON turn_usage(team_id,member,id);
+CREATE INDEX IF NOT EXISTS turn_usage_time ON turn_usage(created_at);
 CREATE TABLE IF NOT EXISTS quick_replies (
   message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
   reply TEXT NOT NULL, created_at INTEGER NOT NULL);
@@ -119,6 +229,15 @@ CREATE TABLE IF NOT EXISTS org_decisions (
   expires_at INTEGER, payload_hash TEXT NOT NULL DEFAULT '',
   target TEXT NOT NULL DEFAULT '', consumed_at INTEGER);
 CREATE INDEX IF NOT EXISTS org_decisions_status ON org_decisions(status, created_at DESC);
+CREATE TABLE IF NOT EXISTS org_capability_requests (
+  team_id TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+  name_key TEXT NOT NULL, requested_at INTEGER NOT NULL,
+  notified TEXT CHECK(notified IN ('active','blocked')),
+  PRIMARY KEY(team_id,name_key));
+CREATE TABLE IF NOT EXISTS self_changes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, rev INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS org_blockers (
   id TEXT PRIMARY KEY, project_id TEXT, team_id TEXT, task_id TEXT,
   title TEXT NOT NULL, owner TEXT, severity TEXT NOT NULL, status TEXT NOT NULL,
@@ -150,6 +269,56 @@ CREATE TABLE IF NOT EXISTS org_routed_requests (
   idempotency_key TEXT PRIMARY KEY, team_id TEXT NOT NULL,
   message_id TEXT, payload_hash TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS org_goals (
+  id TEXT PRIMARY KEY, parent_id TEXT REFERENCES org_goals(id) ON DELETE CASCADE,
+  owner TEXT NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  level INTEGER NOT NULL, position INTEGER NOT NULL, title TEXT NOT NULL,
+  acceptance TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'open',
+  UNIQUE(owner,level,position),
+  CHECK((level=0 AND parent_id IS NULL AND position=0)
+     OR (level=1 AND parent_id IS NOT NULL AND parent_id<>id AND position>=0)));
+CREATE TABLE IF NOT EXISTS org_goal_watch (
+  goal_id TEXT PRIMARY KEY REFERENCES org_goals(id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS org_goal_reviews (
+  goal_id TEXT NOT NULL REFERENCES org_goal_watch(goal_id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL, PRIMARY KEY(goal_id,task_id));
+CREATE TRIGGER IF NOT EXISTS org_goal_parent BEFORE INSERT ON org_goals WHEN NEW.level=1
+BEGIN
+  SELECT RAISE(ABORT,'invalid milestone parent') WHERE NOT EXISTS (
+    SELECT 1 FROM org_goals WHERE id=NEW.parent_id AND level=0 AND owner=NEW.owner);
+END;
+CREATE TRIGGER IF NOT EXISTS org_goal_identity BEFORE UPDATE OF owner,parent_id,level,id ON org_goals
+BEGIN
+  SELECT RAISE(ABORT,'replace a goal as a unit');
+END;
+-- Snapshot the task identity. Removing a task must not shrink a goal or attach its replacement.
+CREATE TABLE IF NOT EXISTS org_goal_tasks (
+  goal_id TEXT NOT NULL REFERENCES org_goals(id) ON DELETE CASCADE,
+  task_id TEXT NOT NULL, team_id TEXT NOT NULL, number INTEGER NOT NULL, position INTEGER NOT NULL,
+  PRIMARY KEY(goal_id,task_id), UNIQUE(goal_id,position));
+CREATE INDEX IF NOT EXISTS org_goal_tasks_by_task ON org_goal_tasks(task_id,team_id);
+CREATE VIEW IF NOT EXISTS org_goal_members AS
+  SELECT goal_id,task_id,team_id,number FROM org_goal_tasks
+  UNION ALL
+  SELECT g.parent_id,l.task_id,l.team_id,l.number FROM org_goal_tasks l
+  JOIN org_goals g ON g.id=l.goal_id WHERE g.parent_id IS NOT NULL;
+CREATE VIEW IF NOT EXISTS org_goal_progress AS
+  SELECT l.goal_id, COUNT(*) AS total,
+         SUM(CASE WHEN t.status='done' THEN 1 ELSE 0 END) AS done
+  FROM org_goal_members l LEFT JOIN tasks t ON t.id=l.task_id AND t.team_id=l.team_id AND t.number=l.number
+  GROUP BY l.goal_id;
+CREATE TRIGGER IF NOT EXISTS org_goal_missing AFTER DELETE ON tasks
+BEGIN
+  UPDATE org_goals SET status='open'
+  WHERE id IN (SELECT goal_id FROM org_goal_members WHERE task_id=OLD.id);
+END;
+CREATE TABLE IF NOT EXISTS org_workspaces (
+  team_id TEXT NOT NULL, member_id TEXT NOT NULL, task_id TEXT,
+  path TEXT NOT NULL COLLATE NOCASE UNIQUE, branch TEXT NOT NULL, base_commit TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('accepted','ready','indeterminate','archived')),
+  archived INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(team_id,member_id));
 CREATE TABLE IF NOT EXISTS org_runs (
   id TEXT PRIMARY KEY,
   team_id TEXT NOT NULL,
@@ -196,7 +365,8 @@ CREATE TABLE IF NOT EXISTS memories (
   corrected_by TEXT,
   corrected_at INTEGER,
   pinned INTEGER NOT NULL DEFAULT 0,
-  active INTEGER NOT NULL DEFAULT 1);
+  active INTEGER NOT NULL DEFAULT 1,
+  project_only INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS memories_active ON memories(active, pinned, created_at);
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
   text, content='memories', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
@@ -254,6 +424,18 @@ pub struct Spend {
     pub account: String,
     pub cost_usd: f64,
     pub tokens: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsedToday {
+    pub provider: String,
+    pub account: String,
+    pub team: String,
+    pub tokens: i64,
+}
+
+fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
 pub fn this_month() -> String {
@@ -375,11 +557,52 @@ fn perm_from_row(r: &Row) -> rusqlite::Result<PermissionRequest> {
 }
 
 impl Store {
-    /// Runs a write with a bounded total wait on SQLITE_BUSY. Each try gives SQLite up to
-    /// the connection's normal busy timeout (10 s), and all tries share one 10 s deadline,
-    /// so a stuck lock holder can never make a tool call hang longer than before.
+    /// One write that is saved whole or not at all, and waits its turn while the database is busy.
+    /// Inside another write it belongs to that one, and leaves nothing behind when it fails. Pass
+    /// that error on: a full disk has then ended the outer write too.
+    ///
+    /// The write lock is taken before `op`, so `op` runs only once and what it reads is current.
+    /// What cannot be undone (start, stop, wake) belongs after this has returned.
+    /// It never waits longer than the limit of the connection (`wait_at_most`).
+    pub fn write<T>(&self, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        // Whoever opened a delivery connection waits for it, so its own shorter limit counts.
+        let wait = if self.delivery_cancelled.is_some() { busy_timeout_of(&self.conn) } else { self.limit.unwrap_or(BUSY_DEADLINE) };
+        self.write_for(wait, op)
+    }
+
+    fn write_for<T>(&self, wait: Duration, op: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            self.conn.execute_batch("SAVEPOINT part")?;
+            let result = op().and_then(|out| {
+                self.conn.execute_batch("RELEASE part")?;
+                Ok(out)
+            });
+            if result.is_err() {
+                let _ = self.conn.execute_batch("ROLLBACK TO part; RELEASE part");
+            }
+            return result;
+        }
+        let tx = self.retry_write_for(wait, || {
+            Ok(rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?)
+        })?;
+        let out = op()?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Repeats `op` while the database is busy, for at most `BUSY_DEADLINE` in all. For a single
+    /// statement, or for steps that begin their own transaction. Everything else uses `write`.
     pub(crate) fn retry_write<T>(&self, op: impl FnMut() -> Result<T>) -> Result<T> {
-        self.retry_write_for(BUSY_DEADLINE, op)
+        self.retry_write_for(self.limit.unwrap_or(BUSY_DEADLINE), op)
+    }
+
+    /// Limits how long the writes of this connection wait, and returns the limit before. The window
+    /// stands still while it waits, so only its clicks need this.
+    pub fn wait_at_most(&mut self, limit: Option<Duration>) -> Option<Duration> {
+        if let Err(error) = self.conn.busy_timeout(limit.unwrap_or(BUSY_TIMEOUT)) {
+            eprintln!("Busy timeout: {error}");
+        }
+        std::mem::replace(&mut self.limit, limit)
     }
 
     fn retry_write_for<T>(&self, deadline: Duration, mut op: impl FnMut() -> Result<T>) -> Result<T> {
@@ -395,7 +618,10 @@ impl Store {
                     return Err(e);
                 }
             }
-            let per_try = left.min(configured).max(Duration::from_millis(1));
+            // SQLite's own waits grow and end late on Windows. A click asks often instead, so it
+            // continues as soon as the other write is done and never waits past its limit.
+            let click = deadline <= CLICK_WAIT;
+            let per_try = if click { Duration::ZERO } else { left.min(configured).max(Duration::from_millis(1)) };
             let _ = self.conn.busy_timeout(per_try);
             match op() {
                 Ok(v) => {
@@ -410,7 +636,7 @@ impl Store {
                         return Err(last_busy.take().unwrap_or_else(|| anyhow!("database busy")));
                     }
                     attempt += 1;
-                    let pause = Duration::from_millis(25u64 << (attempt - 1).min(4));
+                    let pause = Duration::from_millis(if click { 2 } else { 25u64 << (attempt - 1).min(4) });
                     std::thread::sleep(pause.min(left));
                 }
                 Err(e) => {
@@ -422,6 +648,14 @@ impl Store {
     }
 
     pub fn open(path: &Path) -> Result<Store> {
+        let kept = match crate::selfbuild::release::lost(path) {
+            None => crate::profile_backup::rescue::missing(path)
+                .with_context(|| format!("Kan inte öppna databasen {}", path.display()))?,
+            kept => kept,
+        };
+        if let Some(kept) = kept {
+            bail!("Antons datafil saknas, så han stannade i stället för att börja om tomt. En kopia finns här: {}. Öppna Anton, så kan du välja att använda den.", kept.display());
+        }
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("Kan inte skapa mappen {}", dir.display()))?;
@@ -429,7 +663,8 @@ impl Store {
         let conn = Connection::open(path)
             .with_context(|| format!("Kan inte öppna databasen {}", path.display()))?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        let store = Store { conn, path: path.to_path_buf() };
+        let schema_guard = crate::migration::prepare(&conn, path, BUSY_DEADLINE)?;
+        let store = Store { conn, path: path.to_path_buf(), delivery_cancelled: None, device_request: None, sent_drafts: None, phone_place: None, limit: None };
         store.retry_write(|| {
             // Most opens find WAL already on; asking for it again wants a lock we do not need.
             let mode: String = store.conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap_or_default();
@@ -437,12 +672,62 @@ impl Store {
                 store.conn.pragma_update(None, "journal_mode", "WAL")?;
             }
             store.conn.pragma_update(None, "synchronous", "NORMAL")?;
+            // After one large write the log file would keep its size for as long as Anton runs.
+            store.conn.pragma_update(None, "journal_size_limit", WAL_LIMIT)?;
             store.conn.pragma_update(None, "foreign_keys", "ON")?;
             store.conn.execute_batch(SCHEMA)?;
             Ok(())
         })?;
-        store.retry_write(|| store.migrate())?;
+        store.retry_write(|| {
+            store.migrate()?;
+            crate::supervisor::learning::install(&store)
+        })?;
+        if schema_guard.is_some() {
+            // Lessons only advise. Never keep the owner out of the profile for them.
+            if let Err(error) = store.retry_write(|| crate::lessons::learn_from_history(&store)) {
+                eprintln!("Lessons from history: {error:#}");
+            }
+            store.retry_write(|| {
+                store.conn.pragma_update(None, "user_version", crate::migration::VERSION)?;
+                Ok(())
+            })?;
+        }
         Ok(store)
+    }
+
+    /// A background send uses an initialized profile. Never recreate, migrate
+    /// or change the journal of a profile while the window is closing.
+    pub fn open_delivery(path: &Path, cancelled: Arc<AtomicBool>) -> Result<Store> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.busy_timeout(Duration::from_secs(3))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Ok(Store { conn, path: path.to_owned(), delivery_cancelled: Some(cancelled), device_request: None, sent_drafts: None, phone_place: None, limit: None })
+    }
+
+    pub(crate) fn check_delivery(&self) -> Result<()> {
+        if self.delivery_cancelled.as_ref().is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            bail!("Meddelandet avbröts.");
+        }
+        Ok(())
+    }
+
+    /// Open an existing profile without schema work or write permissions.
+    /// Background observers can use a short timeout and retain the last good view.
+    pub fn open_reader(path: &Path, timeout: Duration) -> Result<Store> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(timeout)?;
+        Ok(Store { conn, path: path.to_owned(), delivery_cancelled: None, device_request: None, sent_drafts: None, phone_place: None, limit: None })
+    }
+
+    /// Keep a full display refresh on one committed version, even if a model
+    /// writes to the board between the summary and the conversation queries.
+    pub fn read_snapshot<T>(&self, read: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn, rusqlite::TransactionBehavior::Deferred,
+        )?;
+        let view = read(self)?;
+        tx.commit()?;
+        Ok(view)
     }
 
     pub fn open_in_memory() -> Result<Store> {
@@ -450,7 +735,7 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
-        let store = Store { conn, path: PathBuf::from(":memory:") };
+        let store = Store { conn, path: PathBuf::from(":memory:"), delivery_cancelled: None, device_request: None, sent_drafts: None, phone_place: None, limit: None };
         store.migrate()?;
         Ok(store)
     }
@@ -469,16 +754,33 @@ impl Store {
     }
 
     fn migrate(&self) -> Result<()> {
-        if self.get_meta("migrated_all_plugins_v1").is_none() {
-            self.conn
-                .execute("UPDATE teams SET isolate_plugins=0 WHERE isolate_plugins!=0", [])?;
-            self.set_meta("migrated_all_plugins_v1", "1")?;
+        if self.read_meta("migrated_all_plugins_v1")?.is_none() {
+            self.write(|| {
+                self.conn.execute("UPDATE teams SET isolate_plugins=0 WHERE isolate_plugins!=0", [])?;
+                self.set_meta("migrated_all_plugins_v1", "1")
+            })?;
         }
+        // Before the memory import, which writes this column.
+        self.retry_write(|| {
+            let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Deferred)?;
+            if !self.has_column("memories", "project_only")? {
+                tx.execute("ALTER TABLE memories ADD COLUMN project_only INTEGER NOT NULL DEFAULT 0", [])?;
+            }
+            Ok(tx.commit()?)
+        })?;
         crate::memory::migrate_if_needed(self)?;
         self.retry_write(|| {
             // Normal opens only inspect the schema. Upgrade to a writer on actual DDL.
             // A concurrent migration can invalidate our snapshot; retry_write rechecks it.
             let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Deferred)?;
+            let install_tree = !self.has_column("tasks", "goal_id")?;
+            if install_tree {
+                tx.execute("ALTER TABLE tasks ADD COLUMN goal_id TEXT REFERENCES org_goals(id) ON DELETE SET NULL", [])?;
+            }
+            tx.execute_batch(include_str!("roadmap/links.sql"))?;
+            if install_tree || tx.query_row("PRAGMA user_version", [], |row| row.get::<_,i64>(0))? == 0 {
+                crate::roadmap::tree::import_legacy(&tx)?;
+            }
             if !self.has_column("org_events", "payload_hash")? {
                 tx.execute(
                     "ALTER TABLE org_events ADD COLUMN payload_hash TEXT NOT NULL DEFAULT ''",
@@ -497,11 +799,22 @@ impl Store {
             if !self.has_column("tasks", "checkout_at")? {
                 tx.execute("ALTER TABLE tasks ADD COLUMN checkout_at INTEGER", [])?;
             }
+            tx.execute_batch(TASK_INDEXES)?;
             if !self.has_column("turn_usage", "run_id")? {
                 tx.execute("ALTER TABLE turn_usage ADD COLUMN run_id TEXT", [])?;
             }
+            if !self.has_column("night_jobs", "deferred_until")? {
+                tx.execute("ALTER TABLE night_jobs ADD COLUMN deferred_until INTEGER", [])?;
+            }
+            if !self.has_column("night_jobs", "source_team")? {
+                tx.execute("ALTER TABLE night_jobs ADD COLUMN source_team TEXT", [])?;
+            }
             if !self.has_column("go_reviews", "service")? {
                 tx.execute("ALTER TABLE go_reviews ADD COLUMN service TEXT", [])?;
+            }
+            if !self.has_column("lessons_given", "last_review_id")? {
+                // Earlier writers did not record the order of reviews and warnings within one millisecond.
+                tx.execute("ALTER TABLE lessons_given ADD COLUMN last_review_id INTEGER", [])?;
             }
             tx.execute("CREATE INDEX IF NOT EXISTS turn_usage_run ON turn_usage(run_id)", [])?;
             if !self.has_column("org_runs", "owner_identity")? {
@@ -534,10 +847,15 @@ impl Store {
             if !self.has_column("org_verified_results", "commit_author")? {
                 tx.execute("ALTER TABLE org_verified_results ADD COLUMN commit_author TEXT NOT NULL DEFAULT ''", [])?;
             }
+            // Existing profiles may have task retirement without project
+            // retirement. The idempotent batch writes only missing objects.
+            tx.execute_batch(include_str!("review_proof/current.sql"))?;
+            tx.execute_batch(include_str!("store/revisions.sql"))?;
             tx.commit()?;
             Ok(())
         })?;
-        Ok(())
+        self.retry_write(|| crate::supervisor::accounts::release_rotated(self))?;
+        self.retry_write(|| crate::night::take_over_assignments(self))
     }
 
     pub fn path(&self) -> &Path {
@@ -558,48 +876,49 @@ impl Store {
 
     // ---------- meta ----------
     pub fn get_meta(&self, key: &str) -> Option<String> {
-        self.conn
-            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-            .optional()
-            .ok()
-            .flatten()
+        self.read_meta(key).ok().flatten()
+    }
+    /// For values that protect the owner: a failed read must not look like a missing value.
+    pub fn read_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0)).optional()?)
     }
     /// Atomically reads, merges and writes one meta entry in an IMMEDIATE transaction,
     /// so concurrent quota probes/live writers cannot overwrite each other.
+    /// Inside another write it belongs to that one.
     pub fn with_meta<T>(&self, key: &str, f: impl FnOnce(Option<String>) -> (Option<String>, T)) -> Result<T> {
-        let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
-        let current: Option<String> = tx
-            .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-            .optional()?;
-        let (next, out) = f(current);
-        if let Some(value) = next {
-            tx.execute(
-                "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                params![key, value],
-            )?;
-        }
-        tx.commit()?;
-        Ok(out)
+        self.write(|| {
+            let (next, out) = f(self.read_meta(key)?);
+            if let Some(value) = next {
+                self.set_meta(key, &value)?;
+            }
+            Ok(out)
+        })
     }
 
     /// Short interactive operations must commit as a unit or leave the draft intact.
-    pub(crate) fn try_interactive_write<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
-        let timeout = busy_timeout_of(&self.conn);
-        self.conn.busy_timeout(Duration::ZERO)?;
-        let result = (|| {
-            let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
-            let result = write()?;
-            tx.commit()?;
-            Ok(result)
-        })();
-        self.conn.busy_timeout(timeout)?;
-        match result {
-            Err(e) if is_busy_anyhow(&e) => anyhow::bail!("Databasen är upptagen. Ändringen sparades inte. Försök igen."),
-            other => other,
+    pub fn try_interactive_write<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.delivery_cancelled.is_some() {
+            return self.write(|| {
+                self.check_delivery()?;
+                write()
+            });
+        }
+        self.write_within(CLICK_WAIT, write)?.ok_or_else(|| anyhow!(NOT_SAVED))
+    }
+
+    /// Returning None lets a later frame retry a nonessential write.
+    pub(crate) fn try_write_now<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        self.write_within(Duration::ZERO, write)
+    }
+
+    fn write_within<T>(&self, wait: Duration, write: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+        match self.write_for(wait, write) {
+            Err(e) if is_busy_anyhow(&e) => Ok(None),
+            other => other.map(Some),
         }
     }
 
-    /// A read receipt is retried by the next frame when another connection owns
+    /// An autosave is retried by the next frame when another connection owns
     /// the write lock. Restore the regular timeout for durable user actions.
     pub fn try_set_meta(&self, key: &str, value: &str) -> Result<bool> {
         let timeout = busy_timeout_of(&self.conn);
@@ -648,15 +967,36 @@ impl Store {
         Ok(())
     }
 
-    pub fn delete_account(&self, id: &str) -> Result<()> {
-        self.conn.execute("UPDATE members SET account_id=NULL WHERE account_id=?1", [id])?;
-        self.conn.execute("DELETE FROM accounts WHERE id=?1", [id])?;
+    pub fn rename_account(&self, id: &str, name: &str) -> Result<()> {
+        if name.trim().is_empty() {
+            bail!("Kontot behöver ett namn");
+        }
+        self.conn.execute("UPDATE accounts SET name=?2 WHERE id=?1", params![id, name.trim()])?;
         Ok(())
+    }
+
+    pub fn delete_account(&self, id: &str) -> Result<()> {
+        self.write(|| {
+            let teams = self.conn.prepare(
+                "SELECT team_id FROM members WHERE name='reviewer' AND account_id=?1"
+            )?.query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let users = self.conn.prepare("SELECT id FROM members WHERE account_id=?1")?
+                .query_map([id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for member in users {
+                crate::supervisor::accounts::leave_session(self, &member)?;
+            }
+            self.conn.execute("UPDATE members SET account_id=NULL WHERE account_id=?1", [id])?;
+            self.conn.execute("DELETE FROM accounts WHERE id=?1", [id])?;
+            for team in teams {
+                crate::review_proof::roster::account_removed(self, &team)?;
+            }
+            Ok(())
+        })
     }
 
     // ---------- teams ----------
     pub fn teams(&self) -> Result<Vec<Team>> {
-        Ok(self.workspaces()?.into_iter().filter(|t| t.id != crate::assistant::ID).collect())
+        Ok(self.workspaces()?.into_iter().filter(|t| !crate::assistant::is_direct(&t.id)).collect())
     }
 
     /// Runtime and chat views also need the owner's direct conversation.
@@ -691,13 +1031,20 @@ impl Store {
 
     /// Creates a team with its lead and members in one transaction.
     pub fn create_team(&mut self, team: &Team, members: &[Member]) -> Result<()> {
-        if team.id == crate::assistant::ID {
+        self.write(|| Self::create_team_in(&self.conn, team, members))
+    }
+
+    pub(crate) fn create_team_in(tx: &Connection, team: &Team, members: &[Member]) -> Result<()> {
+        if crate::assistant::is_direct(&team.id) {
             bail!("Huvudchatten är reserverad för Anton");
         }
         if team.name.trim().is_empty() {
             bail!("Teamet behöver ett namn");
         }
-        if self.team_by_name(team.name.trim())?.is_some() {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM teams WHERE name=?1)", [team.name.trim()], |r| r.get(0),
+        )?;
+        if exists {
             bail!("Det finns redan ett team som heter \"{}\"", team.name.trim());
         }
         let leads = members.iter().filter(|m| m.is_lead).count();
@@ -711,11 +1058,14 @@ impl Store {
                 bail!("Namnet \"{}\" finns två gånger i teamet", m.name);
             }
         }
-        self.insert_workspace(team, members)
+        Self::insert_workspace_in(tx, team, members)
     }
 
-    pub(crate) fn insert_workspace(&mut self, team: &Team, members: &[Member]) -> Result<()> {
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    pub(crate) fn insert_workspace(&self, team: &Team, members: &[Member]) -> Result<()> {
+        self.write(|| Self::insert_workspace_in(&self.conn, team, members))
+    }
+
+    pub(crate) fn insert_workspace_in(tx: &Connection, team: &Team, members: &[Member]) -> Result<()> {
         tx.execute(
             &format!("INSERT INTO teams({TEAM_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7)"),
             params![
@@ -729,9 +1079,8 @@ impl Store {
             ],
         )?;
         for m in members {
-            Self::insert_member_tx(&tx, m)?;
+            Self::insert_member_tx(tx, m)?;
         }
-        tx.commit()?;
         Ok(())
     }
 
@@ -776,13 +1125,88 @@ impl Store {
     }
 
     pub fn delete_team(&self, id: &str) -> Result<()> {
-        if id == crate::assistant::ID {
+        // A thread can have a merge, discard or undo that was cut off, with the project's files moved
+        // aside. Whoever lets the owner delete threads must first call `threads::changes::mend`, and
+        // refuse while it returns false.
+        if crate::assistant::is_direct(id) {
             bail!("Huvudchatten kan inte tas bort som ett team");
         }
-        self.conn.execute("DELETE FROM logs WHERE team_id=?1", [id])?;
-        self.conn.execute("DELETE FROM permissions WHERE team_id=?1", [id])?;
-        self.conn.execute("DELETE FROM teams WHERE id=?1", [id])?;
+        self.delete_workspace(id, |_| Ok(()))
+    }
+
+    /// Deletes a workspace of any kind. `also` runs in the same transaction, before the team is gone.
+    /// Everything the owner can see goes at once. Only the activity log, which can be large, goes after it.
+    pub(crate) fn delete_workspace(&self, id: &str, also: impl FnOnce(&Connection) -> Result<()>) -> Result<()> {
+        self.write(|| {
+            let tx = &self.conn;
+            // Settings and state use the id of the team or a member as one part of the key.
+            tx.execute(
+                "DELETE FROM meta WHERE EXISTS(
+                   SELECT 1 FROM (SELECT ?1 AS id UNION ALL SELECT id FROM members WHERE team_id=?1) gone
+                   WHERE instr(':'||meta.key||':', ':'||gone.id||':')>0)", [id])?;
+            // Not org_workspaces: the folders remain on disk, and this is the only list of them.
+            for table in ["permissions", "org_runs", "org_run_brakes", "org_events", "org_verified_results",
+                "org_blockers", "org_decisions", "org_routed_requests"] {
+                tx.execute(&format!("DELETE FROM {table} WHERE team_id=?1"), [id])?;
+            }
+            tx.execute("DELETE FROM org_budgets WHERE scope_type='team' AND scope_id=?1", [id])?;
+            tx.execute("DELETE FROM owner_lessons WHERE scope=?1", [id])?;
+            also(tx)?;
+            tx.execute("DELETE FROM teams WHERE id=?1", [id])?;
+            self.set_meta(&format!("{LOGS_TO_REMOVE}{id}"), "1")
+        })?;
+        // The workspace is gone now. What cannot be removed here goes at the next start.
+        if let Err(error) = self.finish_removals() {
+            eprintln!("Activity log of a removed project: {error:#}");
+        }
         Ok(())
+    }
+
+    /// Removes the activity log of workspaces that are gone, also after a crash in the middle.
+    /// Small batches with a pause, so the owner's clicks and the agents' writes get in between.
+    pub(crate) fn finish_removals(&self) -> Result<()> {
+        let gone: Vec<String> = self.conn.prepare("SELECT substr(key,length(?1)+1) FROM meta WHERE substr(key,1,length(?1))=?1")?
+            .query_map([LOGS_TO_REMOVE], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        for id in gone {
+            while self.retry_write(|| Ok(self.conn.execute(
+                "DELETE FROM logs WHERE id IN (SELECT id FROM logs WHERE team_id=?1 LIMIT 500)", [&id],
+            )?))? == 500 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.retry_write(|| Ok(self.conn.execute("DELETE FROM meta WHERE key=?1", [format!("{LOGS_TO_REMOVE}{id}")])?))?;
+        }
+        Ok(())
+    }
+
+    /// Removes activity rows that are both older than 30 days and not among the team's newest
+    /// 2,000. Small batches, so agents that write only wait a moment.
+    pub(crate) fn prune_logs(&self, now: i64) -> Result<usize> {
+        const KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+        const KEEP_ROWS: i64 = 2000;
+        let teams: Vec<String> = self.conn.prepare("SELECT DISTINCT team_id FROM logs")?
+            .query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut removed = 0;
+        for team in teams {
+            let edge: Option<i64> = self.conn.query_row(
+                "SELECT id FROM logs WHERE team_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2", params![team, KEEP_ROWS - 1], |r| r.get(0),
+            ).optional()?;
+            let Some(edge) = edge else { continue };
+            loop {
+                // Row numbers follow time, so only the oldest 500 are looked at. To search for old rows
+                // among all the newer ones would hold up everyone who wants to write.
+                let n = self.retry_write(|| Ok(self.conn.execute(
+                    "DELETE FROM logs WHERE id IN (SELECT id FROM (SELECT id,created_at FROM logs
+                       WHERE team_id=?1 AND id<?2 ORDER BY id LIMIT 500) WHERE created_at<?3)",
+                    params![team, edge, now - KEEP_MS],
+                )?))?;
+                removed += n;
+                // Fewer than 500 can also mean a row in between that the clock dated ahead.
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(removed)
     }
 
     // ---------- members ----------
@@ -826,7 +1250,7 @@ impl Store {
     }
 
     pub fn add_member(&self, m: &Member) -> Result<()> {
-        if m.team_id == crate::assistant::ID {
+        if crate::assistant::is_direct(&m.team_id) {
             bail!("Bara Anton deltar i huvudchatten");
         }
         crate::portable::validate_member_name(&m.name)?;
@@ -836,85 +1260,144 @@ impl Store {
         if m.is_lead {
             bail!("Teamet har redan en lead");
         }
-        Self::insert_member_tx(&self.conn, m)
+        crate::review_proof::roster::edit(self, &m.team_id, || Self::insert_member_tx(&self.conn, m))
     }
 
     pub fn update_member(&self, m: &Member) -> Result<()> {
+        crate::review_proof::roster::edit(self, &m.team_id, || self.edit_member(m))
+    }
+
+    fn edit_member(&self, m: &Member) -> Result<()> {
+        let current = self.member(&m.id)?;
+        if current.team_id != m.team_id {
+            bail!("The member belongs to another team.");
+        }
         crate::portable::validate_member_name(&m.name)?;
         if let Some(other) = self.member_by_name(&m.team_id, &m.name)? {
             if other.id != m.id {
                 bail!("Det finns redan en medlem som heter \"{}\"", m.name);
             }
         }
+        if current.name != m.name.trim() {
+            self.rename_member(&current, m.name.trim())?;
+        }
+        // Use the same whitespace rules as review admission. A pasted marker
+        // after a line break is already present and must not be added twice.
+        let protected = (current.is_lead
+            && crate::adaptive::managed(&current.prompt)
+            && !crate::adaptive::managed(&m.prompt))
+            .then(|| format!("{} {}", crate::templates::NEON_GATE, m.prompt));
         self.conn.execute(
-            "UPDATE members SET name=?2,
-             prompt=CASE WHEN is_lead=1 AND instr(trim(prompt),?10)=1 AND instr(trim(?3),?10)<>1
-                         THEN ?10||' '||?3 ELSE ?3 END,
+            "UPDATE members SET name=?2, prompt=?3,
              provider=?4, model=?5, effort=?6, account_id=?7, worktree=?8, position=?9 WHERE id=?1",
             params![
                 m.id,
                 m.name.trim(),
-                m.prompt,
+                protected.as_deref().unwrap_or(m.prompt.as_str()),
                 m.provider.as_str(),
                 m.model,
                 m.effort.as_str(),
                 m.account_id,
                 m.worktree as i64,
                 m.position,
-                crate::templates::NEON_GATE
             ],
         )?;
+        // A session keeps what it has read, so it cannot go on with a model that may not read a restricted folder.
+        let narrower = crate::adaptive::check_turn(crate::adaptive::RESTRICTED, "", &current).is_ok()
+            && crate::adaptive::check_turn(crate::adaptive::RESTRICTED, "", m).is_err();
+        if narrower || (current.provider, &current.account_id) != (m.provider, &m.account_id) {
+            crate::supervisor::accounts::leave_session(self, &m.id)?;
+        }
         Ok(())
     }
 
-    pub fn delete_member(&self, id: &str) -> Result<()> {
+    /// Work, locks, approvals and history belong to a name, so they follow it. A running agent
+    /// knows itself by the old name until it stops.
+    fn rename_member(&self, current: &Member, name: &str) -> Result<()> {
+        if self.runtime(&current.id).status.is_busy() {
+            bail!("{} arbetar nu. Stoppa agenten innan du byter namn.", current.name);
+        }
+        for (table, column) in [
+            ("tasks", "assignee"), ("tasks", "checkout_by"), ("permissions", "member"),
+            ("org_runs", "member"), ("turn_usage", "member"), ("logs", "member"),
+        ] {
+            self.conn.execute(
+                &format!("UPDATE {table} SET {column}=?3 WHERE team_id=?1 AND {column}=?2 COLLATE NOCASE"),
+                params![current.team_id, current.name, name],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The member, when it may be removed from its team.
+    pub(crate) fn removable_member(&self, id: &str) -> Result<Member> {
         let m = self.member(id)?;
-        if m.team_id == crate::assistant::ID {
+        if crate::assistant::is_direct(&m.team_id) {
             bail!("Anton kan inte tas bort från huvudchatten");
         }
         if m.is_lead {
             bail!("Leaden kan inte tas bort. Byt modell eller prompt i stället.");
         }
-        self.conn.execute("DELETE FROM members WHERE id=?1", [id])?;
-        Ok(())
+        Ok(m)
+    }
+
+    /// Only the record. `Supervisor::remove_member` stops the agent first.
+    pub(crate) fn delete_member(&self, id: &str) -> Result<()> {
+        let m = self.removable_member(id)?;
+        crate::review_proof::roster::edit(self, &m.team_id, || {
+            self.conn.execute("DELETE FROM members WHERE id=?1", [id])?;
+            self.conn.execute(
+                "UPDATE tasks SET checkout_by=NULL, checkout_at=NULL WHERE team_id=?1 AND checkout_by=?2 COLLATE NOCASE",
+                params![m.team_id, m.name],
+            )?;
+            Ok(())
+        })
     }
 
     /// Replaces all non-lead members (members JSON import). The lead is kept.
-    pub fn replace_members(&mut self, team_id: &str, incoming: &[PortableMember]) -> Result<Vec<String>> {
-        let mut warnings = Vec::new();
-        let lead = self.lead(team_id)?;
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM members WHERE team_id=?1 AND is_lead=0", [team_id])?;
-        let mut pos = 1;
-        for p in incoming {
-            if p.is_lead() || p.name.eq_ignore_ascii_case(&lead.name) {
-                warnings.push(format!("{} hoppades över: leaden byts inte via JSON", p.name));
-                continue;
+    /// `Supervisor::replace_members` stops the agents first.
+    pub(crate) fn replace_members(&mut self, team_id: &str, incoming: &[PortableMember]) -> Result<Vec<String>> {
+        crate::review_proof::roster::edit(self, team_id, || {
+            let mut warnings = Vec::new();
+            let lead = self.lead(team_id)?;
+            self.conn.execute("DELETE FROM members WHERE team_id=?1 AND is_lead=0", [team_id])?;
+            let mut pos = 1;
+            for p in incoming {
+                if p.is_lead() || p.name.eq_ignore_ascii_case(&lead.name) {
+                    warnings.push(format!("{} hoppades över: leaden byts inte via JSON", p.name));
+                    continue;
+                }
+                let (m, w) = p.to_member(team_id, pos);
+                warnings.extend(w);
+                Self::insert_member_tx(&self.conn, &m)?;
+                pos += 1;
             }
-            let (m, w) = p.to_member(team_id, pos);
-            warnings.extend(w);
-            Self::insert_member_tx(&tx, &m)?;
-            pos += 1;
-        }
-        tx.commit()?;
-        Ok(warnings)
+            Ok(warnings)
+        })
     }
 
     // ---------- runtime ----------
     pub fn runtime(&self, member_id: &str) -> MemberRuntime {
-        self.conn
+        self.read_runtime(member_id).unwrap_or_else(|_| MemberRuntime { member_id: member_id.to_string(), ..Default::default() })
+    }
+
+    /// For what is written back: a failed read must not replace the row with an empty one.
+    fn read_runtime(&self, member_id: &str) -> Result<MemberRuntime> {
+        Ok(self.conn
             .query_row(
                 &format!("SELECT {RUNTIME_COLS} FROM runtime WHERE member_id=?1"),
                 [member_id],
                 runtime_from_row,
             )
-            .optional()
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| MemberRuntime { member_id: member_id.to_string(), ..Default::default() })
+            .optional()?
+            .unwrap_or_else(|| MemberRuntime { member_id: member_id.to_string(), ..Default::default() }))
     }
 
     pub fn put_runtime(&self, rt: &MemberRuntime) -> Result<()> {
+        self.write_runtime_at(rt, now_ms())
+    }
+
+    fn write_runtime_at(&self, rt: &MemberRuntime, at: i64) -> Result<()> {
         self.conn.execute(
             &format!(
                 "INSERT INTO runtime({RUNTIME_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
@@ -934,17 +1417,32 @@ impl Store {
                 rt.input_tokens,
                 rt.output_tokens,
                 rt.cost_usd,
-                now_ms()
+                at
             ],
         )?;
         Ok(())
     }
 
     pub fn update_runtime(&self, member_id: &str, f: impl FnOnce(&mut MemberRuntime)) -> Result<MemberRuntime> {
-        let mut rt = self.runtime(member_id);
-        f(&mut rt);
-        self.put_runtime(&rt)?;
-        Ok(rt)
+        self.update_runtime_quietly(member_id, |rt| {
+            f(rt);
+            rt.updated_at = now_ms();
+        })
+    }
+
+    /// Like `update_runtime`, but `updated_at` moves only if `f` moves it. A paused agent starts on
+    /// messages newer than `updated_at`, so clean-up after a stop must leave it alone.
+    pub(crate) fn update_runtime_quietly(
+        &self, member_id: &str, f: impl FnOnce(&mut MemberRuntime),
+    ) -> Result<MemberRuntime> {
+        // An ending turn and its replacement can update the same row from two connections,
+        // so the row is read under the write lock.
+        self.write(|| {
+            let mut rt = self.read_runtime(member_id)?;
+            f(&mut rt);
+            self.write_runtime_at(&rt, rt.updated_at)?;
+            Ok(rt)
+        })
     }
 
     /// Every runtime row that claims to be live but whose process is gone is reset.
@@ -957,22 +1455,31 @@ impl Store {
         let mut st = self.conn.prepare(&format!("SELECT {RUNTIME_COLS} FROM runtime"))?;
         let rows: Vec<MemberRuntime> =
             st.query_map([], runtime_from_row)?.collect::<rusqlite::Result<_>>()?;
-        let mut fixed = 0;
-        for mut rt in rows {
-            let alive = rt.pid.map(|pid| is_owned(&rt.member_id, pid)).unwrap_or(false);
-            if rt.status != RunStatus::Offline && !alive {
-                rt.status = RunStatus::Offline;
-                rt.pid = None;
-                rt.activity = String::new();
-                self.put_runtime(&rt)?;
-                fixed += 1;
-            }
+        // The processes are looked up before the lock is taken, because that can be slow.
+        let gone: Vec<MemberRuntime> = rows.into_iter()
+            // A pause or an error lasts over a restart. Otherwise the next start repeats the failed work by itself.
+            .filter(|rt| if rt.status.halted() { rt.pid.is_some() } else { rt.status != RunStatus::Offline })
+            .filter(|rt| !rt.pid.is_some_and(|pid| is_owned(&rt.member_id, pid)))
+            .collect();
+        let asked: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM permissions WHERE state='pending')", [], |r| r.get(0))?;
+        crate::review_proof::forget_unfinished(self)?;
+        // Also a write that changes nothing waits for other programs, and the start waits for this.
+        if gone.is_empty() && !asked {
+            return Ok(0);
         }
-        self.conn.execute(
-            "UPDATE permissions SET state='expired' WHERE state='pending'",
-            [],
-        )?;
-        Ok(fixed)
+        self.write(|| {
+            for rt in &gone {
+                let mut rt = rt.clone();
+                rt.pid = None;
+                if !rt.status.halted() {
+                    rt.status = RunStatus::Offline;
+                    rt.activity.clear();
+                }
+                self.put_runtime(&rt)?;
+            }
+            self.conn.execute("UPDATE permissions SET state='expired' WHERE state='pending'", [])?;
+            Ok(gone.len())
+        })
     }
 
     // ---------- tasks ----------
@@ -981,6 +1488,14 @@ impl Store {
             "SELECT {TASK_COLS} FROM tasks WHERE team_id=?1 ORDER BY number"
         ))?;
         let rows = st.query_map([team_id], task_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn pending_reviews(&self, team: &str) -> Result<Vec<Task>> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM tasks WHERE team_id=?1 AND status='review' ORDER BY number"
+        ))?;
+        let rows = st.query_map([team], task_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -1010,53 +1525,60 @@ impl Store {
         assignee: Option<&str>,
         created_by: &str,
     ) -> Result<Task> {
-        self.retry_write(|| {
-            if title.trim().is_empty() {
-                bail!("Uppgiften behöver en titel");
-            }
-            // Take the write lock before reading MAX(number), so two agents creating tasks at
-            // the same time cannot both allocate the same number.
-            let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
-            let number: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(number),0)+1 FROM tasks WHERE team_id=?1",
-                [team_id],
-                |r| r.get(0),
-            )?;
-            let now = now_ms();
-            let t = Task {
-                id: new_id(),
-                team_id: team_id.to_string(),
-                number,
-                title: title.trim().to_string(),
-                description: description.to_string(),
-                status: TaskStatus::Todo,
-                assignee: assignee.map(str::to_string).filter(|s| !s.trim().is_empty()),
-                created_by: created_by.to_string(),
-                created_at: now,
-                updated_at: now,
-                checkout_by: None,
-                checkout_at: None,
-            };
-            tx.execute(
-                &format!("INSERT INTO tasks({TASK_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
-                params![
-                    t.id,
-                    t.team_id,
-                    t.number,
-                    t.title,
-                    t.description,
-                    t.status.as_str(),
-                    t.assignee,
-                    t.created_by,
-                    t.created_at,
-                    t.updated_at,
-                    t.checkout_by,
-                    t.checkout_at
-                ],
-            )?;
-            tx.commit()?;
-            Ok(t)
-        })
+        self.write(|| Self::insert_task(&self.conn, team_id, title, description, assignee, created_by))
+    }
+
+    /// The caller reserves the writer before numbering the task, so creating
+    /// its inbox message and any follow-up can be committed as one operation.
+    pub(crate) fn insert_task(
+        tx: &Connection,
+        team_id: &str,
+        title: &str,
+        description: &str,
+        assignee: Option<&str>,
+        created_by: &str,
+    ) -> Result<Task> {
+        if title.trim().is_empty() {
+            bail!("Uppgiften behöver en titel");
+        }
+        let number: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(number),0)+1 FROM tasks WHERE team_id=?1",
+            [team_id],
+            |r| r.get(0),
+        )?;
+        let now = now_ms();
+        let t = Task {
+            id: new_id(),
+            team_id: team_id.to_string(),
+            number,
+            title: title.trim().to_string(),
+            description: description.to_string(),
+            status: TaskStatus::Todo,
+            assignee: assignee.map(str::to_string).filter(|s| !s.trim().is_empty()),
+            created_by: created_by.to_string(),
+            created_at: now,
+            updated_at: now,
+            checkout_by: None,
+            checkout_at: None,
+        };
+        tx.execute(
+            &format!("INSERT INTO tasks({TASK_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)"),
+            params![
+                t.id,
+                t.team_id,
+                t.number,
+                t.title,
+                t.description,
+                t.status.as_str(),
+                t.assignee,
+                t.created_by,
+                t.created_at,
+                t.updated_at,
+                t.checkout_by,
+                t.checkout_at
+            ],
+        )?;
+        Ok(t)
     }
 
     // Called inside update_task_checked's write transaction. The marker orders review
@@ -1070,9 +1592,12 @@ impl Store {
         let reviewer = self.member_by_name(&current.team_id, "reviewer")?
             .filter(|m| crate::adaptive::SERVICES.contains(&m.provider) && !m.is_lead)
             .ok_or_else(|| anyhow!("Endast granskaren får begära rättningar."))?;
+        if !crate::review_proof::automatic::selected(self, &reviewer)? {
+            bail!("Only the active reviewer on the selected service can request changes.");
+        }
         let developer = self.member_by_name(&current.team_id, "developer")?
-            .filter(|m| m.provider == Provider::OpenCode && m.model == crate::adaptive::FLASH)
-            .ok_or_else(|| anyhow!("Teamet saknar DeepSeek Flash-utvecklare."))?;
+            .filter(|m| !m.is_lead)
+            .ok_or_else(|| anyhow!("Teamet saknar en utvecklare med namnet developer."))?;
         if next.assignee.as_deref() != Some(&developer.name) || next.status != TaskStatus::Todo {
             bail!("Returnera med status todo och developer som ansvarig.");
         }
@@ -1097,12 +1622,12 @@ impl Store {
 
     fn check_independent_review(&self, next: &Task, actor: &str, proof: Option<&str>) -> Result<()> {
         let current = self.task(&next.id)?;
-        let enabled: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM members WHERE team_id=?1 AND is_lead=1 AND instr(trim(prompt),?2)=1)",
-            params![current.team_id, crate::templates::NEON_GATE],
+        let prompt: String = self.conn.query_row(
+            "SELECT prompt FROM members WHERE team_id=?1 AND is_lead=1",
+            [&current.team_id],
             |r| r.get(0),
         )?;
-        if !enabled {
+        if !crate::adaptive::managed(&prompt) {
             return Ok(());
         }
         let reviewer = self.member_by_name(&current.team_id, "reviewer")?
@@ -1110,19 +1635,25 @@ impl Store {
             .ok_or_else(|| anyhow!("Teamet behöver en granskare via Neon, Claude eller Codex med namnet reviewer."))?;
         let changed = next.title.trim() != current.title || next.description != current.description;
         if next.status == TaskStatus::Done {
-            if actor != reviewer.name || current.status != TaskStatus::Review || changed {
-                bail!("Bara granskare via Neon, Claude eller Codexn får godkänna en oförändrad uppgift i review.");
+            if !crate::review_proof::automatic::selected(self, &reviewer)? {
+                bail!("Only the active reviewer on the selected service can approve.");
             }
-            crate::review_proof::require(self,next,proof)?;
+            if actor != reviewer.name || current.status != TaskStatus::Review || changed {
+                bail!("Bara granskare via Neon, Claude eller Codex får godkänna en oförändrad uppgift i review.");
+            }
+            let unconfirmed = crate::review_proof::require(self,next,proof)?;
             let report: Option<String> = self.conn.query_row(
                 "SELECT text FROM task_comments WHERE task_id=?1 AND author=?2 AND rowid >
-                 (SELECT MAX(rowid) FROM task_comments WHERE task_id=?1 AND author='[review]')
+                 (SELECT MAX(rowid) FROM task_comments WHERE task_id=?1 AND author IN ('[review]', '[lab]'))
                  ORDER BY rowid DESC LIMIT 1",
                 params![next.id, reviewer.name], |r| r.get(0),
             ).optional()?;
             if !report.as_deref().and_then(|s| s.strip_prefix("TEST PASS:"))
                 .is_some_and(|s| !s.trim().is_empty()) {
-                bail!("Kör testerna och kommentera TEST PASS: <kommando och resultat> i denna granskning.");
+                bail!("Kör testerna och kommentera TEST PASS: <kommando och resultat> efter det senaste testresultatet i denna granskning.");
+            }
+            if unconfirmed {
+                crate::review_proof::mark_unconfirmed(self, next)?;
             }
         } else if current.status != TaskStatus::Review || changed {
             self.add_comment(&next.id, "[review]", "Väntar på ny testkörning av granskaren.")?;
@@ -1152,17 +1683,21 @@ impl Store {
     /// - When `auto_claim_in_progress` is true and the task is unlocked and moving to
     ///   `TaskStatus::InProgress`, claims the lock for `actor` in the same `UPDATE`.
     pub fn update_task_checked(&self, t: &Task, actor: &str, auto_claim_in_progress: bool) -> Result<()> {
+        self.update_task_with(t, actor, auto_claim_in_progress, |_| Ok(()))
+    }
+
+    /// `also` gets the assignee that the task had. What it writes is saved together with the change, or neither is.
+    pub(crate) fn update_task_with(
+        &self, t: &Task, actor: &str, auto_claim_in_progress: bool, also: impl FnOnce(Option<&str>) -> Result<()>,
+    ) -> Result<()> {
         let title = t.title.trim().to_string();
         if title.is_empty() {
             bail!("Uppgiften behöver en titel");
         }
         let actor = actor.trim().to_string();
         let proof=crate::review_proof::candidate(self,t,&actor)?;
-        self.retry_write(|| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                &self.conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+        self.write(|| {
+            let tx = &self.conn;
             let (current_holder, current_assignee): (Option<String>, Option<String>) = tx
                 .query_row(
                     "SELECT checkout_by, assignee FROM tasks WHERE id=?1",
@@ -1195,6 +1730,7 @@ impl Store {
                 self.return_to_flash(t)?;
             }
             crate::adaptive::observe(self, t, &actor)?;
+            crate::lessons::observe(self, t, &actor)?;
             let now = now_ms();
             if reassigned || matches!(t.status, TaskStatus::Review | TaskStatus::Done) {
                 tx.execute(
@@ -1217,9 +1753,10 @@ impl Store {
                     params![t.id, title, t.description, t.status.as_str(), t.assignee, now],
                 )?;
             }
-            tx.commit()?;
-            Ok(())
-        })
+            also(current_assignee.as_deref())
+        })?;
+        crate::supervisor::learning::resume(self);
+        Ok(())
     }
 
     /// Atomically verifies the task checkout lock and inserts a comment inside a single
@@ -1231,16 +1768,25 @@ impl Store {
         author: &str,
         text: &str,
     ) -> Result<TaskComment> {
+        self.add_review_comment(task_id, task_number, author, text, None)
+    }
+
+    /// `reasons` are the mistake kinds a reviewer returned the work for.
+    pub fn add_review_comment(
+        &self,
+        task_id: &str,
+        task_number: i64,
+        author: &str,
+        text: &str,
+        reasons: Option<&[String]>,
+    ) -> Result<TaskComment> {
         let trimmed = text.trim().to_string();
         if trimmed.is_empty() {
             bail!("Kommentaren är tom");
         }
         let author = author.trim().to_string();
-        self.retry_write(|| {
-            let tx = rusqlite::Transaction::new_unchecked(
-                &self.conn,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
+        self.write(|| {
+            let tx = &self.conn;
             let current_holder: Option<String> = tx
                 .query_row(
                     "SELECT checkout_by FROM tasks WHERE id=?1",
@@ -1267,20 +1813,27 @@ impl Store {
                 "INSERT INTO task_comments(id,task_id,author,text,created_at) VALUES(?1,?2,?3,?4,?5)",
                 params![c.id, c.task_id, c.author, c.text, c.created_at],
             )?;
-            tx.commit()?;
+            let row = tx.last_insert_rowid();
+            crate::lessons::observe_comment(self, &self.task(task_id)?, &author, (row, c.created_at), &c.text, reasons)?;
             Ok(c)
         })
     }
 
     pub fn update_task(&self, t: &Task) -> Result<()> {
-        let old = self.task(&t.id).ok();
-        self.retry_write(|| {
+        let old = self.write(|| {
             if t.title.trim().is_empty() {
                 bail!("Uppgiften behöver en titel");
             }
-            let reassigned = old
-                .as_ref()
-                .is_some_and(|o| assignee_changed(o.assignee.as_deref(), t.assignee.as_deref()));
+            // Board edits and their review round must commit together, just
+            // like agent edits. Direct board completion stays an owner action.
+            let old = self.task(&t.id)?;
+            if t.status == TaskStatus::Review
+                && crate::review_proof::roster::has_reviewer(self, &old.team_id)?
+            {
+                self.check_independent_review(t, "[board]", None)?;
+            }
+            self.observe_board(&t.id, t.status)?;
+            let reassigned = assignee_changed(old.assignee.as_deref(), t.assignee.as_deref());
             if reassigned || matches!(t.status, TaskStatus::Review | TaskStatus::Done) {
                 self.conn.execute(
                     "UPDATE tasks SET title=?2, description=?3, status=?4, assignee=?5, updated_at=?6, \
@@ -1293,39 +1846,94 @@ impl Store {
                     params![t.id, t.title.trim(), t.description, t.status.as_str(), t.assignee, now_ms()],
                 )?;
             }
-            Ok(())
+            Ok(old)
         })?;
-        if let Some(old) = old {
-            if old.status != t.status {
-                crate::supervisor::record_learn_task_change(self, &old.team_id, &old.id, old.number, Some(old.status), t.status);
-            }
+        if old.status != t.status {
+            crate::supervisor::learning::wake(self);
         }
         Ok(())
     }
 
-    pub fn set_task_status(&self, id: &str, status: TaskStatus) -> Result<()> {
-        let old = self.task(id).ok();
-        self.retry_write(|| {
-            let n = if matches!(status, TaskStatus::Review | TaskStatus::Done) {
-                self.conn.execute(
-                    "UPDATE tasks SET status=?2, updated_at=?3, checkout_by=NULL, checkout_at=NULL WHERE id=?1",
-                    params![id, status.as_str(), now_ms()],
-                )?
-            } else {
-                self.conn.execute(
-                    "UPDATE tasks SET status=?2, updated_at=?3 WHERE id=?1",
-                    params![id, status.as_str(), now_ms()],
-                )?
-            };
-            if n == 0 {
-                bail!("Uppgiften finns inte");
+    /// Insert the card, open its review round and queue its assignment together.
+    /// All changes use the ID returned by this insert, even if a trigger creates
+    /// another task before the board can refresh.
+    pub fn create_board_task(&self, draft: &Task, notify: bool) -> Result<Task> {
+        let task = self.write(|| {
+            let tx = &self.conn;
+            let created = Self::insert_task(
+                tx, &draft.team_id, &draft.title, &draft.description, draft.assignee.as_deref(), USER,
+            )?;
+            if draft.status != TaskStatus::Todo {
+                self.write_task_status(&created.id, draft.status)?;
             }
-            Ok(())
+            let task = self.task(&created.id)?;
+            if let Some(name) = &task.assignee {
+                let member = self.member_by_name(&task.team_id, name)?
+                    .ok_or_else(|| anyhow!("The assigned team member is no longer available."))?;
+                if crate::control::state(self, &member.id)? == "retired" {
+                    bail!("This team member has retired. Choose another recipient.");
+                }
+                if notify {
+                    let message = self.post_display_message(
+                        &task.team_id, USER, &member.name,
+                        &format!("I added task #{} for you: {}\n{}", task.number, task.title, task.description),
+                    )?;
+                    let queued = tx.execute(
+                        "INSERT INTO inbox(message_id,member_id,delivered_at) VALUES(?1,?2,NULL)",
+                        params![message.id, member.id],
+                    )?;
+                    if queued != 1 {
+                        bail!("The assignment could not be delivered.");
+                    }
+                }
+            }
+            Ok(task)
         })?;
-        if let Some(old) = old {
-            if old.status != status {
-                crate::supervisor::record_learn_task_change(self, &old.team_id, &old.id, old.number, Some(old.status), status);
-            }
+        if task.status != TaskStatus::Todo {
+            crate::supervisor::learning::wake(self);
+        }
+        Ok(task)
+    }
+
+    /// The caller holds the writer and wakes the learner only after commit.
+    fn write_task_status(&self, id: &str, status: TaskStatus) -> Result<Task> {
+        let old = self.task(id)?;
+        if status == TaskStatus::Review && old.status != status
+            && crate::review_proof::roster::has_reviewer(self, &old.team_id)?
+        {
+            let next = Task { status, ..old.clone() };
+            self.check_independent_review(&next, "[board]", None)?;
+        }
+        let n = if matches!(status, TaskStatus::Review | TaskStatus::Done) {
+            self.conn.execute(
+                "UPDATE tasks SET status=?2, updated_at=?3, checkout_by=NULL, checkout_at=NULL WHERE id=?1",
+                params![id, status.as_str(), now_ms()],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE tasks SET status=?2, updated_at=?3 WHERE id=?1",
+                params![id, status.as_str(), now_ms()],
+            )?
+        };
+        if n == 0 {
+            bail!("Uppgiften finns inte");
+        }
+        Ok(old)
+    }
+
+    /// Reviewed work the owner finishes on the board is an approval to learn from.
+    fn observe_board(&self, id: &str, status: TaskStatus) -> Result<()> {
+        if status != TaskStatus::Done { return Ok(()); }
+        crate::lessons::observe(self, &Task { status, ..self.task(id)? }, crate::lessons::OWNER)
+    }
+
+    pub fn set_task_status(&self, id: &str, status: TaskStatus) -> Result<()> {
+        let old = self.write(|| {
+            self.observe_board(id, status)?;
+            self.write_task_status(id, status)
+        })?;
+        if old.status != status {
+            crate::supervisor::learning::wake(self);
         }
         Ok(())
     }
@@ -1334,89 +1942,73 @@ impl Store {
     ///
     /// - Succeeds if unlocked, already held by `member_name`, or stale (`checkout_at < now - stale_after_ms`)
     ///   AND the previous holder has no live `runtime` row (`starting`/`working`).
-    /// - On stale adoption, writes `task.checkout_adopted` to `org_events` in the same savepoint.
+    /// - On stale adoption, writes `task.checkout_adopted` to `org_events` in the same write.
     pub fn claim_task(&self, task_id: &str, member_name: &str, stale_after_ms: i64) -> Result<ClaimOutcome> {
         let member = member_name.trim();
         if member.is_empty() {
             bail!("Medlemsnamn krävs för att checka ut en uppgift");
         }
-        self.retry_write(|| {
-            self.conn.execute_batch("SAVEPOINT org_claim_task")?;
-            let res = (|| -> Result<ClaimOutcome> {
-                let (team_id, prev_holder): (String, Option<String>) = self
+        self.write(|| {
+            let (team_id, prev_holder): (String, Option<String>) = self
+                .conn
+                .query_row(
+                    "SELECT team_id, checkout_by FROM tasks WHERE id=?1",
+                    params![task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("Uppgiften finns inte"))?;
+
+            let now = now_ms();
+            let stale_cutoff = now.saturating_sub(stale_after_ms);
+            let changed = self.conn.execute(
+                "UPDATE tasks \
+                 SET checkout_by=?2, checkout_at=?3, updated_at=?3 \
+                 WHERE id=?1 \
+                   AND ( \
+                     checkout_by IS NULL \
+                     OR LOWER(checkout_by) = LOWER(?2) \
+                     OR ( \
+                       checkout_at < ?4 \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM members m \
+                         JOIN runtime r ON r.member_id = m.id \
+                         WHERE m.team_id = tasks.team_id \
+                           AND LOWER(m.name) = LOWER(tasks.checkout_by) \
+                           AND r.status IN ('starting', 'working', 'needs_approval') \
+                       ) \
+                     ) \
+                   )",
+                params![task_id, member, now, stale_cutoff],
+            )?;
+
+            if changed == 0 {
+                let holder: String = self
                     .conn
                     .query_row(
-                        "SELECT team_id, checkout_by FROM tasks WHERE id=?1",
+                        "SELECT COALESCE(checkout_by, '') FROM tasks WHERE id=?1",
                         params![task_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| r.get(0),
                     )
-                    .optional()?
-                    .ok_or_else(|| anyhow!("Uppgiften finns inte"))?;
+                    .unwrap_or_default();
+                return Ok(ClaimOutcome::Busy { holder });
+            }
 
-                let now = now_ms();
-                let stale_cutoff = now.saturating_sub(stale_after_ms);
-                let changed = self.conn.execute(
-                    "UPDATE tasks \
-                     SET checkout_by=?2, checkout_at=?3, updated_at=?3 \
-                     WHERE id=?1 \
-                       AND ( \
-                         checkout_by IS NULL \
-                         OR LOWER(checkout_by) = LOWER(?2) \
-                         OR ( \
-                           checkout_at < ?4 \
-                           AND NOT EXISTS ( \
-                             SELECT 1 FROM members m \
-                             JOIN runtime r ON r.member_id = m.id \
-                             WHERE m.team_id = tasks.team_id \
-                               AND LOWER(m.name) = LOWER(tasks.checkout_by) \
-                               AND r.status IN ('starting', 'working') \
-                           ) \
-                         ) \
-                       )",
-                    params![task_id, member, now, stale_cutoff],
-                )?;
-
-                if changed == 0 {
-                    let holder: String = self
-                        .conn
-                        .query_row(
-                            "SELECT COALESCE(checkout_by, '') FROM tasks WHERE id=?1",
-                            params![task_id],
-                            |r| r.get(0),
-                        )
-                        .unwrap_or_default();
-                    return Ok(ClaimOutcome::Busy { holder });
-                }
-
-                match prev_holder {
-                    None => Ok(ClaimOutcome::Claimed),
-                    Some(prev) if prev.eq_ignore_ascii_case(member) => Ok(ClaimOutcome::AlreadyHeld),
-                    Some(prev) => {
-                        let payload = serde_json::json!({
-                            "task_id": task_id,
-                            "previous_holder": prev,
-                            "new_holder": member,
-                        });
-                        crate::org::append_event(
-                            self,
-                            crate::org::NewEvent::new("task.checkout_adopted", member, &payload)
-                                .with_team(Some(team_id)),
-                        )?;
-                        Ok(ClaimOutcome::Adopted { previous_holder: prev })
-                    }
-                }
-            })();
-
-            match res {
-                Ok(outcome) => {
-                    self.conn.execute_batch("RELEASE SAVEPOINT org_claim_task")?;
-                    Ok(outcome)
-                }
-                Err(err) => {
-                    let _ = self.conn.execute_batch(
-                        "ROLLBACK TO SAVEPOINT org_claim_task; RELEASE SAVEPOINT org_claim_task",
-                    );
-                    Err(err)
+            match prev_holder {
+                None => Ok(ClaimOutcome::Claimed),
+                Some(prev) if prev.eq_ignore_ascii_case(member) => Ok(ClaimOutcome::AlreadyHeld),
+                Some(prev) => {
+                    let payload = serde_json::json!({
+                        "task_id": task_id,
+                        "previous_holder": prev,
+                        "new_holder": member,
+                    });
+                    crate::org::append_event(
+                        self,
+                        crate::org::NewEvent::new("task.checkout_adopted", member, &payload)
+                            .with_team(Some(team_id)),
+                    )?;
+                    Ok(ClaimOutcome::Adopted { previous_holder: prev })
                 }
             }
         })
@@ -1481,19 +2073,49 @@ impl Store {
     /// Stores a message and queues it for every recipient agent.
     /// `to` is a member name, `team` (everyone except the sender) or `user`.
     pub fn send_message(&mut self, team_id: &str, from: &str, to: &str, text: &str) -> Result<Message> {
-        self.send_message_for(team_id,from,to,text,BUSY_DEADLINE)
+        self.send_message_for(team_id,from,to,text,BUSY_DEADLINE, |_| Ok(()))
+    }
+
+    /// What `on_queue` writes is saved together with the message, or not at all.
+    pub(crate) fn send_with(
+        &self, team_id: &str, from: &str, to: &str, text: &str, on_queue: impl Fn(&Store) -> Result<()>,
+    ) -> Result<Message> {
+        self.send_message_for(team_id, from, to, text, BUSY_DEADLINE, on_queue)
+    }
+
+    /// An update resume note and its checkpoint acknowledgment must commit together.
+    pub(crate) fn send_system_with(
+        &mut self, team_id: &str, to: &str, text: &str, on_queue: impl Fn(&Store) -> Result<()>,
+    ) -> Result<Message> {
+        self.send_message_for(team_id, "jarvis", to, text, Duration::ZERO, on_queue)
     }
 
     /// The composer keeps its draft until the message and its inbox rows are committed.
     pub fn send_owner_message(&mut self, team_id: &str, to: &str, text: &str) -> Result<Message> {
-        match self.send_message_for(team_id,USER,to,text,Duration::ZERO) {
+        self.send_owner_with(team_id, to, text, |_| Ok(()))
+    }
+
+    /// A cold conversation starts only if its first inbox entry commits.
+    pub(crate) fn send_owner_with(
+        &mut self, team_id: &str, to: &str, text: &str, on_queue: impl Fn(&Store) -> Result<()>,
+    ) -> Result<Message> {
+        self.check_delivery()?;
+        let wait = if self.delivery_cancelled.is_some() {
+            Duration::from_secs(3)
+        } else {
+            CLICK_WAIT
+        };
+        match self.send_message_for(team_id, USER, to, text, wait, on_queue) {
             Err(e) if is_busy_anyhow(&e) => bail!("Databasen är upptagen. Meddelandet skickades inte. Försök igen."),
             result => result,
         }
     }
 
-    fn send_message_for(&mut self, team_id: &str, from: &str, to: &str, text: &str, deadline: Duration) -> Result<Message> {
-        if team_id == crate::assistant::ID
+    fn send_message_for(
+        &self, team_id: &str, from: &str, to: &str, text: &str, deadline: Duration,
+        on_queue: impl Fn(&Store) -> Result<()>,
+    ) -> Result<Message> {
+        if crate::assistant::is_direct(team_id)
             && !((from == USER && to == crate::assistant::NAME)
                 || (from == crate::assistant::NAME && to == USER)
                 || (from == "jarvis" && to == crate::assistant::NAME)
@@ -1501,7 +2123,8 @@ impl Store {
         {
             bail!("Bara du, Anton och godkända Discord-förslag deltar i huvudchatten");
         }
-        self.retry_write_for(deadline, || {
+        self.write_for(deadline, || {
+            self.check_delivery()?;
             if text.trim().is_empty() {
                 bail!("Meddelandet är tomt");
             }
@@ -1534,8 +2157,7 @@ impl Store {
                 text: text.trim().to_string(),
                 created_at: now_ms(),
             };
-            let tx = rusqlite::Transaction::new_unchecked(&self.conn, rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute(
+            self.conn.execute(
                 "INSERT INTO messages(id,team_id,sender,recipient,text,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
                 params![msg.id, msg.team_id, msg.from, msg.to, msg.text, msg.created_at],
             )?;
@@ -1546,13 +2168,24 @@ impl Store {
                     m.name == to_norm
                 };
                 if gets_it {
-                    tx.execute(
+                    // Paused members can resume. Retired members keep their
+                    // history but can never consume another queued message.
+                    if crate::control::state(self, &m.id)? == "retired" {
+                        if to_norm == EVERYONE {
+                            continue;
+                        }
+                        bail!("This team member has retired. Choose another recipient.");
+                    }
+                    self.conn.execute(
                         "INSERT OR IGNORE INTO inbox(message_id, member_id, delivered_at) VALUES(?1,?2,NULL)",
                         params![msg.id, m.id],
                     )?;
                 }
             }
-            tx.commit()?;
+            on_queue(self)?;
+            self.check_delivery()?;
+            self.record_device_message(&msg)?;
+            self.drop_sent_drafts(&msg)?;
             Ok(msg)
         })
     }
@@ -1560,26 +2193,189 @@ impl Store {
     /// Stores a message that is shown in chat but wakes nobody
     /// (an agent's plain reply to the user). This is what prevents reply loops.
     pub fn post_display_message(&self, team_id: &str, from: &str, to: &str, text: &str) -> Result<Message> {
-        self.retry_write(|| {
+        self.post_display_message_as(new_id(), team_id, from, to, text)
+    }
+
+    /// The same for a message whose id says what it is.
+    pub(crate) fn post_display_message_as(&self, id: Id, team_id: &str, from: &str, to: &str, text: &str) -> Result<Message> {
+        self.write(|| {
             let msg = Message {
-                id: new_id(),
+                id,
                 team_id: team_id.to_string(),
                 from: from.to_string(),
                 to: to.to_string(),
                 text: text.trim().to_string(),
                 created_at: now_ms(),
             };
-            self.conn.execute(
-                "INSERT INTO messages(id,team_id,sender,recipient,text,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
-                params![msg.id, msg.team_id, msg.from, msg.to, msg.text, msg.created_at],
-            )?;
+            self.insert_display_message(&msg)?;
+            self.drop_sent_drafts(&msg)?;
             Ok(msg)
+        })
+    }
+
+    pub(crate) fn insert_display_message(&self, msg: &Message) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO messages(id,team_id,sender,recipient,text,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![msg.id, msg.team_id, msg.from, msg.to, msg.text, msg.created_at],
+        )?;
+        self.record_device_message(msg)
+    }
+
+    /// Uncertain effects stay out of automatic delivery. Only the original
+    /// IDs are needed for an owner-initiated retry, never a copy of the text.
+    pub(crate) fn held_inputs(&self, member: &str) -> Result<Vec<String>> {
+        let raw: Option<String> = self.conn.query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [format!("interrupted:{member}")],
+            |r| r.get(0),
+        ).optional()?;
+        match raw {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The first builds wrote only the list. One that cannot be read must not keep a team from starting.
+    fn running_record(&self, member: &str) -> Result<Option<RunningTurn>> {
+        let Some(json) = self.read_meta(&format!("running_turn:{member}"))? else { return Ok(None) };
+        Ok(serde_json::from_str(&json).or_else(|_| serde_json::from_str(&json).map(|ids| RunningTurn { run: None, ids }))
+            .inspect_err(|e| eprintln!("The record of a running turn cannot be read: {e}")).ok())
+    }
+
+    /// What a turn was given, until its end is saved. After a stop or a crash it is what was cut off.
+    pub(crate) fn running_turn(&self, member: &str) -> Result<Option<Vec<String>>> {
+        Ok(self.running_record(member)?.map(|turn| turn.ids))
+    }
+
+    /// The agent has worked since the turn that is remembered as running. An older version of Anton
+    /// did that: it keeps no such records and leaves the one it finds.
+    pub(crate) fn running_turn_is_old(&self, member: &str) -> Result<bool> {
+        let Some(run) = self.running_record(member)?.and_then(|turn| turn.run) else { return Ok(false) };
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM org_runs own JOIN org_runs newer
+                ON newer.team_id=own.team_id AND newer.member=own.member AND newer.rowid>own.rowid
+                AND newer.started_at>own.started_at
+             WHERE own.id=?1)", [run], |r| r.get(0),
+        )?)
+    }
+
+    /// The record of the running turn is this one's. A stopped turn that goes on gets the same
+    /// messages again, so they do not tell the two apart.
+    pub(crate) fn turn_runs(&self, member: &str, run: &str, ids: &[String]) -> Result<bool> {
+        Ok(self.running_record(member)?.is_some_and(|turn| turn.ids == ids && turn.run.is_none_or(|own| own == run)))
+    }
+
+    /// `ids` is what the ended turn was given. A newer turn keeps its own record.
+    pub(crate) fn end_running_turn(&self, member: &str, ids: &[String]) -> Result<()> {
+        self.write(|| {
+            if self.running_turn(member)?.as_deref() == Some(ids) {
+                self.drop_running_turn(member)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Nobody waits for the turn any more, whatever it was given.
+    pub(crate) fn drop_running_turn(&self, member: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key=?1", [format!("running_turn:{member}")])?;
+        Ok(())
+    }
+
+    /// Ends a turn that went well, together with its answer: a crash keeps both or neither.
+    /// Safe to repeat, because an answer that is already there is not written again.
+    pub(crate) fn finish_turn(&self, member: &str, run: &str, ids: &[String], answer: Option<&Message>) -> Result<()> {
+        self.write(|| {
+            if let Some(answer) = answer {
+                if self.message(&answer.id)?.is_none() {
+                    self.insert_display_message(answer)?;
+                }
+            }
+            // A stop that came while the answer was being saved has nothing to go on with. Neither
+            // has a "Continue" after it, which had queued the messages again.
+            self.conn.execute(
+                "DELETE FROM meta WHERE key=?1 AND value=?2",
+                params![format!("interrupted:{member}"), serde_json::to_string(ids)?],
+            )?;
+            self.withdraw_queued(member, ids)?;
+            if self.turn_runs(member, run, ids)? { self.drop_running_turn(member) } else { Ok(()) }
+        })
+    }
+
+    /// Withdraw only these queued messages in the caller's transaction. Keep earlier delivery times.
+    pub(crate) fn withdraw_queued(&self, member: &str, ids: &[String]) -> Result<()> {
+        for id in ids {
+            self.conn.execute(
+                "UPDATE inbox SET delivered_at=?3 WHERE member_id=?1 AND message_id=?2 AND delivered_at IS NULL",
+                params![member, id, now_ms()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What a finished turn read, its reply and the brief it answers, while whoever gave it the
+    /// work has not heard of it.
+    pub(crate) fn unreported(&self, member: &str) -> Result<Option<(Vec<String>, Option<String>, Option<String>)>> {
+        self.read_meta(&format!("unreported:{member}"))?.map(|json| Ok(serde_json::from_str(&json)?)).transpose()
+    }
+
+    pub(crate) fn keep_unreported(&self, member: &str, ids: &[String], reply: Option<&str>, brief: Option<&str>) -> Result<()> {
+        self.set_meta(&format!("unreported:{member}"), &serde_json::to_string(&(ids, reply, brief))?)
+    }
+
+    pub(crate) fn drop_unreported(&self, member: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM meta WHERE key=?1", [format!("unreported:{member}")])?;
+        Ok(())
+    }
+
+    /// Queues the messages of a refused turn again and makes the agent ready for them, unless
+    /// the owner stopped it meanwhile.
+    pub(crate) fn retry_turn(&self, member: &str, ids: &[String], activity: &str) -> Result<()> {
+        self.write(|| {
+            self.requeue(member, ids)?;
+            self.end_running_turn(member, ids)?;
+            self.update_runtime_quietly(member, |r| {
+                r.pid = None;
+                r.session_id = None;
+                r.last_error = None;
+                if r.status != RunStatus::Paused {
+                    r.status = RunStatus::Idle;
+                    r.activity = activity.to_owned();
+                    r.updated_at = now_ms();
+                }
+            })?;
+            Ok(())
+        })
+    }
+
+    /// Keep the error and the inbox decision together. A restart either sees
+    /// the pre-work request queued or sees interrupted work in history only.
+    pub(crate) fn fail_turn(
+        &self, member: &str, ids: &[String], error: &str, interrupted: bool,
+    ) -> Result<()> {
+        self.write(|| {
+            if interrupted {
+                self.set_meta(&format!("interrupted:{member}"), &serde_json::to_string(ids)?)?;
+            } else {
+                self.requeue(member, ids)?;
+            }
+            self.end_running_turn(member, ids)?;
+            self.update_runtime_quietly(member, |r| {
+                r.pid = None;
+                r.last_error = Some(error.to_string());
+                // The owner can stop the agent while its failed turn is being recorded.
+                if r.status != RunStatus::Paused {
+                    r.status = RunStatus::Error;
+                    r.activity.clear();
+                    r.updated_at = now_ms();
+                }
+            })?;
+            Ok(())
         })
     }
 
     /// Marks messages as not delivered again (after a failed turn).
     pub fn requeue(&self, member_id: &str, ids: &[String]) -> Result<()> {
-        self.retry_write(|| {
+        self.write(|| {
             for id in ids {
                 self.conn.execute(
                     "UPDATE inbox SET delivered_at=NULL WHERE member_id=?1 AND message_id=?2",
@@ -1607,6 +2403,67 @@ impl Store {
         )?;
         let rows = st.query_map(params![team_id, limit as i64], message_from_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A new number each time a message in this chat is added, edited or removed, by any program.
+    pub fn chat_revision(&self, team: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT revision FROM chat_revisions WHERE team_id=?1", [team], |r| r.get(0))
+            .optional()?.unwrap_or(0))
+    }
+
+    /// Keep a full owner window alongside recent team activity. A single
+    /// SQLite statement gives both windows the same cutoff, even during a
+    /// concurrent delivery. UNION de-duplicates overlaps by rowid.
+    pub fn conversation_window(&self, team: &str, limit: usize) -> Result<Vec<Message>> {
+        let mut st = self.conn.prepare(
+            "SELECT id,team_id,sender,recipient,text,created_at FROM messages
+             WHERE rowid IN (
+               SELECT * FROM (SELECT rowid FROM messages WHERE team_id=?1
+                              ORDER BY created_at DESC,rowid DESC LIMIT ?2)
+               UNION
+               SELECT * FROM (SELECT rowid FROM messages WHERE team_id=?1
+                              AND (recipient='user' OR sender IN ('user','discord','@anton'))
+                              ORDER BY created_at DESC,rowid DESC LIMIT ?2)
+             ) ORDER BY created_at,rowid",
+        )?;
+        let rows = st.query_map(params![team, i64::try_from(limit)?], message_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One page of the owner's conversation, including an optional exact search hit.
+    /// Filter before limiting so a burst of internal traffic cannot displace the chat.
+    pub fn owner_messages(&self, team: &str, until: Option<&str>, limit: usize) -> Result<Vec<Message>> {
+        let limit = i64::try_from(limit)?;
+        let end = if let Some(id) = until {
+            let at = self.conn.query_row(
+                "SELECT created_at,rowid FROM messages WHERE team_id=?1 AND id=?2",
+                params![team, id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            ).optional()?;
+            let Some(at) = at else { return Ok(Vec::new()) };
+            at
+        } else {
+            (i64::MAX, i64::MAX)
+        };
+        let mut st = self.conn.prepare(
+            "SELECT id,team_id,sender,recipient,text,created_at FROM messages
+             WHERE team_id=?1 AND (created_at,rowid) <= (?2,?3)
+               AND (recipient='user' OR sender IN ('user','discord','@anton'))
+               AND (recipient=?4 OR (?5 AND sender IN (?6,'@anton')) OR (sender=?4 AND
+                    (recipient='lead' OR ?5 OR recipient=(
+                        SELECT name FROM members WHERE team_id=?1 AND is_lead=1 LIMIT 1))))
+             ORDER BY created_at DESC, rowid DESC LIMIT ?7",
+        )?;
+        let rows = st.query_map(
+            params![team, end.0, end.1, USER, crate::assistant::is_direct(team), crate::assistant::DISCORD, limit],
+            message_from_row,
+        )?;
+        let mut page = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if until.is_some() && page.first().map(|m| m.id.as_str()) != until {
+            return Ok(Vec::new());
+        }
+        page.reverse();
+        Ok(page)
     }
 
     /// Update the original without queuing a second delivery or re-running past work.
@@ -1649,7 +2506,7 @@ impl Store {
     }
 
     pub fn mark_delivered(&self, member_id: &str, ids: &[String]) -> Result<()> {
-        self.retry_write(|| {
+        self.write(|| {
             let now = now_ms();
             for id in ids {
                 self.conn.execute(
@@ -1661,11 +2518,62 @@ impl Store {
         })
     }
 
-    /// Atomically commits all mandatory post-spawn turn startup writes in one `BEGIN IMMEDIATE`
-    /// transaction: marks every inbox row delivered, updates `runtime` (`Starting`, `pid`,
-    /// `activity`, clears `last_error`), and records `pid_born:<member_id>` identity if provided.
-    /// If any statement fails, all writes roll back together so no inbox messages are lost and
-    /// no stale PID is persisted.
+    fn claim_turn_inputs(
+        tx: &Connection, member: &str, ids: &[String], now: i64,
+    ) -> Result<()> {
+        for id in ids {
+            let changed = tx.execute(
+                "UPDATE inbox SET delivered_at=?3 WHERE member_id=?1 AND message_id=?2 AND delivered_at IS NULL",
+                params![member, id, now],
+            )?;
+            if changed != 1 {
+                bail!("The queued request is no longer available for this turn.");
+            }
+        }
+        Ok(())
+    }
+
+    /// An argument-based worker can act as soon as the OS creates the process.
+    /// Before that point, make delivery durable and recoverable across a crash.
+    pub(crate) fn reserve_argument_turn(
+        &self, member: &str, ids: &[String], previous: &[String],
+    ) -> Result<()> {
+        self.write(|| {
+            anyhow::ensure!(crate::control::state(self, member)? == "active", "Worker is no longer active");
+            anyhow::ensure!(self.held_inputs(member)? == previous, "The interrupted turn changed");
+            Self::claim_turn_inputs(&self.conn, member, ids, now_ms())?;
+            self.set_meta(&format!("interrupted:{member}"), &serde_json::to_string(ids)?)?;
+            if !previous.is_empty() && crate::assistant::is_direct(&self.member(member)?.team_id) {
+                self.reserve_private_retry(member, ids, previous)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Only call this when no child was created. Once a child exists, retry
+    /// must be an explicit owner decision even if saving its PID fails.
+    pub(crate) fn release_argument_turn(
+        &self, member: &str, ids: &[String], previous: &[String],
+    ) -> Result<()> {
+        self.write(|| {
+            if !previous.is_empty() && crate::assistant::is_direct(&self.member(member)?.team_id)
+                && self.release_stopped_retry(member, ids, previous)? {
+                return Ok(());
+            }
+            anyhow::ensure!(self.held_inputs(member)? == ids, "The turn reservation changed");
+            self.requeue(member, ids)?;
+            // A pause during the reservation still allows fresh messages back into the queue.
+            if !previous.is_empty() && self.read_runtime(member)?.status == RunStatus::Paused
+                && crate::assistant::is_direct(&self.member(member)?.team_id) {
+                self.withdraw_queued(member, previous)?;
+            }
+            self.set_meta(&format!("interrupted:{member}"), &serde_json::to_string(previous)?)?;
+            Ok(())
+        })
+    }
+
+    /// Piped workers only receive their prompt after the inbox and PID commit together.
+    /// Returns false, with nothing claimed, when the agent was paused after this turn was admitted.
     pub fn commit_turn_start(
         &self,
         member_id: &str,
@@ -1673,19 +2581,33 @@ impl Store {
         pid: u32,
         activity: &str,
         pid_identity: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        self.publish_turn_start(member_id, TurnDelivery::Pending(ids), pid, activity, pid_identity)
+    }
+
+    pub(crate) fn publish_turn_start(
+        &self, member_id: &str, delivery: TurnDelivery<'_>, pid: u32,
+        activity: &str, pid_identity: Option<&str>,
+    ) -> Result<bool> {
         self.retry_write(|| {
             let now = now_ms();
             let tx = rusqlite::Transaction::new_unchecked(
                 &self.conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            for id in ids {
-                tx.execute(
-                    "UPDATE inbox SET delivered_at=?3 WHERE member_id=?1 AND message_id=?2",
-                    params![member_id, id, now],
-                )?;
-            }
+            let ids = match delivery {
+                TurnDelivery::Pending(ids) => {
+                    Self::claim_turn_inputs(&tx, member_id, ids, now)?;
+                    ids
+                }
+                TurnDelivery::Reserved(ids) => {
+                    anyhow::ensure!(self.held_inputs(member_id)? == ids, "The turn reservation changed");
+                    if !self.publish_private_retry(member_id, ids)? {
+                        return Ok(false);
+                    }
+                    ids
+                }
+            };
             let cur = tx
                 .query_row(
                     &format!("SELECT {RUNTIME_COLS} FROM runtime WHERE member_id=?1"),
@@ -1694,6 +2616,19 @@ impl Store {
                 )
                 .optional()?
                 .unwrap_or_else(|| MemberRuntime { member_id: member_id.to_string(), ..Default::default() });
+            if cur.status == RunStatus::Paused {
+                // Only an owner message sent after the pause may start a paused agent.
+                let mut newer = tx.prepare(
+                    "SELECT 1 FROM messages WHERE id=?1 AND sender=?2 AND created_at>?3",
+                )?;
+                let mut resumed = false;
+                for id in ids {
+                    resumed |= newer.exists(params![id, USER, cur.updated_at])?;
+                }
+                if !resumed {
+                    return Ok(false);
+                }
+            }
             tx.execute(
                 &format!("INSERT OR REPLACE INTO runtime({RUNTIME_COLS}) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)"),
                 params![
@@ -1710,6 +2645,16 @@ impl Store {
                     now
                 ],
             )?;
+            // A fresh user request supersedes a held retry. If this turn
+            // also fails, fail_turn records just this turn's input IDs.
+            tx.execute("DELETE FROM meta WHERE key=?1", [format!("interrupted:{member_id}")])?;
+            // The turn has reserved the member's only running place in the ledger.
+            let run = tx.query_row(
+                "SELECT r.id FROM org_runs r JOIN members m ON m.team_id=r.team_id AND m.name=r.member
+                 WHERE m.id=?1 AND r.status='running'", [member_id], |r| r.get(0),
+            ).optional()?;
+            let record = RunningTurn { run, ids: ids.to_vec() };
+            self.set_meta(&format!("running_turn:{member_id}"), &serde_json::to_string(&record)?)?;
             if let Some(ident) = pid_identity {
                 tx.execute(
                     "INSERT OR REPLACE INTO meta(key,value) VALUES(?1,?2)",
@@ -1717,7 +2662,7 @@ impl Store {
                 )?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -1754,14 +2699,16 @@ impl Store {
 
     // ---------- logs ----------
     pub fn add_log(&self, team_id: &str, member: &str, kind: LogKind, text: &str) -> Result<()> {
-        self.retry_write(|| {
-            let text: String = text.chars().take(8000).collect();
-            self.conn.execute(
-                "INSERT INTO logs(team_id,member,kind,text,created_at) VALUES(?1,?2,?3,?4,?5)",
-                params![team_id, member, kind.as_str(), text, now_ms()],
-            )?;
-            Ok(())
-        })
+        self.retry_write(|| self.add_log_at(team_id, member, kind, text, now_ms()))
+    }
+
+    pub(crate) fn add_log_at(&self, team_id: &str, member: &str, kind: LogKind, text: &str, at: i64) -> Result<()> {
+        let text: String = text.chars().take(8000).collect();
+        self.conn.execute(
+            "INSERT INTO logs(team_id,member,kind,text,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![team_id, member, kind.as_str(), text, at],
+        )?;
+        Ok(())
     }
 
     pub fn logs_since(&self, team_id: &str, after_id: i64, limit: usize) -> Result<Vec<LogEntry>> {
@@ -1783,16 +2730,17 @@ impl Store {
     }
 
     pub fn recent_logs(&self, team_id: &str, limit: usize) -> Result<Vec<LogEntry>> {
-        let max: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(id),0) FROM logs WHERE team_id=?1",
-            [team_id],
-            |r| r.get(0),
-        )?;
-        let mut v = self.logs_since(team_id, (max - limit as i64 * 4).max(0), limit * 4)?;
-        if v.len() > limit {
-            v.drain(..v.len() - limit);
-        }
-        Ok(v)
+        // Other teams write in between, so only the team's own rows can say where to begin.
+        let before: Option<i64> = self.conn.query_row(
+            "SELECT id FROM logs WHERE team_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2",
+            params![team_id, limit as i64], |r| r.get(0),
+        ).optional()?;
+        self.logs_since(team_id, before.unwrap_or(0), limit)
+    }
+
+    /// Changes whenever a team's newest activity rows do.
+    pub fn last_log_id(&self, team_id: &str) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(id),0) FROM logs WHERE team_id=?1", [team_id], |r| r.get(0))?)
     }
 
     pub fn clear_logs(&self, team_id: &str) -> Result<()> {
@@ -1812,11 +2760,13 @@ impl Store {
             reason: None,
             created_at: now_ms(),
         };
-        self.conn.execute(
-            "INSERT INTO permissions(id,team_id,member,tool,input,state,reason,created_at) VALUES(?1,?2,?3,?4,?5,?6,NULL,?7)",
-            params![p.id, p.team_id, p.member, p.tool, p.input, p.state.as_str(), p.created_at],
-        )?;
-        Ok(p)
+        self.write(|| {
+            self.conn.execute(
+                "INSERT INTO permissions(id,team_id,member,tool,input,state,reason,created_at) VALUES(?1,?2,?3,?4,?5,?6,NULL,?7)",
+                params![p.id, p.team_id, p.member, p.tool, p.input, p.state.as_str(), p.created_at],
+            )?;
+            Ok(p)
+        })
     }
 
     pub fn permission(&self, id: &str) -> Result<PermissionRequest> {
@@ -1840,22 +2790,26 @@ impl Store {
 
     pub fn decide_permission(&self, id: &str, allow: bool, reason: Option<&str>) -> Result<()> {
         let state = if allow { PermissionState::Allowed } else { PermissionState::Denied };
-        let n = self.conn.execute(
-            "UPDATE permissions SET state=?2, reason=?3 WHERE id=?1 AND state='pending'",
-            params![id, state.as_str(), reason],
-        )?;
-        if n == 0 {
-            bail!("Frågan är redan besvarad eller har gått ut");
-        }
-        Ok(())
+        self.write(|| {
+            let n = self.conn.execute(
+                "UPDATE permissions SET state=?2, reason=?3 WHERE id=?1 AND state='pending'",
+                params![id, state.as_str(), reason],
+            )?;
+            if n == 0 {
+                bail!("Frågan är redan besvarad eller har gått ut");
+            }
+            Ok(())
+        })
     }
 
     pub fn expire_permissions_for(&self, team_id: &str, member: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE permissions SET state='expired' WHERE team_id=?1 AND member=?2 AND state='pending'",
-            params![team_id, member],
-        )?;
-        Ok(())
+        self.write(|| {
+            self.conn.execute(
+                "UPDATE permissions SET state='expired' WHERE team_id=?1 AND member=?2 AND state='pending'",
+                params![team_id, member],
+            )?;
+            Ok(())
+        })
     }
 
     // ---------- templates ----------
@@ -1954,12 +2908,28 @@ impl Store {
 
     // ---------- spend ----------
     pub fn add_spend(&self, team: &str, provider: &str, model: &str, account: &str, cost: f64, tokens: i64) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO spend (month, team, provider, model, account, cost_usd, tokens) VALUES (?1,?2,?3,?4,?5,?6,?7)
-             ON CONFLICT(month, team, provider, model, account) DO UPDATE SET cost_usd=cost_usd+excluded.cost_usd, tokens=tokens+excluded.tokens",
-            rusqlite::params![this_month(), team, provider, model, account, cost, tokens],
-        )?;
-        Ok(())
+        self.write(|| {
+            self.conn.execute(
+                "INSERT INTO spend (month, team, provider, model, account, cost_usd, tokens) VALUES (?1,?2,?3,?4,?5,?6,?7)
+                 ON CONFLICT(month, team, provider, model, account) DO UPDATE SET cost_usd=cost_usd+excluded.cost_usd, tokens=tokens+excluded.tokens",
+                rusqlite::params![this_month(), team, provider, model, account, cost, tokens],
+            )?;
+            let day = today();
+            self.conn.execute(
+                "INSERT INTO spend_day (day, provider, account, team, tokens) VALUES (?1,?2,?3,?4,?5)
+                 ON CONFLICT(day, provider, account, team) DO UPDATE SET tokens=tokens+excluded.tokens",
+                params![day, provider, account, team, tokens],
+            )?;
+            self.conn.execute("DELETE FROM spend_day WHERE day<>?1", [day])?;
+            Ok(())
+        })
+    }
+
+    /// What each account was used for today. `account` is empty for the usual sign-in.
+    pub fn used_today(&self) -> Result<Vec<UsedToday>> {
+        let mut st = self.conn.prepare("SELECT provider, account, team, tokens FROM spend_day WHERE day=?1 ORDER BY tokens DESC")?;
+        let rows = st.query_map([today()], |r| Ok(UsedToday { provider: r.get(0)?, account: r.get(1)?, team: r.get(2)?, tokens: r.get(3)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn spend(&self, month: &str) -> Result<Vec<Spend>> {
@@ -2011,14 +2981,16 @@ impl Store {
         run_id: Option<&str>,
     ) -> Result<()> {
         let now = now_ms();
-        self.conn.execute(
-            "INSERT INTO turn_usage (team_id, member, provider, usage_mode, tier, model, effort, input_tokens, output_tokens, created_at, run_id)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
-            params![team_id, member, provider, usage_mode, tier as i64, model, effort, input_tokens, output_tokens, now, run_id],
-        )?;
         const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-        self.conn.execute("DELETE FROM turn_usage WHERE created_at < ?1", [now - RETENTION_MS])?;
-        Ok(())
+        self.write(|| {
+            self.conn.execute(
+                "INSERT INTO turn_usage (team_id, member, provider, usage_mode, tier, model, effort, input_tokens, output_tokens, created_at, run_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![team_id, member, provider, usage_mode, tier as i64, model, effort, input_tokens, output_tokens, now, run_id],
+            )?;
+            self.conn.execute("DELETE FROM turn_usage WHERE created_at < ?1", [now - RETENTION_MS])?;
+            Ok(())
+        })
     }
 
     /// Most recent routed tier recorded for a member (used to preserve tier on bare approvals).
@@ -2122,6 +3094,44 @@ impl Store {
 mod tests {
     use super::*;
 
+    #[test]
+    fn turn_claim_rejects_already_delivered_and_missing_rows_without_consuming_the_rest() {
+        for already_delivered in [true, false] {
+            let mut store = Store::open_in_memory().unwrap();
+            let team = team_with(&mut store, &[]);
+            let lead = store.lead(&team.id).unwrap();
+            let first = store.send_owner_message(&team.id, "lead", "Pending").unwrap();
+            let stale = if already_delivered {
+                let sent = store.send_owner_message(&team.id, "lead", "Already handled").unwrap();
+                store.mark_delivered(&lead.id, std::slice::from_ref(&sent.id)).unwrap();
+                sent.id
+            } else {
+                new_id()
+            };
+            let ids = [first.id.clone(), stale];
+            let attempted = store.commit_turn_start(&lead.id, &ids, 123, "stale", Some("stale"));
+            let pending = store.pending_inbox(&lead.id).unwrap();
+            let pid = store.runtime(&lead.id).pid;
+            println!("Previously delivered: {already_delivered}, pending: {}, pid: {pid:?}", pending.len());
+            assert!(attempted.is_err(), "a stale batch must not claim any message or PID");
+            assert_eq!(pending, [first]);
+            assert_eq!(pid, None);
+            assert!(store.get_meta(&format!("pid_born:{}", lead.id)).is_none());
+            store.commit_turn_start(&lead.id, &ids[..1], 456, "fresh", Some("fresh")).unwrap();
+            assert!(store.pending_inbox(&lead.id).unwrap().is_empty());
+            assert_eq!(store.runtime(&lead.id).pid, Some(456));
+        }
+    }
+
+    #[test]
+    fn owner_history_binds_page_size_without_unsigned_sql_extensions() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(s.owner_messages("example", None, 60).unwrap().is_empty());
+        if usize::BITS > 63 {
+            assert!(s.owner_messages("example", None, usize::MAX).is_err());
+        }
+    }
+
     fn team_with(store: &mut Store, names: &[&str]) -> Team {
         let team = Team {
             id: new_id(),
@@ -2141,11 +3151,72 @@ mod tests {
     }
 
     #[test]
+    fn retired_delivery_rejects_late_direct_messages_and_keeps_history() {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = team_with(&mut store, &["analyst"]);
+        let lead = store.lead(&team.id).unwrap();
+        let analyst = store.member_by_name(&team.id, "analyst").unwrap().unwrap();
+        let args = serde_json::json!({"member":"analyst"});
+        crate::control::execute(&store, &lead, "agent_stop", &args).unwrap();
+        let queued = store.send_owner_message(&team.id, "analyst", "Keep this request").unwrap();
+        assert!(crate::control::execute(&store, &lead, "agent_retire", &args).is_err());
+        assert_eq!(store.pending_inbox(&analyst.id).unwrap(), [queued.clone()]);
+        store.mark_delivered(&analyst.id, &[queued.id.clone()]).unwrap();
+        crate::control::execute(&store, &lead, "agent_retire", &args).unwrap();
+
+        assert!(store.send_owner_message(&team.id, " Analyst ", "From a stale window").is_err());
+        assert!(store.send_message(&team.id, "lead", "analyst", "From an old plan").is_err());
+        assert!(store.pending_inbox(&analyst.id).unwrap().is_empty());
+        assert_eq!(store.messages(&team.id, 10).unwrap(), [queued]);
+    }
+
+    #[test]
+    fn retired_delivery_keeps_interrupted_work_available_for_deliberate_retry() {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = team_with(&mut store, &["analyst"]);
+        let lead = store.lead(&team.id).unwrap();
+        let analyst = store.member_by_name(&team.id, "analyst").unwrap().unwrap();
+        let msg = store.send_owner_message(&team.id, "analyst", "Record this once").unwrap();
+        store.mark_delivered(&analyst.id, std::slice::from_ref(&msg.id)).unwrap();
+        store.fail_turn(&analyst.id, std::slice::from_ref(&msg.id), "Interrupted", true).unwrap();
+        assert!(store.pending_inbox(&analyst.id).unwrap().is_empty());
+        let args = serde_json::json!({"member":"analyst"});
+        assert!(crate::control::execute(&store, &lead, "agent_retire", &args).is_err());
+        assert_eq!(crate::control::state(&store, &analyst.id).unwrap(), "active");
+        assert_eq!(store.held_inputs(&analyst.id).unwrap(), [msg.id]);
+    }
+
+    #[test]
+    fn retired_delivery_excludes_retired_members_from_broadcasts_but_keeps_paused_queues() {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = team_with(&mut store, &["analyst", "paused", "active"]);
+        let lead = store.lead(&team.id).unwrap();
+        let member = |name| store.member_by_name(&team.id, name).unwrap().unwrap();
+        let analyst = member("analyst");
+        let paused = member("paused");
+        let active = member("active");
+        crate::control::execute(&store, &lead, "agent_retire", &serde_json::json!({"member":"analyst"})).unwrap();
+        store.set_meta(&crate::control::key(&paused.id), "stopped_by_owner").unwrap();
+        let first = store.send_message(&team.id, "lead", "team", "Brief").unwrap();
+        let second = store.send_owner_message(&team.id, "all", "Clarification").unwrap();
+        assert!(store.pending_inbox(&analyst.id).unwrap().is_empty());
+        assert_eq!(store.pending_inbox(&lead.id).unwrap(), [second.clone()]);
+        for id in [&paused.id, &active.id] {
+            let inbox = store.pending_inbox(id).unwrap();
+            assert_eq!(inbox.len(), 2);
+            assert!(inbox.contains(&first) && inbox.contains(&second));
+        }
+        assert_eq!(crate::control::state(&store, &paused.id).unwrap(), "stopped_by_owner");
+        assert_eq!(store.messages(&team.id, 10).unwrap().len(), 2);
+    }
+
+    #[test]
     fn flash_only_neon_returns_actionable_feedback_to_developer() {
         let mut s = Store::open_in_memory().unwrap();
         let t = team_with(&mut s, &["developer","reviewer"]);
         let mut lead = s.lead(&t.id).unwrap();
         lead.prompt = crate::templates::NEON_GATE.into();
+        lead.provider = Provider::Antigravity;
         s.update_member(&lead).unwrap();
         let mut dev = s.member_by_name(&t.id, "developer").unwrap().unwrap();
         dev.provider = Provider::OpenCode;
@@ -2168,12 +3239,56 @@ mod tests {
     }
 
     #[test]
+    fn only_the_current_active_review_service_can_decide() {
+        for verdict in [TaskStatus::Todo, TaskStatus::Done] {
+            for reason in ["unselected", "paused", "retired"] {
+                let mut s = Store::open_in_memory().unwrap();
+                let team = team_with(&mut s, &["developer", "reviewer"]);
+                let mut lead = s.lead(&team.id).unwrap();
+                lead.provider = Provider::Antigravity;
+                lead.prompt = crate::templates::NEON_GATE.into();
+                s.update_member(&lead).unwrap();
+                let mut dev = s.member_by_name(&team.id, "developer").unwrap().unwrap();
+                dev.provider = Provider::OpenCode;
+                dev.model = crate::adaptive::FLASH.into();
+                s.update_member(&dev).unwrap();
+                let mut reviewer = s.member_by_name(&team.id, "reviewer").unwrap().unwrap();
+                reviewer.provider = lead.provider;
+                s.update_member(&reviewer).unwrap();
+                let mut task = s.create_task(&team.id, "Coverage", "", Some("developer"), "lead").unwrap();
+                task.status = TaskStatus::Review;
+                s.update_task_checked(&task, "developer", true).unwrap();
+                if reason == "unselected" {
+                    reviewer.provider = Provider::Codex;
+                    s.update_member(&reviewer).unwrap();
+                } else {
+                    s.set_meta(&crate::control::key(&reviewer.id), reason).unwrap();
+                }
+                let comment = if verdict == TaskStatus::Todo { "Add a test" } else { "TEST PASS: cargo test" };
+                s.add_comment(&task.id, "reviewer", comment).unwrap();
+                task.status = verdict;
+                let result = s.update_task_checked(&task, "reviewer", true);
+                assert!(result.is_err(), "{reason} reviewer set {verdict:?}");
+                assert_eq!(s.task(&task.id).unwrap().status, TaskStatus::Review);
+                assert!(s.pending_inbox(&dev.id).unwrap().is_empty());
+                reviewer.provider = lead.provider;
+                s.update_member(&reviewer).unwrap();
+                s.set_meta(&crate::control::key(&reviewer.id), "active").unwrap();
+                s.add_comment(&task.id, "reviewer", comment).unwrap();
+                s.update_task_checked(&task, "reviewer", true).unwrap();
+                assert_eq!(s.task(&task.id).unwrap().status, verdict);
+            }
+        }
+    }
+
+    #[test]
     fn adaptive_review_uses_only_completed_go_runs_and_independent_decisions() {
         use crate::org::{start_run, finish_run, StartRun, RunLedgerStatus};
         let mut s = Store::open_in_memory().unwrap();
         let team = team_with(&mut s, &["developer", "reviewer"]);
         let mut lead = s.lead(&team.id).unwrap();
         lead.prompt = crate::templates::NEON_GATE.into();
+        lead.provider = Provider::Antigravity;
         s.update_member(&lead).unwrap();
         let mut dev = s.member_by_name(&team.id, "developer").unwrap().unwrap();
         dev.provider = Provider::OpenCode;
@@ -2269,6 +3384,26 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_reader_cannot_create_or_mutate_a_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("test.db");
+        assert!(Store::open_reader(&db, Duration::ZERO).is_err());
+        assert!(!db.exists());
+        let writer = Store::open(&db).unwrap();
+        writer.set_meta("probe", "old").unwrap();
+        let reader = Store::open_reader(&db, Duration::from_millis(50)).unwrap();
+        assert_eq!(reader.get_meta("probe").as_deref(), Some("old"));
+        assert!(reader.set_meta("probe", "unexpected").is_err());
+        reader.read_snapshot(|view| {
+            assert_eq!(view.get_meta("probe").as_deref(), Some("old"));
+            writer.set_meta("probe", "new")?;
+            assert_eq!(view.get_meta("probe").as_deref(), Some("old"));
+            Ok(())
+        }).unwrap();
+        assert_eq!(reader.get_meta("probe").as_deref(), Some("new"));
+    }
+
+    #[test]
     fn tasks_number_sequentially() {
         let mut s = Store::open_in_memory().unwrap();
         let t = team_with(&mut s, &[]);
@@ -2280,6 +3415,40 @@ mod tests {
         assert!(s.create_task(&t.id, " ", "", None, "user").is_err());
         s.add_comment(&a.id, "user", "nice").unwrap();
         assert_eq!(s.comments(&a.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn updated_runtime_returns_the_timestamp_written_to_the_database() {
+        let mut store = Store::open_in_memory().unwrap();
+        let team = team_with(&mut store, &[]);
+        let lead = store.lead(&team.id).unwrap();
+        let saved = store.update_runtime(&lead.id, |rt| {
+            rt.status = RunStatus::Paused;
+            rt.updated_at = -1;
+        }).unwrap();
+        assert_eq!(saved, store.runtime(&lead.id));
+        assert!(saved.updated_at > 0);
+    }
+
+    /// Two turns of the same agent can overlap while one is ending. Neither may lose the other's update.
+    #[test]
+    fn simultaneous_runtime_updates_keep_both_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("jarvis.db");
+        let mut s = Store::open(&db).unwrap();
+        let team = team_with(&mut s, &[]);
+        let lead = s.lead(&team.id).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let own = Store::open(&db).unwrap();
+                    for _ in 0..100 {
+                        own.update_runtime(&lead.id, |r| r.input_tokens += 1).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(s.runtime(&lead.id).input_tokens, 200);
     }
 
     #[test]
@@ -2296,6 +3465,17 @@ mod tests {
         assert_eq!(s.reconcile_stale_runtimes(|_| false).unwrap(), 1);
         assert_eq!(s.runtime(&lead.id).status, RunStatus::Offline);
         assert_eq!(s.permission(&p.id).unwrap().state, PermissionState::Expired);
+        for status in [RunStatus::Paused, RunStatus::Error] {
+            s.update_runtime(&lead.id, |rt| {
+                rt.status = status;
+                rt.pid = Some(999_999);
+                rt.activity = "Stoppad av dig".into();
+            }).unwrap();
+            assert_eq!(s.reconcile_stale_runtimes(|_| false).unwrap(), 1);
+            let rt = s.runtime(&lead.id);
+            assert_eq!((rt.status, rt.pid, rt.activity.as_str()), (status, None, "Stoppad av dig"));
+            assert_eq!(s.reconcile_stale_runtimes(|_| false).unwrap(), 0);
+        }
     }
 
     #[test]
@@ -2356,6 +3536,29 @@ mod tests {
     }
 
     #[test]
+    fn a_new_name_keeps_the_members_work_and_history() {
+        let mut s = Store::open_in_memory().unwrap();
+        let t = team_with(&mut s, &["dev", "other"]);
+        let mut dev = s.member_by_name(&t.id, "dev").unwrap().unwrap();
+        let task = s.create_task(&t.id, "Mine", "", Some("dev"), "lead").unwrap();
+        s.create_task(&t.id, "Not mine", "", Some("other"), "lead").unwrap();
+        assert_eq!(s.claim_task(&task.id, "dev", 60_000).unwrap(), ClaimOutcome::Claimed);
+        s.add_log(&t.id, "dev", LogKind::System, "Started").unwrap();
+
+        dev.name = "builder".into();
+        s.update_runtime(&dev.id, |r| r.status = RunStatus::Working).unwrap();
+        assert!(s.update_member(&dev).is_err(), "a running agent knows itself by the old name");
+        s.update_runtime(&dev.id, |r| r.status = RunStatus::Idle).unwrap();
+        s.update_member(&dev).unwrap();
+
+        let after = s.task(&task.id).unwrap();
+        assert_eq!((after.assignee.as_deref(), after.checkout_by.as_deref()), (Some("builder"), Some("builder")));
+        let names: Vec<_> = s.tasks(&t.id).unwrap().into_iter().filter_map(|t| t.assignee).collect();
+        assert!(names.contains(&"other".to_owned()) && !names.contains(&"dev".to_owned()), "{names:?}");
+        assert!(s.recent_logs(&t.id, 10).unwrap().iter().any(|l| l.member == "builder" && l.text == "Started"));
+    }
+
+    #[test]
     fn lead_cannot_be_deleted() {
         let mut s = Store::open_in_memory().unwrap();
         let t = team_with(&mut s, &[]);
@@ -2373,6 +3576,164 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(ms));
             blocker.execute_batch("COMMIT").unwrap();
         })
+    }
+
+    /// Runs `during` while another connection holds the write lock, and then lets it go.
+    fn while_locked<T>(db: &std::path::Path, during: impl FnOnce() -> T) -> T {
+        let blocker = Connection::open(db).unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let out = during();
+        blocker.execute_batch("ROLLBACK").unwrap();
+        out
+    }
+
+    #[test]
+    fn a_write_waits_for_another_program_and_runs_its_steps_once() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jarvis.db");
+        drop(Store::open(&db).unwrap());
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = while_locked(&db, || {
+            let path = db.clone();
+            let worker = std::thread::spawn(move || {
+                let s = Store::open(&path).unwrap();
+                // SQLite gives up at once, so only the retry can save this write.
+                s.conn.busy_timeout(Duration::from_millis(1)).unwrap();
+                let mut runs = 0;
+                let result = s.write(|| {
+                    runs += 1;
+                    s.set_meta("one", "1")?;
+                    s.set_meta("two", "2")
+                });
+                done.send(()).unwrap();
+                (result.map_err(|e| e.to_string()), runs, busy_timeout_of(&s.conn))
+            });
+            assert!(finished.recv_timeout(Duration::from_millis(200)).is_err(), "the write gave up while the database was busy");
+            worker
+        });
+        assert_eq!(worker.join().unwrap(), (Ok(()), 1, Duration::from_millis(1)));
+        let s = Store::open(&db).unwrap();
+        assert_eq!((s.get_meta("one"), s.get_meta("two")), (Some("1".into()), Some("2".into())));
+    }
+
+    #[test]
+    fn a_failed_write_leaves_nothing_and_a_failed_part_undoes_only_itself() {
+        let s = Store::open_in_memory().unwrap();
+        let failed: Result<()> = s.write(|| {
+            s.set_meta("whole", "1")?;
+            bail!("no")
+        });
+        assert!(failed.is_err() && s.conn.is_autocommit());
+        assert!(s.get_meta("whole").is_none());
+        s.write(|| {
+            s.set_meta("before", "1")?;
+            let part: Result<()> = s.write(|| {
+                s.set_meta("part", "1")?;
+                bail!("no")
+            });
+            assert!(part.is_err());
+            s.with_meta("after", |_| (Some("1".into()), ()))
+        }).unwrap();
+        assert!(s.conn.is_autocommit());
+        assert_eq!(["before", "part", "after"].map(|key| s.get_meta(key).is_some()), [true, false, true]);
+    }
+
+    #[test]
+    fn stopping_an_agent_never_waits_longer_than_its_own_connection_allows() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jarvis.db");
+        let mut s = Store::open(&db).unwrap();
+        let team = team_with(&mut s, &[]);
+        let lead = s.lead(&team.id).unwrap();
+        let delivery = Store::open_delivery(&db, Arc::default()).unwrap();
+        delivery.conn.busy_timeout(Duration::from_millis(100)).unwrap();
+        let start = Instant::now();
+        let paused = while_locked(&db, || delivery.update_runtime(&lead.id, |r| r.status = RunStatus::Paused));
+        assert!(is_busy_anyhow(&paused.unwrap_err()));
+        assert!(start.elapsed() < BUSY_DEADLINE / 2);
+    }
+
+    #[test]
+    fn the_cost_of_a_turn_is_counted_for_the_month_and_the_day_or_not_at_all() {
+        let s = Store::open_in_memory().unwrap();
+        s.conn.execute_batch("CREATE TRIGGER no_day BEFORE INSERT ON spend_day BEGIN SELECT RAISE(ABORT, 'fixture'); END").unwrap();
+        assert!(s.add_spend("alpha", "claude", "opus", "", 1.5, 10).is_err());
+        assert!(s.spend(&this_month()).unwrap().is_empty());
+        s.conn.execute_batch("DROP TRIGGER no_day").unwrap();
+        s.add_spend("alpha", "claude", "opus", "", 1.5, 10).unwrap();
+        assert_eq!(s.spend(&this_month()).unwrap()[0].tokens, 10);
+        assert_eq!(s.used_today().unwrap()[0].tokens, 10);
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_read_is_not_replaced_by_an_empty_one() {
+        let mut s = Store::open_in_memory().unwrap();
+        let team = team_with(&mut s, &[]);
+        let lead = s.lead(&team.id).unwrap();
+        s.update_runtime(&lead.id, |r| r.session_id = Some("kept".into())).unwrap();
+        s.conn.execute("UPDATE runtime SET turns='broken'", []).unwrap();
+        assert!(s.update_runtime(&lead.id, |r| r.activity = "Working".into()).is_err());
+        s.conn.execute("UPDATE runtime SET turns=3", []).unwrap();
+        let state = s.runtime(&lead.id);
+        assert_eq!((state.session_id.as_deref(), state.turns), (Some("kept"), 3));
+    }
+
+    #[test]
+    fn a_start_with_nothing_to_clean_up_does_not_wait_for_another_program() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jarvis.db");
+        let mut s = Store::open(&db).unwrap();
+        let team = team_with(&mut s, &["dev"]);
+        let lead = s.lead(&team.id).unwrap();
+        s.update_runtime(&lead.id, |r| r.status = RunStatus::Paused).unwrap();
+        let start = Instant::now();
+        while_locked(&db, || {
+            assert_eq!(s.reconcile_stale_runtimes(|_| false).unwrap(), 0);
+            assert!(crate::org::sweep_indeterminate_runs(&s).unwrap().is_empty());
+            assert_eq!(crate::org::expire_stale_decisions(&s, now_ms()).unwrap(), 0);
+        });
+        assert!(start.elapsed() < Duration::from_secs(5));
+        s.update_runtime(&lead.id, |r| (r.status, r.pid) = (RunStatus::Working, Some(7))).unwrap();
+        let question = s.create_permission(&team.id, "lead", "Bash", "{}").unwrap();
+        assert_eq!(s.reconcile_stale_runtimes(|_| false).unwrap(), 1);
+        assert_eq!((s.runtime(&lead.id).status, s.runtime(&lead.id).pid), (RunStatus::Offline, None));
+        assert_eq!(s.permission(&question.id).unwrap().state, PermissionState::Expired);
+        let left = s.create_permission(&team.id, "lead", "Bash", "{}").unwrap();
+        assert_eq!(s.reconcile_stale_runtimes(|_| false).unwrap(), 0);
+        assert_eq!(s.permission(&left.id).unwrap().state, PermissionState::Expired);
+    }
+
+    #[test]
+    fn the_log_file_shrinks_again_after_a_large_write() {
+        let root = tempfile::tempdir().unwrap();
+        let db = root.path().join("jarvis.db");
+        let s = Store::open(&db).unwrap();
+        let size = || std::fs::metadata(root.path().join("jarvis.db-wal")).unwrap().len() as i64;
+        s.write(|| (0..30).try_for_each(|n| s.set_meta(&format!("big:{n}"), &"x".repeat(1024 * 1024)))).unwrap();
+        assert!(size() > WAL_LIMIT);
+        s.conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(())).unwrap();
+        s.set_meta("small", "1").unwrap();
+        assert!(size() <= WAL_LIMIT, "{}", size());
+    }
+
+    #[test]
+    fn messages_are_marked_together_or_not_at_all() {
+        let mut s = Store::open_in_memory().unwrap();
+        let team = team_with(&mut s, &[]);
+        let lead = s.lead(&team.id).unwrap();
+        let ids = ["First", "Second"].map(|text| s.send_owner_message(&team.id, "lead", text).unwrap().id);
+        s.conn.execute_batch(&format!(
+            "CREATE TRIGGER reject BEFORE UPDATE ON inbox WHEN NEW.message_id='{}' BEGIN SELECT RAISE(ABORT, 'fixture'); END", ids[1],
+        )).unwrap();
+        assert!(s.mark_delivered(&lead.id, &ids).is_err());
+        assert_eq!(s.pending_inbox(&lead.id).unwrap().len(), 2);
+        s.conn.execute_batch("DROP TRIGGER reject").unwrap();
+        s.mark_delivered(&lead.id, &ids).unwrap();
+        s.conn.execute_batch(&format!(
+            "CREATE TRIGGER reject BEFORE UPDATE ON inbox WHEN NEW.message_id='{}' BEGIN SELECT RAISE(ABORT, 'fixture'); END", ids[1],
+        )).unwrap();
+        assert!(s.requeue(&lead.id, &ids).is_err());
+        assert!(s.pending_inbox(&lead.id).unwrap().is_empty());
     }
 
     #[test]
@@ -2509,6 +3870,27 @@ mod tests {
     }
 
     #[test]
+    fn a_click_gives_up_soon_and_patience_comes_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("jarvis.db");
+        let mut s = Store::open(&db).unwrap();
+        let t = team_with(&mut s, &["dev"]);
+        let task = s.create_task(&t.id, "T", "", None, "lead").unwrap();
+        assert_eq!(s.wait_at_most(Some(CLICK_WAIT)), None);
+        let writer = Connection::open(&db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = std::time::Instant::now();
+        // One write retries by itself and the other uses the timeout of the connection.
+        assert!(is_busy_anyhow(&s.set_task_status(&task.id, TaskStatus::Done).unwrap_err()));
+        assert!(is_busy_anyhow(&s.set_meta("probe", "1").unwrap_err()));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "a click waited: {:?}", start.elapsed());
+        writer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(s.wait_at_most(None), Some(CLICK_WAIT));
+        assert_eq!(busy_timeout_of(&s.conn), BUSY_TIMEOUT);
+        s.set_task_status(&task.id, TaskStatus::Done).unwrap();
+    }
+
+    #[test]
     fn retry_wait_is_bounded() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("jarvis.db");
@@ -2551,6 +3933,60 @@ mod tests {
         let mut all: Vec<i64> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
         all.sort_unstable();
         assert_eq!(all, (1..=60).collect::<Vec<_>>(), "concurrent writers must not allocate the same task number");
+    }
+
+    #[test]
+    fn migration_keeps_one_pre_upgrade_snapshot_including_committed_wal_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("ägare's data.db");
+        let before = Connection::open(&db).unwrap();
+        before.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            CREATE TABLE legacy(text TEXT);
+            INSERT INTO legacy(rowid,text) VALUES(9,'saved');").unwrap();
+        let path = dir.path().join("ägare's data.db.pre-v1.bak");
+        let store = Store::open(&db).unwrap();
+        assert!(path.is_file(), "missing migration backup");
+        let old = Connection::open(&path).unwrap();
+        assert_eq!(old.query_row("SELECT text FROM legacy WHERE rowid=9",[],|r| r.get::<_,String>(0)).unwrap(),"saved");
+        assert_eq!(old.query_row("SELECT count(*) FROM sqlite_schema WHERE name='teams'",[],|r| r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(old.query_row("PRAGMA user_version",[],|r| r.get::<_,i64>(0)).unwrap(),0);
+        assert!(store.conn.query_row("PRAGMA user_version",[],|r| r.get::<_,i64>(0)).unwrap() >= 1);
+        store.conn.execute("INSERT INTO legacy VALUES('later')", []).unwrap();
+        drop(store);
+        let _reopened = Store::open(&db).unwrap();
+        assert_eq!(old.query_row("SELECT count(*) FROM legacy",[],|r| r.get::<_,i64>(0)).unwrap(),1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|s| s == "bak")).count(),1);
+    }
+
+    #[test]
+    fn migration_refuses_future_schema_without_initializing_or_switching_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("future.db");
+        Connection::open(&db).unwrap().execute_batch("PRAGMA user_version=99999;").unwrap();
+        let error = Store::open(&db).err().expect("newer databases must not be changed");
+        assert!(format!("{error:#}").contains("nyare"),"{error:#}");
+        let after = Connection::open(&db).unwrap();
+        assert_eq!(after.query_row("SELECT count(*) FROM sqlite_schema",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+        assert_eq!(after.query_row("PRAGMA journal_mode",[],|r|r.get::<_,String>(0)).unwrap(),"delete");
+    }
+
+    #[test]
+    fn migration_does_not_overwrite_prior_backups_or_change_a_database_on_backup_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("session.db");
+        Connection::open(&db).unwrap().execute("CREATE TABLE legacy(text TEXT)",[]).unwrap();
+        let occupied = dir.path().join("session.db.pre-v1.bak");
+        std::fs::create_dir(&occupied).unwrap();
+        assert!(Store::open(&db).is_err());
+        let check = Connection::open(&db).unwrap();
+        assert_eq!(check.query_row("SELECT count(*) FROM sqlite_schema",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        std::fs::remove_dir(&occupied).unwrap();
+        std::fs::write(&occupied, b"preserve").unwrap();
+        Store::open(&db).unwrap();
+        assert_eq!(std::fs::read(occupied).unwrap(),b"preserve");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().flatten()
+            .filter(|e| e.path().extension().is_some_and(|s| s == "bak")).count(),2);
     }
 
     #[test]
@@ -2616,12 +4052,14 @@ mod tests {
             .execute("UPDATE tasks SET checkout_at=?2 WHERE id=?1", params![task.id, old])
             .unwrap();
 
-        // While dev1 has a live Working runtime row, dev2 must NOT adopt the lock.
-        s.update_runtime(&dev1.id, |r| r.status = RunStatus::Working).unwrap();
-        assert_eq!(
-            s.claim_task(&task.id, "dev2", 60_000).unwrap(),
-            ClaimOutcome::Busy { holder: "dev1".into() }
-        );
+        // While dev1 works, or waits for the owner's answer, dev2 must NOT adopt the lock.
+        for status in [RunStatus::Working, RunStatus::NeedsApproval] {
+            s.update_runtime(&dev1.id, |r| r.status = status).unwrap();
+            assert_eq!(
+                s.claim_task(&task.id, "dev2", 60_000).unwrap(),
+                ClaimOutcome::Busy { holder: "dev1".into() }
+            );
+        }
 
         // Once dev1 is offline, dev2 adopts the stale lock and logs task.checkout_adopted.
         s.update_runtime(&dev1.id, |r| r.status = RunStatus::Offline).unwrap();

@@ -1,7 +1,8 @@
 //! Named goals refer to stable task IDs. A removed task stays in the denominator.
 use crate::{assistant, model::Team, store::Store};
 use anyhow::{ensure, Context, Result};
-use rusqlite::OptionalExtension;
+pub(crate) mod tree;
+pub(crate) mod watch;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -45,7 +46,11 @@ pub struct Milestone {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Step {
+    /// Saved task identity, retained even if the linked task was deleted.
+    pub id: String,
     pub team: String,
+    /// Localize the fallback only when the linked project no longer exists.
+    pub team_missing: bool,
     pub number: i64,
     pub title: String,
     pub owner: Option<String>,
@@ -61,17 +66,14 @@ fn project(s: &Store, target: &str) -> Result<Team> {
         Some(t) => t,
         None => s.team_by_name(target)?.context("Okänt projekt")?,
     };
-    ensure!(team.id != assistant::ID, "Huvudchatten har ingen tavla");
+    ensure!(!assistant::is_direct(&team.id), "Huvudchatten har ingen tavla");
     Ok(team)
 }
-fn key(team: &str) -> String {
-    format!("roadmap:v1:{team}")
-}
-
 fn save(s: &Store, mut plan: Plan) -> Result<String> {
-    ensure!(!crate::monitor::anton_paused(s)?, "Automatiken är pausad");
     let tx =
         rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    // The owner may have paused automation while this request waited for a writer.
+    ensure!(!crate::monitor::anton_paused(s)?, "Automatiken är pausad");
     plan.team = project(s, &plan.team)?.id;
     let valid = |text: &str, limit| !text.trim().is_empty() && text.chars().count() <= limit;
     ensure!(
@@ -88,7 +90,12 @@ fn save(s: &Store, mut plan: Plan) -> Result<String> {
         for link in &mut stage.tasks {
             link.team = project(s, &link.team)?.id;
             local |= link.team == plan.team;
-            link.id = s.task_by_number(&link.team, link.number)?.id;
+            let current = s.task_by_number(&link.team, link.number)?.id;
+            ensure!(
+                link.id.is_empty() || link.id == current,
+                "The task number was reused. Read the current roadmap before editing."
+            );
+            link.id = current;
             ensure!(
                 ids.insert(link.id.clone()),
                 "En uppgift får bara räknas en gång"
@@ -97,99 +104,55 @@ fn save(s: &Store, mut plan: Plan) -> Result<String> {
         }
     }
     ensure!(local, "Minst en uppgift måste höra till målprojektet");
-    s.set_meta(&key(&plan.team), &serde_json::to_string(&plan)?)?;
+    tree::write(&tx, &plan)?;
     tx.commit()?;
     Ok(plan.team)
 }
 
 pub fn read(s: &Store, team: &str) -> Result<Option<Roadmap>> {
-    let Some(raw) = s
-        .conn()
-        .query_row("SELECT value FROM meta WHERE key=?1", [key(team)], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?
-    else {
-        return Ok(None);
-    };
-    let plan: Plan = serde_json::from_str(&raw)?;
-    ensure!(plan.team == team, "Fel målprojekt");
-    let mut view = Roadmap {
-        title: plan.title,
-        done: 0,
-        total: 0,
-        milestones: vec![],
-    };
-    let running = s.get_meta("running_build_commit");
-    let mut query = s.conn().prepare(
-        "SELECT p.name,t.title,t.assignee,t.status,p.project_path,
-                (SELECT CASE WHEN v.status='pass' THEN v.commit_sha END
-                 FROM org_verified_results v WHERE v.team_id=t.team_id AND v.task_id=t.id
-                 AND v.kind='test' AND v.origin='runner'
-                 ORDER BY v.verified_at DESC,v.rowid DESC LIMIT 1)
-         FROM tasks t JOIN teams p ON p.id=t.team_id WHERE t.id=?1 AND t.team_id=?2 AND t.number=?3"
-    )?;
-    for stage in plan.milestones {
-        let mut milestone = Milestone {
-            title: stage.title,
-            acceptance: stage.acceptance,
-            done: 0,
-            tasks: vec![],
-        };
-        for link in stage.tasks {
-            let step = query
-                .query_row(rusqlite::params![link.id, link.team, link.number], |r| {
-                    let tested_revision = r.get::<_, Option<String>>(5)?.filter(|sha|
-                        sha.len() == 40 && sha.bytes().all(|c| c.is_ascii_hexdigit()));
-                    let path: String = r.get(4)?;
-                    let live = tested_revision.is_some() && tested_revision == running
-                        && !path.trim().is_empty()
-                        && crate::selfbuild::is_source_cached(std::path::Path::new(&path));
-                    Ok(Step {
-                        tested_revision,
-                        running: live,
-                        team: r.get(0)?,
-                        number: link.number,
-                        title: r.get(1)?,
-                        owner: r.get(2)?,
-                        status: r.get(3)?,
-                    })
-                })
-                .optional()?
-                .unwrap_or_else(|| Step {
-                    team: "Saknas".into(),
-                    number: link.number,
-                    title: "Uppgiften är inte tillgänglig".into(),
-                    owner: None,
-                    status: "missing".into(),
-                    tested_revision: None,
-                    running: false,
-                });
-            milestone.done += usize::from(step.status == "done");
-            milestone.tasks.push(step);
-        }
-        view.total += milestone.tasks.len();
-        view.done += milestone.done;
-        view.milestones.push(milestone);
-    }
-    Ok(Some(view))
+    tree::read(s,team)
 }
 
 pub fn schemas() -> [Value; 2] {
     let string = json!({"type":"string"});
-    let link = json!({"type":"object","properties":{"team":string,"number":{"type":"integer"}},"required":["team","number"]});
+    let link = json!({"type":"object","properties":{"team":string,"number":{"type":"integer"},"id":string},"required":["team","number"]});
     let stage = json!({"type":"object","properties":{"title":string,"acceptance":string,"tasks":{"type":"array","items":link}},"required":["title","acceptance","tasks"]});
     [
-        json!({"name":"set_roadmap","description":"Replace the named goal of one project. Use existing task numbers across teams, each once. Read the current roadmap before editing.","inputSchema":{"type":"object","properties":{"team":string,"title":string,"milestones":{"type":"array","items":stage}},"required":["team","title","milestones"]}}),
+        json!({"name":"set_roadmap","description":"Replace the named goal of one project. Use existing task numbers across teams, each once. Every milestone needs at least one task that is already on a board. Only the lead creates tasks, so set the milestones that have theirs now, and add the others when the lead reports the numbers. Before editing, read the current roadmap and include the id of each retained task to guard against reused numbers.","inputSchema":{"type":"object","properties":{"team":string,"title":string,"milestones":{"type":"array","items":stage}},"required":["team","title","milestones"]}}),
         json!({"name":"get_roadmap","description":"Read milestones and current board progress. Done does not imply verified or deployed.","inputSchema":{"type":"object","properties":{"team":string},"required":["team"]}}),
     ]
 }
 
-pub fn execute(s: &Store, name: &str, args: &Value) -> Result<String> {
-    let id = match name {
-        "set_roadmap" => save(s, serde_json::from_value(args.clone())?)?,
-        "get_roadmap" => project(s, args["team"].as_str().context("Ange projekt")?)?.id,
-        _ => anyhow::bail!("Okänt verktyg"),
-    };
-    Ok(serde_json::to_string(&read(s, &id)?)?)
+/// The board as the service that runs `reader` may read it.
+pub(crate) fn execute_for(s: &Store, name: &str, args: &Value, reader: &crate::model::Member) -> Result<String> {
+    let access = crate::service_rules::Access::of(s, reader);
+    let refused = |team: &Team| access.check(team).err();
+    if name == "get_roadmap" {
+        if let Some(why) = refused(&project(s, args["team"].as_str().context("Ange projekt")?)?) {
+            return Ok(format!("The goal is withheld from the service you run on: {why:#}"));
+        }
+    }
+    let id = plan_of(s, name, args)?;
+    let mut map = read(s, &id)?;
+    // A goal can include tasks from other projects.
+    for step in map.iter_mut().flat_map(|m| &mut m.milestones).flat_map(|m| &mut m.tasks) {
+        let team = s.workspace(&step.team)?.or(s.team_by_name(&step.team)?);
+        if let Some(why) = team.as_ref().and_then(refused) { step.title = format!("[withheld: {why:#}]"); }
+    }
+    Ok(serde_json::to_string(&map)?)
 }
+
+pub fn execute(s: &Store, name: &str, args: &Value) -> Result<String> {
+    Ok(serde_json::to_string(&read(s, &plan_of(s, name, args)?)?)?)
+}
+
+fn plan_of(s: &Store, name: &str, args: &Value) -> Result<String> {
+    match name {
+        "set_roadmap" => save(s, serde_json::from_value(args.clone())?),
+        "get_roadmap" => Ok(project(s, args["team"].as_str().context("Ange projekt")?)?.id),
+        _ => anyhow::bail!("Okänt verktyg"),
+    }
+}
+
+#[cfg(test)]
+mod tests;

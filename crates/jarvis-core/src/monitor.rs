@@ -1,23 +1,12 @@
-//! Anton's monitoring and bounded self-healing loop (task #74, epic #68).
+//! Anton's bounded watch over tasks: releases an abandoned task lock, and moves a task that stands
+//! still. Rule-based, no model calls. An agent that failed is handled in `supervisor::recover`.
 //!
-//! Rule-based, no model calls. One [`tick`] does three things on the supervisor tick:
-//! 1. a member whose runtime status is `Error` is restarted once; if it fails again the next
-//!    model in the same provider (and allowed for the team) is pinned and tried; if that fails
-//!    too the member is paused and the owner gets one short Swedish line;
-//! 2. an abandoned task checkout lock (task reassigned, or holder idle/error/offline for more
-//!    than 30 minutes) is released;
-//! 3. a stuck `in_progress` task (no activity for more than N hours) is reassigned to another
-//!    non-lead member of the same team.
+//! Every action is audited in `org_events` with actor `anton`, and bounded: at most 3 attempts per
+//! issue per hour and at most 30 actions per hour. `Pausa Anton` (meta key [`ANTON_PAUSED_KEY`]) and
+//! owner stops always win. Only rows in [`Store`] change, and nothing is ever deleted.
 //!
-//! Every action is verified, audited in `org_events` with actor `anton`, and bounded: at most
-//! 3 attempts per issue per hour and at most 30 actions per hour. `Pausa Anton` (meta key
-//! [`ANTON_PAUSED_KEY`]) and owner stops always win. The loop only changes rows through
-//! [`Store`] and Anton's own provider hooks: it never touches files, worktrees or external
-//! processes and never deletes anything.
-//!
-//! Some prerequisites from the #67/#69 designs (member `state`, the orchestration MCP tools and
-//! the status-source read model) are still being built; see `HealProvider` for the seam where
-//! the supervisor/Anton tools plug in.
+//! The supervisor owns automatic recovery. Callers driving a pass explicitly can use
+//! [`tick`] with a [`HealProvider`] to restart, switch models and notify the owner.
 
 use crate::model::{Member, Provider, RunStatus, Task, TaskStatus, Team, USER};
 use crate::org::{self, NewEvent};
@@ -78,6 +67,7 @@ pub enum ActionKind {
     MemberPaused,
     LockReleased,
     TaskReassigned,
+    TaskBlocked,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,8 +94,7 @@ pub struct TickReport {
     pub blocked: Option<String>,
 }
 
-/// What the loop can ask Anton's own actor layer to do. Production wires this to the supervisor
-/// and the orchestration tools (start/stop/notify); tests use a fake provider.
+/// Restart, pause and verify actions requested by an explicit [`tick`].
 pub trait HealProvider {
     /// Start/restart one of Anton's own members under the normal start path (session rules #23,
     /// team/machine limits, D3/run brake and owner stops apply inside). Returns Ok(started).
@@ -122,9 +111,7 @@ pub trait HealProvider {
     fn verify_task_moving(&self, store: &Store, task: &Task, new_assignee: &str) -> bool;
 }
 
-/// Best-effort production adapter for the pieces already in main: it only writes store rows
-/// (runtime, messages, logs) and never touches processes or files. The supervisor tick and the
-/// Anton role/kill switches should wrap this once #69/#64/#67 code lands.
+/// Queue restarts and notifications through the store without starting any process.
 #[derive(Debug, Default)]
 pub struct StoreActions;
 
@@ -262,7 +249,7 @@ pub fn tick(store: &mut Store, provider: &mut dyn HealProvider, cfg: &MonitorCon
         }
     };
     prune_history(&mut state, cfg);
-    let mut report = TickReport { paused: false, actions: vec![], blocked: None };
+    let mut report = TickReport::default();
     let mut teams = store.teams()?;
     teams.sort_by(|a, b| {
         a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then_with(|| a.id.cmp(&b.id))
@@ -296,55 +283,6 @@ fn prune_history(state: &mut MonitorState, cfg: &MonitorConfig) {
     }
     state.issues.retain(|_, stamps| !stamps.is_empty());
     state.actions.retain(|t| *t >= cutoff);
-}
-
-fn batch_key(m: &Member, ids: &[String]) -> Result<String> {
-    Ok(short_hash(&serde_json::to_string(&(&m.id, m.provider, &m.model, &m.account_id, ids))?))
-}
-
-/// Only a rejected request without tool use or output may opt in.
-pub(crate) fn mark_overload(s: &Store, team: &str, m: &Member, ids: &[String]) -> Result<()> {
-    if s.get_meta(&format!("anton_managed:{team}")).as_deref() == Some("1") {
-        let marker = format!("{}:{}", s.runtime(&m.id).updated_at, batch_key(m, ids)?);
-        s.set_meta(&format!("anton_retry:{}", m.id), &marker)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn retry_due(s: &Store, team: &Team, m: &Member, inbox: &[crate::model::Message]) -> Result<bool> {
-    let rt = s.runtime(&m.id);
-    let cfg = MonitorConfig::at(crate::model::now_ms());
-    if rt.status != RunStatus::Error || rt.last_error.as_deref() != Some("model overloaded")
-        || !(2_000..600_000).contains(&cfg.now_ms.saturating_sub(rt.updated_at)) {
-        return Ok(false);
-    }
-    let ids: Vec<_> = inbox.iter().map(|message| message.id.clone()).collect();
-    let batch = batch_key(m, &ids)?;
-    let key = format!("anton_retry:{}", m.id);
-    let marker = format!("{}:{batch}", rt.updated_at);
-    if s.get_meta(&key).as_ref() != Some(&marker) || anton_paused(s)? {
-        return Ok(false);
-    }
-    let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
-    if anton_paused(s)? || crate::delegation::is_owner_stopped(s, &team.id)
-        || crate::control::state(s, &m.id)? != "active"
-        || s.runtime(&m.id).updated_at != rt.updated_at
-        || tx.execute("DELETE FROM meta WHERE key=?1 AND value=?2", [&key, &marker])? != 1 {
-        return Ok(false);
-    }
-    let issue = format!("overload:{batch}");
-    let mut state = load_state(s)?;
-    prune_history(&mut state, &cfg);
-    if state.issues.contains_key(&issue) || !can_act(&state, &cfg, &issue) {
-        tx.commit()?;
-        return Ok(false);
-    }
-    let mut report = TickReport { paused: false, actions: vec![], blocked: None };
-    record_action(s, &mut state, &cfg, team, &mut report, ActionKind::RetryQueued, "anton.retry_queued",
-        Some(m.name.clone()), None, None, "Modellen är överbelastad. Ett omtag med samma modell.".into(),
-        false, issue, 1)?;
-    tx.commit()?;
-    Ok(true)
 }
 
 fn load_state(store: &Store) -> Result<MonitorState> {
@@ -608,7 +546,7 @@ pub(crate) fn release_inactive_checkout(
         }
         let mut state = load_state(s)?;
         prune_history(&mut state, &cfg);
-        let mut report = TickReport { paused: false, actions: vec![], blocked: None };
+        let mut report = TickReport::default();
         handle_abandoned_lock(s, &mut StoreActions, &cfg, &mut state, team, &task, &mut report)?;
         tx.commit()?;
         if !report.actions.is_empty() {
@@ -784,3 +722,7 @@ fn handle_stuck_task(
         attempts + 1,
     )
 }
+
+pub(crate) mod stuck;
+#[cfg(test)]
+mod tests;

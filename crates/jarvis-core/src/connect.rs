@@ -15,25 +15,6 @@ fn agent() -> ureq::Agent {
     ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build()
 }
 
-fn hidden(cmd: &str) -> std::process::Command {
-    let mut c = std::process::Command::new(cmd);
-    crate::providers::hide_window(&mut c);
-    c.stdin(std::process::Stdio::null());
-    c
-}
-
-fn powershell(script: &str) -> Result<String> {
-    let out = hidden("powershell").args(["-NoProfile", "-NonInteractive", "-Command", script]).output()?;
-    if !out.status.success() {
-        bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
-}
-
 // ---------- phone (ntfy) ----------
 
 /// A button on a phone notification: tapping it posts `reply` back to Anton.
@@ -70,48 +51,10 @@ pub fn phone_push(topic: &str, title: &str, text: &str, actions: &[PhoneAction])
     Ok(())
 }
 
-/// Replies the owner sent from the phone since `since` (unix seconds): (time, text).
-pub fn phone_replies(topic: &str, since: i64) -> Result<Vec<(i64, String)>> {
-    if topic.trim().is_empty() {
-        return Ok(vec![]);
-    }
-    let url = format!("{NTFY}/{topic}-svar/json?poll=1&since={since}");
-    let text = agent().get(&url).call().map_err(|e| anyhow!("ntfy: {e}"))?.into_string()?;
-    Ok(parse_ntfy(&text))
-}
-
-fn parse_ntfy(text: &str) -> Vec<(i64, String)> {
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["event"] == "message")
-        .filter_map(|v| Some((v["time"].as_i64()?, v["message"].as_str()?.trim().to_string())))
-        .filter(|(_, m)| !m.is_empty())
-        .collect()
-}
-
-/// What a reply from the phone means.
-#[derive(Debug, PartialEq)]
-pub enum PhoneReply {
-    Allow(String),
-    Deny(String),
-    Retry(String),
-    /// Anything else is a message to Anton.
-    Say(String),
-}
-
-pub fn parse_reply(text: &str) -> PhoneReply {
-    let t = text.trim();
-    let arg = |p: &str| t[p.len()..].trim().to_string();
-    if t.starts_with("allow:") {
-        PhoneReply::Allow(arg("allow:"))
-    } else if t.starts_with("deny:") {
-        PhoneReply::Deny(arg("deny:"))
-    } else if t.starts_with("retry:") {
-        PhoneReply::Retry(arg("retry:"))
-    } else {
-        PhoneReply::Say(t.to_string())
-    }
-}
+mod replies;
+pub use replies::{parse_reply, phone_replies, PhonePoll, PhoneReply, PhoneReplyCursor, PhoneRetry, PhoneSince};
+#[cfg(test)]
+use replies::parse_ntfy;
 
 // ---------- Discord ----------
 
@@ -126,69 +69,45 @@ pub fn discord_post(webhook: &str, text: &str) -> Result<()> {
 
 // ---------- SSH ----------
 
+/// How long a command on a server may take before the connection is closed.
+const SSH_LIMIT: Duration = Duration::from_secs(10 * 60);
+
 /// Runs one command on an allowed host with the system's ssh (keys from ~/.ssh).
 pub fn ssh_run(allowed: &str, host: &str, command: &str) -> Result<String> {
     let host = host.trim();
-    if !allowed.split(',').map(str::trim).any(|h| !h.is_empty() && h.eq_ignore_ascii_case(host)) {
+    if !ssh_allowed(allowed, host) {
         bail!("{host} finns inte bland tillåtna SSH-värdar (Inställningar › Kopplingar)");
     }
-    let out = hidden("ssh")
-        .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, command])
-        .output()
-        .context("ssh saknas")?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.trim().is_empty() {
+    let mut c = std::process::Command::new("ssh");
+    // The two alive options notice a connection that died without a word.
+    c.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", host, command]);
+    let out = crate::launch::run(&mut c, b"", SSH_LIMIT).context("ssh saknas")?;
+    Ok(ssh_text(&out, SSH_LIMIT))
+}
+
+/// Whether the owner has allowed this SSH host. `allowed` is the comma separated setting.
+pub fn ssh_allowed(allowed: &str, host: &str) -> bool {
+    allowed.split(',').map(str::trim).any(|h| !h.is_empty() && h.eq_ignore_ascii_case(host))
+}
+
+fn ssh_text(out: &crate::launch::Output, limit: Duration) -> String {
+    let mut text = out.text();
+    let err = out.error();
+    if !err.is_empty() {
         text.push_str("\n[stderr]\n");
-        text.push_str(err.trim());
+        text.push_str(&err);
     }
-    text.push_str(&format!("\n[exit {}]", out.status.code().unwrap_or(-1)));
-    Ok(text.chars().rev().take(20_000).collect::<Vec<_>>().into_iter().rev().collect())
-}
-
-// ---------- calendar ----------
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Event {
-    pub start: String,
-    pub summary: String,
-}
-
-/// Events from an iCal feed that start within `days` days from now.
-pub fn calendar(ics_url: &str, days: i64) -> Result<Vec<Event>> {
-    if ics_url.trim().is_empty() {
-        bail!("Ingen kalender kopplad (Inställningar › Kopplingar)");
+    match out.status {
+        Some(status) => text.push_str(&format!("\n[exit {}]", status.code().unwrap_or(-1))),
+        None => text.push_str(&format!(
+            "\n[stopped after {} minutes. The command can still be running on the server. Start long work there in the background and check on it.]",
+            limit.as_secs() / 60)),
     }
-    let url = ics_url.trim().replacen("webcal://", "https://", 1);
-    let text = agent().get(&url).call().map_err(|e| anyhow!("Kalender: {e}"))?.into_string()?;
-    let now = chrono::Local::now().naive_local();
-    Ok(parse_ics(&text, now, now + chrono::Duration::days(days)))
+    text.chars().rev().take(20_000).collect::<Vec<_>>().into_iter().rev().collect()
 }
 
-fn parse_ics(text: &str, from: chrono::NaiveDateTime, to: chrono::NaiveDateTime) -> Vec<Event> {
-    // Unfold continuation lines first (RFC 5545: a line starting with a space continues).
-    let unfolded = text.replace("\r\n ", "").replace("\n ", "");
-    let mut out = vec![];
-    for block in unfolded.split("BEGIN:VEVENT").skip(1) {
-        let field = |name: &str| {
-            block.lines().find(|l| l.starts_with(name) && (l[name.len()..].starts_with(':') || l[name.len()..].starts_with(';'))).and_then(|l| l.split_once(':')).map(|(_, v)| v.trim().to_string())
-        };
-        let (Some(start), Some(summary)) = (field("DTSTART"), field("SUMMARY")) else { continue };
-        let digits: String = start.chars().filter(|c| c.is_ascii_digit()).collect();
-        let when = if digits.len() >= 12 {
-            chrono::NaiveDateTime::parse_from_str(&digits[..12], "%Y%m%d%H%M").ok()
-        } else {
-            chrono::NaiveDate::parse_from_str(&digits.get(..8).unwrap_or(""), "%Y%m%d").ok().and_then(|d| d.and_hms_opt(0, 0, 0))
-        };
-        if let Some(w) = when {
-            if w >= from - chrono::Duration::hours(12) && w <= to {
-                out.push((w, Event { start: w.format("%a %d %b %H:%M").to_string(), summary: summary.replace("\\,", ",") }));
-            }
-        }
-    }
-    out.sort_by_key(|e| e.0);
-    out.into_iter().map(|e| e.1).collect()
-}
+mod calendar;
+pub use calendar::{calendar, Event};
 
 // ---------- mail ----------
 
@@ -210,18 +129,16 @@ pub fn send_email(store: &Store, prefs: &Prefs, to: &str, subject: &str, body: &
         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(587)),
         None => (prefs.smtp_host.clone(), 587),
     };
-    let script = format!(
-        "$p = ConvertTo-SecureString {pass} -AsPlainText -Force; $c = New-Object System.Management.Automation.PSCredential({user}, $p); \
-         Send-MailMessage -SmtpServer {host} -Port {port} -UseSsl -Credential $c -From {user} -To {to} -Subject {subj} -Body {body} -Encoding UTF8 -WarningAction SilentlyContinue",
-        pass = ps_quote(&pass),
-        user = ps_quote(&prefs.smtp_user),
-        host = ps_quote(&host),
-        to = ps_quote(to.trim()),
-        subj = ps_quote(subject),
-        body = ps_quote(body),
-    );
-    powershell(&script).map(|_| ()).map_err(|e| anyhow!("Mejlet gick inte iväg: {}", crate::supervisor::one_line(&e.to_string(), 160)))
+    let mail = json!({"host": host, "port": port, "ssl": true, "user": prefs.smtp_user, "pass": pass,
+        "to": to.trim(), "subject": subject, "body": body});
+    crate::launch::powershell(MAIL, &mail, Duration::from_secs(120)).map(|_| ())
+        .map_err(|e| anyhow!("Mejlet gick inte iväg: {}", crate::supervisor::one_line(&e.to_string(), 160)))
 }
+
+const MAIL: &str = "$p = ConvertTo-SecureString $d.pass -AsPlainText -Force; \
+    $c = New-Object System.Management.Automation.PSCredential($d.user, $p); \
+    Send-MailMessage -SmtpServer $d.host -Port $d.port -UseSsl:$d.ssl -Credential $c -From $d.user -To $d.to \
+    -Subject $d.subject -Body $d.body -Encoding UTF8 -WarningAction SilentlyContinue";
 
 // ---------- screen ----------
 
@@ -229,17 +146,15 @@ pub fn send_email(store: &Store, prefs: &Prefs, to: &str, subject: &str, body: &
 pub fn screenshot(dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let file = dir.join(format!("skarm-{}.png", chrono::Local::now().format("%Y%m%d-%H%M%S")));
-    let script = format!(
-        "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
-         $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
-         $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; \
-         $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); \
-         $bmp.Save({}, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()",
-        ps_quote(&file.to_string_lossy())
-    );
-    powershell(&script)?;
+    crate::launch::powershell(SCREEN, &json!({"file": file}), Duration::from_secs(60))?;
     Ok(file)
 }
+
+const SCREEN: &str = "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen; \
+    $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height; \
+    $g = [System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size); \
+    $bmp.Save($d.file, [System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose()";
 
 // ---------- game lock (same file format as the owner's gamelock.py; 10 min stale grace) ----------
 
@@ -429,6 +344,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phone_replies_keep_distinct_ids_for_same_second_and_text() {
+        let rows = parse_ntfy(
+            r#"{"event":"message","id":"a","time":10,"message":"again"}
+{"event":"message","id":"b","time":10,"message":"again"}
+{"event":"message","id":"a","time":10,"message":"again"}"#,
+        );
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].1, "again");
+        assert_ne!(rows[0], rows[1], "the poll discarded the only way to distinguish two taps");
+        assert_eq!(rows[0], rows[2], "the same event needs a stable identity across retries");
+    }
+
+    #[test]
+    fn phone_replies_reject_old_or_invalid_retry_buttons() {
+        for text in [
+            "retry:worker", "retry:", "retry:working:123:worker", "retry:error:123:",
+            "retry:error:-1:worker", "retry:paused:unknown:worker", "retry::123:worker",
+        ] {
+            assert!(
+                !matches!(parse_reply(text), PhoneReply::Retry(_) | PhoneReply::Say(_)),
+                "an invalid button must not run a turn or become an owner message: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn phone_replies_parse() {
         let t = "{\"event\":\"open\"}\n{\"event\":\"message\",\"time\":5,\"message\":\"allow:abc\"}\n{\"event\":\"message\",\"time\":6,\"message\":\"Bygg en ny knapp\"}\n";
         let r = parse_ntfy(t);
@@ -437,13 +378,66 @@ mod tests {
         assert_eq!(parse_reply(&r[1].1), PhoneReply::Say("Bygg en ny knapp".into()));
     }
 
+    /// A mail server on this computer. It takes one mail and returns what it was given.
+    #[cfg(windows)]
+    fn mail_server() -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let mut answer = stream.try_clone().unwrap();
+            let mut say = |line: &str| { let _ = answer.write_all(format!("{line}\r\n").as_bytes()); };
+            say("220 test");
+            let (mut all, mut data) = (String::new(), false);
+            for line in BufReader::new(stream).lines() {
+                // The client may hang up without a goodbye once its mail is taken.
+                let Ok(line) = line else { break };
+                all.push_str(&line);
+                all.push('\n');
+                let word = line.split(' ').next().unwrap_or("").to_ascii_uppercase();
+                match word.as_str() {
+                    "." if data => { data = false; say("250 ok") }
+                    _ if data => {}
+                    "EHLO" => say("250-test\r\n250 AUTH LOGIN"),
+                    // The client sends the name with AUTH and the password after this.
+                    "AUTH" => say("334 UGFzc3dvcmQ6"),
+                    "DATA" => { data = true; say("354 go") }
+                    "QUIT" => { say("221 bye"); break }
+                    "MAIL" | "RCPT" => say("250 ok"),
+                    _ => say("235 ok"),
+                }
+            }
+            all
+        });
+        (port, seen)
+    }
+
+    #[cfg(windows)]
     #[test]
-    fn calendar_reads_upcoming_events() {
-        let ics = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nDTSTART:20261216T150000Z\r\nSUMMARY:Möte med\r\n  Anna\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nDTSTART;VALUE=DATE:20270301\r\nSUMMARY:Långt bort\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 16).unwrap().and_hms_opt(8, 0, 0).unwrap();
-        let ev = parse_ics(ics, now, now + chrono::Duration::days(7));
-        assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].summary, "Möte med Anna");
+    fn a_mail_with_every_kind_of_quote_arrives_unchanged() {
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (port, seen) = mail_server();
+        let text = "It’s ‘fine’ ‚here‛ 'now'; $env:PATH `n åäö 🎉";
+        let pass = "p’; exit 1; ‘w'ord";
+        let mail = json!({"host":"127.0.0.1","port":port,"ssl":false,"user":"me@example.com","pass":pass,
+            "to":"you@example.com","subject":text,"body":text});
+        crate::launch::powershell(MAIL, &mail, Duration::from_secs(60)).unwrap();
+        let seen = seen.join().unwrap();
+        assert!(seen.lines().any(|l| l == b64.encode(pass)), "the password changed: {seen}");
+        let (head, body) = seen.split_once("\n\n").unwrap();
+        let body: String = body.lines().take_while(|l| *l != ".").collect();
+        assert_eq!(String::from_utf8(b64.decode(body.trim()).unwrap()).unwrap().trim_end(), text);
+        assert!(head.contains("Subject: =?utf-8?B?"), "{head}");
+    }
+
+    #[test]
+    fn a_server_command_that_never_ends_says_so() {
+        let out = crate::launch::Output { status: None, out: b"started\n".to_vec(), err: vec![] };
+        let text = ssh_text(&out, SSH_LIMIT);
+        assert!(text.starts_with("started") && text.contains("stopped after 10 minutes"), "{text}");
     }
 
     #[test]

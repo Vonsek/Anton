@@ -140,6 +140,59 @@ pub fn account_env_var(p: Provider) -> &'static str {
     }
 }
 
+/// Variables that make a service bill per use instead of using its subscription.
+pub fn billed_vars(p: Provider) -> &'static [&'static str] {
+    match p {
+        // Every switch that the installed Claude Code has for another, billed service.
+        Provider::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+            "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE"],
+        Provider::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        Provider::OpenCode | Provider::Antigravity => &[],
+    }
+}
+
+/// Gives a child process the owner's shared keys, but nothing that Anton merely inherited and
+/// that would bill per use or replace the selected account's own sign-in.
+pub fn apply_shared_env(c: &mut Command, p: Provider, extra_account: bool, shared: impl IntoIterator<Item = (String, String)>) {
+    for name in billed_vars(p) {
+        c.env_remove(name);
+    }
+    for (name, value) in shared {
+        c.env(name, value);
+    }
+    // This token is one account's sign-in and would win over the folder of every other account.
+    if extra_account && p == Provider::Claude {
+        c.env_remove("CLAUDE_CODE_OAUTH_TOKEN");
+    }
+}
+
+/// Account variables this process inherited from an agent that Anton once started.
+pub(crate) fn inherited_account_vars(accounts: &[crate::model::Account], var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> = accounts
+        .iter()
+        .filter(|a| !a.config_dir.is_empty())
+        .filter_map(|a| {
+            let name = account_env_var(a.provider);
+            var(name).is_some_and(|v| same_dir(Path::new(&v), Path::new(&a.config_dir))).then_some(name)
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// An agent can restart Anton. Without this, the standard account would silently become the
+/// account of that agent. Folders the owner set for the whole computer are kept.
+pub fn forget_inherited_account(accounts: &[crate::model::Account]) {
+    for name in inherited_account_vars(accounts, |name| std::env::var_os(name)) {
+        match dirs::home_dir().filter(|_| name == "USERPROFILE") {
+            Some(home) => std::env::set_var(name, home),
+            None => std::env::remove_var(name),
+        }
+    }
+}
+
 /// Command that signs an account in, run in a visible console by the GUI.
 pub fn login_args(p: Provider) -> Vec<&'static str> {
     match p {
@@ -180,7 +233,8 @@ pub struct TurnSpec {
     pub cwd: PathBuf,
     pub mcp: Option<McpSpec>,
     pub permission_mode: PermissionMode,
-    pub isolate_plugins: bool,
+    /// Nobody watches: only Anton's own tools, and none of the services that the owner has connected.
+    pub own_tools_only: bool,
     pub account_dir: Option<String>,
     /// Folder for per-member generated config (OpenCode MCP config).
     pub scratch_dir: PathBuf,
@@ -194,6 +248,9 @@ pub struct TurnSpec {
     /// messages and the read-only `git` tool) stay available so the owner can always talk
     /// to the lead.
     pub is_lead: bool,
+    /// Settings that put Anton's check in front of every call in Codex (`gate::calls::codex_settings`).
+    /// Without them "Anton decides" keeps Codex in its own sandbox.
+    pub codex_check: Vec<String>,
 }
 
 /// The final process invocation for a turn.
@@ -232,32 +289,44 @@ fn toml_literal(s: &str) -> String {
 /// Prompts longer than this go through a file: the Windows command line stops at 32 767
 /// characters (8 191 through cmd shims), and a long inbox made the CLI fail with os error 206.
 pub const INLINE_PROMPT_MAX: usize = 6000;
+/// Windows allows 32,767 characters for the whole command line. This leaves room for the rest.
+const INLINE_SYSTEM_MAX: usize = 20_000;
+
+/// Saves a text that is too long for the command line. The file is named after the text, so a slow start that
+/// was stopped can not change what the agent's next turn reads.
+fn text_file(spec: &TurnSpec, name: &str, text: &str) -> anyhow::Result<PathBuf> {
+    use anyhow::Context;
+    let path = spec.scratch_dir.join(format!("{name}-{}.md", &crate::archive::sha256_hex(text.as_bytes())[..16]));
+    std::fs::create_dir_all(&spec.scratch_dir)
+        .and_then(|()| std::fs::write(&path, text))
+        .with_context(|| format!("Kunde inte skriva instruktionerna {}", path.display()))?;
+    Ok(path)
+}
+
+/// Removes the texts of earlier turns, so the agent does not stumble on them. Another start can be using a new one.
+fn drop_old_texts(dir: &Path) {
+    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let is_ours = (name.starts_with("turn-prompt") || name.starts_with("system-prompt")) && name.ends_with(".md");
+        let is_old = || file.metadata().and_then(|m| m.modified()).ok().and_then(|at| at.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(3600));
+        if is_ours && is_old() { let _ = std::fs::remove_file(file.path()); }
+    }
+}
 
 /// The prompt for CLIs that only take it as an argument. A long one is written to a file
 /// in the member's scratch folder and the argument tells the agent to read it.
-fn arg_prompt(spec: &TurnSpec, prompt: String) -> String {
-    let path = spec.scratch_dir.join("turn-prompt.md");
+fn arg_prompt(spec: &TurnSpec, prompt: String) -> anyhow::Result<(String, Option<PathBuf>)> {
     if prompt.len() <= INLINE_PROMPT_MAX {
-        // No stale file from an earlier long turn for the agent to stumble on.
-        let _ = std::fs::remove_file(&path);
-        return prompt;
+        return Ok((prompt, None));
     }
-    let _ = std::fs::create_dir_all(&spec.scratch_dir);
-    match std::fs::write(&path, &prompt) {
-        Ok(()) => format!(
-            "Your instructions and new messages for this turn are too long for the command line, so they are in this file:\n{}\n\nRead the whole file now with your file-reading tool (it is {} characters), then do what it says.",
-            path.display(),
-            prompt.len()
-        ),
-        Err(_) => {
-            // Better a cut message than a turn that cannot start.
-            let mut end = INLINE_PROMPT_MAX;
-            while !prompt.is_char_boundary(end) {
-                end -= 1;
-            }
-            format!("{}\n\n[Cut: the rest did not fit.]", &prompt[..end])
-        }
-    }
+    // Never cut it: the messages wait in the inbox until a turn can have all of them.
+    let path = text_file(spec, "turn-prompt", &prompt)?;
+    Ok((format!(
+        "Your instructions and new messages for this turn are too long for the command line, so they are in this file:\n{}\n\nRead the whole file now with your file-reading tool (it is {} characters), then do what it says.",
+        path.display(),
+        prompt.len()
+    ), Some(path)))
 }
 
 /// Reads only `enabledPlugins` and `extraKnownMarketplaces` from `<home>/.claude/settings.json`
@@ -374,6 +443,28 @@ pub const CLAUDE_DISALLOWED_CONNECTORS: &[&str] = &[
     "mcp__higgsfield",
 ];
 
+/// Claude Code's own tools that reach outside Anton without the owner seeing it: notices to his phone,
+/// work in the cloud, his other sessions, and pages, plugins and guides that are published from his account.
+/// `ScheduleWakeup` keeps the finished turn open until its clock rings, for up to an hour, and the member can do
+/// nothing else meanwhile. The `Cron` tools set the same kind of clock.
+pub const CLAUDE_DISALLOWED_OUTSIDE: &[&str] = &[
+    "PushNotification",
+    "RemoteTrigger",
+    "mcp__claude_ai_Claude_Fleets",
+    "SendMessage",
+    "ListAgents",
+    "Artifact",
+    "ArtifactComments",
+    "ArtifactData",
+    "PublishPlugin",
+    "SavePlugin",
+    "ShareOnboardingGuide",
+    "ScheduleWakeup",
+    "CronCreate",
+    "CronDelete",
+    "CronList",
+];
+
 /// Paid/money-moving MCP servers that must be disabled on Codex agent turns when present
 /// in the owner's Codex config.toml. Only configured entries are disabled because Codex
 /// rejects `-c mcp_servers.<name>.enabled=false` for servers not defined in config.toml.
@@ -388,10 +479,16 @@ pub const CODEX_DISALLOWED_MCP_SERVERS: &[&str] = &[
 /// Returns which entries of `CODEX_DISALLOWED_MCP_SERVERS` are configured in
 /// `<config_dir>/config.toml` (matching `[mcp_servers.<name>]` section headers).
 pub fn codex_configured_disallowed_mcp_servers(config_dir: &Path) -> Vec<&'static str> {
+    let configured = codex_mcp_servers(config_dir);
+    CODEX_DISALLOWED_MCP_SERVERS.iter().copied().filter(|blocked| configured.iter().any(|name| name.eq_ignore_ascii_case(blocked))).collect()
+}
+
+/// Every MCP server with a section of its own in the owner's Codex config.toml.
+fn codex_mcp_servers(config_dir: &Path) -> Vec<String> {
     let Ok(raw) = std::fs::read_to_string(config_dir.join("config.toml")) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
+    let mut found: Vec<String> = Vec::new();
     for line in raw.lines() {
         let trimmed = line.split('#').next().unwrap_or("").trim();
         let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
@@ -407,10 +504,10 @@ pub fn codex_configured_disallowed_mcp_servers(config_dir: &Path) -> Vec<&'stati
             .trim()
             .trim_matches('"')
             .trim_matches('\'');
-        for &blocked in CODEX_DISALLOWED_MCP_SERVERS {
-            if name.eq_ignore_ascii_case(blocked) && !found.contains(&blocked) {
-                found.push(blocked);
-            }
+        // Codex takes the name as a part of a path, so another sign would point somewhere else.
+        let plain = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+        if plain && !found.iter().any(|f| f == name) {
+            found.push(name.to_owned());
         }
     }
     found
@@ -533,6 +630,7 @@ fn verify_guard(spec: &TurnSpec, inv: &Invocation) -> anyhow::Result<()> {
 
 pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) -> anyhow::Result<Invocation> {
     use anyhow::Context;
+    drop_old_texts(&spec.scratch_dir);
     let mut env: Vec<(String, String)> = Vec::new();
     if let Some(dir) = &spec.account_dir {
         env.push((account_env_var(spec.provider).to_string(), dir.clone()));
@@ -551,7 +649,10 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
             if spec.effort != Effort::Default {
                 a.extend(["--effort".into(), spec.effort.as_str().into()]);
             }
-            if !spec.system_prompt.is_empty() {
+            if spec.system_prompt.len() > INLINE_SYSTEM_MAX {
+                let path = text_file(spec, "system-prompt", &spec.system_prompt)?;
+                a.extend(["--append-system-prompt-file".into(), path.to_string_lossy().to_string()]);
+            } else if !spec.system_prompt.is_empty() {
                 a.extend(["--append-system-prompt".into(), spec.system_prompt.clone()]);
             }
             if let Some(s) = &spec.resume_session {
@@ -564,6 +665,8 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                 a.push("--strict-mcp-config".into());
                 a.extend(["--setting-sources".into(), "project,local".into()]);
             } else {
+                // The same answer, sent in pieces as it is written. Costs no extra tokens.
+                a.push("--include-partial-messages".into());
                 if let Some(m) = &spec.mcp {
                     let cfg = serde_json::json!({
                         // Only the team tools load up front; Claude Code's own extras stay deferred
@@ -577,9 +680,19 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                     a.extend(["--mcp-config".into(), cfg.to_string()]);
                     a.extend(["--allowedTools".into(), "mcp__jarvis".into()]);
                 }
-                let mut denied: Vec<&str> = CLAUDE_DISALLOWED_CONNECTORS.to_vec();
+                if spec.own_tools_only {
+                    a.push("--strict-mcp-config".into());
+                }
+                let mut denied: Vec<&str> = [CLAUDE_DISALLOWED_CONNECTORS, CLAUDE_DISALLOWED_OUTSIDE].concat();
                 if spec.is_lead {
                     denied.extend_from_slice(CLAUDE_LEAD_DISALLOWED_TOOLS);
+                }
+                // Nothing is asked in this mode, and a push without its hook would never reach the owner.
+                if spec.permission_mode == PermissionMode::Full && !spec.is_lead {
+                    denied.extend(["Bash(git push*--no-ver*)", "Bash(git -*push*--no-ver*)", "Bash(git submodule*push*--no-ver*)", "Bash(git rebase*push*--no-ver*)", "Bash(git -*hooksPath*push*)", "Bash(git -*hookspath*push*)",
+                        "Bash(git send-pack*)", "Bash(git -*send-pack*)",
+                        "PowerShell(git push*--no-ver*)", "PowerShell(git -*push*--no-ver*)", "PowerShell(git submodule*push*--no-ver*)", "PowerShell(git rebase*push*--no-ver*)", "PowerShell(git -*hooksPath*push*)", "PowerShell(git -*hookspath*push*)",
+                        "PowerShell(git send-pack*)", "PowerShell(git -*send-pack*)"]);
                 }
                 a.extend(["--disallowedTools".into(), denied.join(",")]);
                 // Extra Claude accounts use a separate CLAUDE_CONFIG_DIR without the owner's
@@ -643,7 +756,7 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                         // "Jarvis bestämmer" never asks, and workspace-write keeps .git read-only, so
                         // a Codex agent could not commit or add a worktree. `-s` is not accepted by
                         // `exec resume`; the config key works for both.
-                        PermissionMode::Auto => opts.extend(["-c".into(), "sandbox_mode=\"danger-full-access\"".into()]),
+                        PermissionMode::Auto if !spec.codex_check.is_empty() => opts.extend(["-c".into(), "sandbox_mode=\"danger-full-access\"".into()]),
                         _ => {
                             opts.extend(["-c".into(), "sandbox_mode=\"workspace-write\"".into()]);
                             // Agents push, open PRs and keep worktrees next to the project, so the
@@ -654,6 +767,9 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                         }
                     }
                 }
+                if spec.permission_mode != PermissionMode::Full {
+                    opts.extend(spec.codex_check.iter().cloned());
+                }
                 if let Some(m) = &spec.mcp {
                     opts.extend([
                         "-c".into(),
@@ -661,6 +777,8 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                     ]);
                     let args: Vec<String> = m.args.iter().map(|s| toml_literal(s)).collect();
                     opts.extend(["-c".into(), r#"mcp_servers.jarvis.env_vars=["JARVIS_MCP_SESSION"]"#.into()]);
+                    // Codex stops waiting for a tool after five minutes, and the owner has twenty to answer.
+                    opts.extend(["-c".into(), "mcp_servers.jarvis.tool_timeout_sec=1560".into()]);
                     opts.extend(["-c".into(), format!("mcp_servers.jarvis.args=[{}]", args.join(","))]);
                     // Headless Codex cannot ask, and "approval_policy=never" alone rejects MCP calls.
                     opts.extend(["-c".into(), "mcp_servers.jarvis.default_tools_approval_mode=\"approve\"".into()]);
@@ -674,6 +792,11 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                 if let Some(dir) = codex_dir {
                     for srv in codex_configured_disallowed_mcp_servers(&dir) {
                         opts.extend(["-c".into(), format!("mcp_servers.{srv}.enabled=false")]);
+                    }
+                    if spec.own_tools_only {
+                        for srv in codex_mcp_servers(&dir).into_iter().filter(|srv| srv != "jarvis") {
+                            opts.extend(["-c".into(), format!("mcp_servers.{srv}.enabled=false")]);
+                        }
                     }
                 }
             }
@@ -734,7 +857,13 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                     // sibling worktree outside the project would always fail.
                     serde_json::json!({
                         "$schema": "https://opencode.ai/config.json",
-                        "permission": { "external_directory": "allow" }
+                        // Nobody can answer OpenCode's own questions. Anton's Git hook and the programs in
+                        // front (`gate::front`) ask the owner before anything is published. What goes
+                        // around them is refused. The last matching rule wins.
+                        "permission": { "external_directory": "allow", "bash": {
+                            "*": "allow", "git push*--no-ver*": "deny", "git -*push*--no-ver*": "deny", "git submodule*push*--no-ver*": "deny", "git rebase*push*--no-ver*": "deny", "git -*hooksPath*push*": "deny", "git -*hookspath*push*": "deny",
+                            "git send-pack*": "deny", "git -*send-pack*": "deny", "git tag -a*": "deny", "git tag -s*": "deny",
+                        } }
                     })
                 };
                 if !spec.read_only {
@@ -748,6 +877,15 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                 // never spawn without it.
                 std::fs::create_dir_all(&spec.scratch_dir)
                     .with_context(|| format!("Kunde inte skapa OpenCode-mappen {}", spec.scratch_dir.display()))?;
+                if let Some(m) = spec.mcp.as_ref().filter(|_| !spec.read_only && spec.permission_mode != PermissionMode::Full) {
+                    let checked = crate::gate::calls::checked_opencode(&spec.scratch_dir, &m.exe, &cfg["permission"])?;
+                    cfg["plugin"] = serde_json::json!([checked.plugin]);
+                    // This turn uses Anton's settings while keeping the account's providers and plugins.
+                    env.push(("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into()));
+                    env.push(("OPENCODE_PERMISSION".into(), crate::gate::calls::OPENCODE_CLOSED.into()));
+                    env.push(("OPENCODE_CONFIG_CONTENT".into(), checked.policy));
+                    a.extend(["--agent".into(), checked.agent]);
+                }
                 let path = spec.scratch_dir.join("opencode.json");
                 std::fs::write(&path, cfg.to_string())
                     .with_context(|| format!("Kunde inte skriva OpenCode-konfigurationen {}", path.display()))?;
@@ -758,13 +896,11 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
             } else {
                 spec.prompt.clone()
             };
-            let short = arg_prompt(spec, prompt);
+            let (short, file) = arg_prompt(spec, prompt)?;
             // OpenCode attaches the file itself, so reading it needs no permission. `--file`
             // takes a list and swallows every word after it, so the message must come first.
-            let file = spec.scratch_dir.join("turn-prompt.md");
-            let attach = short.contains(&file.display().to_string());
             a.push(short);
-            if attach {
+            if let Some(file) = file {
                 a.extend(["--file".into(), file.display().to_string()]);
             }
             Ok(Invocation { args: a, env, stdin: None, cwd: None })
@@ -836,7 +972,7 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
                     format!("{where_to_work}\n\n{}", spec.prompt)
                 }
             };
-            a.extend(["-p".into(), arg_prompt(spec, prompt)]);
+            a.extend(["-p".into(), arg_prompt(spec, prompt)?.0]);
             Ok(Invocation { args: a, env, stdin: None, cwd: Some(spec.scratch_dir.clone()) })
         }
     }
@@ -847,13 +983,19 @@ pub fn try_build_invocation_with_home(spec: &TurnSpec, home_dir: Option<&Path>) 
 pub enum AgentEvent {
     Session(String),
     Text(String),
+    /// Text that is still being written. Never saved.
+    Partial(crate::stream::Partial),
     Thinking(String),
     Tool { name: String, detail: String },
     ToolResult { text: String, is_error: bool },
     Usage { input: i64, output: i64, cost_usd: f64 },
     RateLimit(Vec<crate::quota::QuotaWindow>),
+    /// The turn's own verdict. A success outranks every `Error` before it.
     Finished { text: Option<String>, is_error: bool },
+    /// Counts only if the turn does not finish well: a lost connection is reported like this too.
     Error(String),
+    /// Worth a line in the log. Says nothing about how the turn went.
+    Warning(String),
 }
 
 fn s(v: &Value) -> String {
@@ -894,7 +1036,7 @@ fn tool_result_text(content: &Value) -> String {
     }
 }
 
-/// Parses one stdout line. Non-JSON lines become plain text.
+/// Parses one stdout line. The services answer in JSON. Anything else is a note from the program.
 pub fn parse_line(provider: Provider, line: &str) -> Vec<AgentEvent> {
     let line = line.trim();
     if line.is_empty() {
@@ -902,7 +1044,8 @@ pub fn parse_line(provider: Provider, line: &str) -> Vec<AgentEvent> {
     }
     let v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(_) => return vec![AgentEvent::Text(line.to_string())],
+        Err(_) if provider == Provider::Claude && crate::stream::damaged(line) => return vec![],
+        Err(_) => return vec![AgentEvent::Warning(short(line, 400))],
     };
     match provider {
         Provider::Claude => parse_claude(&v),
@@ -920,9 +1063,17 @@ fn parse_claude(v: &Value) -> Vec<AgentEvent> {
                 out.push(AgentEvent::Session(id.to_string()));
             }
         }
+        // Sent all the time while the model thinks without showing its thoughts.
+        "system" if v["subtype"] == "thinking_tokens" && v["parent_tool_use_id"].is_null() => {
+            out.push(AgentEvent::Partial(crate::stream::Partial::Thinking));
+        }
+        "stream_event" => out.extend(crate::stream::claude(v).map(AgentEvent::Partial)),
         "assistant" => {
+            // A helper answers the agent, not the owner.
+            let helper = !v["parent_tool_use_id"].is_null();
             for block in v["message"]["content"].as_array().into_iter().flatten() {
                 match block["type"].as_str().unwrap_or("") {
+                    "text" if helper => {}
                     "text" => {
                         let t = s(&block["text"]);
                         if !t.trim().is_empty() {
@@ -1028,7 +1179,9 @@ fn parse_codex(v: &Value) -> Vec<AgentEvent> {
                     name: "web_search".into(),
                     detail: s(&item["query"]),
                 }),
-                "error" => out.push(AgentEvent::Error(s(&item["message"]))),
+                // Codex's name for a warning, such as a session that changes model. Real failures
+                // come as `turn.failed`.
+                "error" if done => out.push(AgentEvent::Warning(s(&item["message"]))),
                 _ => {}
             }
         }
@@ -1077,6 +1230,7 @@ fn parse_antigravity(v: &Value) -> Vec<AgentEvent> {
         "step_update" => {
             let st = &v["step_update"];
             let done = st["state"] == "DONE";
+            out.extend(crate::stream::antigravity(st).map(AgentEvent::Partial));
             match st["step_type"].as_str().unwrap_or("") {
                 "tool" => {
                     let info = &st["tool_info"];
@@ -1192,16 +1346,22 @@ mod tests {
             prompt: "hello\nworld".into(),
             system_prompt: "You are dev.".into(),
             resume_session: None,
-            cwd: PathBuf::from("K:/proj"),
-            mcp: Some(McpSpec { exe: PathBuf::from("K:/j/jarvis-mcp.exe"), args: vec!["--team".into(), "t1".into()] }),
+            cwd: PathBuf::from("R:/proj"),
+            mcp: Some(McpSpec { exe: PathBuf::from("R:/j/jarvis-mcp.exe"), args: vec!["--team".into(), "t1".into()] }),
             permission_mode: PermissionMode::Ask,
-            isolate_plugins: true,
-            account_dir: Some("K:/acc/work".into()),
+            own_tools_only: false,
+            account_dir: Some("R:/acc/work".into()),
             scratch_dir: root.join("scratch"),
             context_tokens: 0,
             read_only: false,
             is_lead: false,
+            codex_check: Vec::new(),
         }
+    }
+
+    fn texts(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path())
+            .filter(|file| file.file_name().unwrap().to_string_lossy().starts_with("turn-prompt-")).collect()
     }
 
     #[test]
@@ -1213,12 +1373,19 @@ mod tests {
             let inv = build_invocation(&sp);
             let total: usize = inv.args.iter().map(|a| a.len() + 1).sum();
             assert!(total < 8000, "{p:?}: command line is {total} chars");
-            let file = sp.scratch_dir.join("turn-prompt.md");
+            let file = texts(&sp.scratch_dir).remove(0);
             let saved = std::fs::read_to_string(&file).unwrap();
-            // A short turn afterwards removes the old file.
+            // The next turn has a file of its own, also when this one is still being started.
+            sp.prompt = "Nya order ".repeat(6_000);
+            build_invocation(&sp);
+            assert_eq!(texts(&sp.scratch_dir).len(), 2);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved, "{p:?}: another start changed it");
+            // A short turn long afterwards removes it.
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+            std::fs::File::options().write(true).open(&file).unwrap().set_modified(old).unwrap();
             sp.prompt = "kort".into();
             build_invocation(&sp);
-            assert!(!file.exists(), "{p:?}: stale turn-prompt.md left behind");
+            assert!(!file.exists() && texts(&sp.scratch_dir).len() == 1, "{p:?}: an old text is left");
             assert!(saved.contains("You are dev.") && saved.ends_with(&"x".repeat(100)), "{p:?}: the whole prompt is in the file");
             assert!(inv.args.iter().any(|a| a.contains(&file.display().to_string())), "{p:?}: the argument points at the file");
             if p == Provider::OpenCode {
@@ -1235,9 +1402,46 @@ mod tests {
     }
 
     #[test]
+    fn a_long_prompt_that_cannot_be_saved_stops_the_turn_instead_of_being_cut() {
+        for p in [Provider::OpenCode, Provider::Antigravity] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut sp = spec_in(tmp.path(), p);
+            sp.prompt = "x".repeat(60_000);
+            build_invocation(&sp);
+            // A folder in the way fails like a full disk.
+            let file = texts(&sp.scratch_dir).remove(0);
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            let error = try_build_invocation_with_home(&sp, None).err().expect("the agent got half of its messages");
+            assert!(format!("{error:#}").contains("turn-prompt-"), "{p:?}: {error:#}");
+        }
+    }
+
+    #[test]
+    fn no_claude_agent_reaches_outside_anton_with_claude_codes_own_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        for mode in [PermissionMode::Full, PermissionMode::Auto, PermissionMode::AcceptEdits, PermissionMode::Ask] {
+            for (is_lead, resume) in [(false, None), (true, None), (false, Some("abc".to_string()))] {
+                let mut spec = spec_in(tmp.path(), Provider::Claude);
+                (spec.permission_mode, spec.is_lead, spec.resume_session) = (mode, is_lead, resume);
+                let inv = build_invocation_with_home(&spec, None);
+                let deny = &inv.args[inv.args.iter().position(|x| x == "--disallowedTools").unwrap() + 1];
+                let rules: Vec<&str> = deny.split(',').collect();
+                for tool in ["PushNotification", "RemoteTrigger", "SendMessage", "ListAgents", "Artifact", "PublishPlugin", "SavePlugin", "ScheduleWakeup", "CronCreate", "mcp__claude_ai_Claude_Fleets"] {
+                    assert!(rules.contains(&tool), "{mode:?} lead {is_lead}: {tool} is missing in {deny}");
+                }
+                // What an agent needs in its own work.
+                for tool in ["Task", "TaskStop", "Skill", "Read", "WebSearch", "ToolSearch", "Monitor"] {
+                    assert!(!rules.contains(&tool), "{mode:?} lead {is_lead}: {tool} is refused in {deny}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn claude_args() {
         let tmp = tempfile::tempdir().unwrap();
-        // Real turns ALWAYS load user settings/skills/plugins even if isolate_plugins was true.
+        // Real turns load the owner's settings, skills and plugins.
         let inv = build_invocation_with_home(&spec_in(tmp.path(), Provider::Claude), None);
         let a = inv.args.join(" ");
         assert!(a.contains("--model m1"));
@@ -1245,6 +1449,7 @@ mod tests {
         assert!(!a.contains("--strict-mcp-config"), "real Claude turns must load owner MCP/plugins: {a}");
         assert!(!a.contains("--setting-sources"), "real Claude turns must load user settings/skills: {a}");
         assert!(a.contains("--permission-prompt-tool mcp__jarvis__approve"));
+        assert!(a.contains("--include-partial-messages"), "answers would appear all at once: {a}");
         assert!(a.contains(r#""alwaysLoad":true"#), "team tools load up front");
         let deny_idx = inv.args.iter().position(|x| x == "--disallowedTools").expect("--disallowedTools must be passed");
         let deny = &inv.args[deny_idx + 1];
@@ -1254,16 +1459,32 @@ mod tests {
         assert!(!inv.env.iter().any(|(k, _)| k == "ENABLE_TOOL_SEARCH"), "tool search stays on for the rest");
         assert!(!a.contains("--resume"));
         assert_eq!(inv.stdin.as_deref(), Some("hello\nworld"));
-        assert!(inv.env.iter().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == "K:/acc/work"));
+        assert!(inv.env.iter().any(|(k, v)| k == "CLAUDE_CONFIG_DIR" && v == "R:/acc/work"));
         let mut sp = spec_in(tmp.path(), Provider::Claude);
         sp.resume_session = Some("abc".into());
         sp.permission_mode = PermissionMode::Full;
-        sp.isolate_plugins = false;
         let a = build_invocation_with_home(&sp, None).args.join(" ");
         assert!(a.contains("--resume abc"));
         assert!(a.contains("--dangerously-skip-permissions"));
         assert!(!a.contains("--strict-mcp-config"));
         assert!(!a.contains("--setting-sources"));
+    }
+
+    #[test]
+    fn a_turn_that_nobody_watches_gets_only_antons_own_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sp = spec_in(tmp.path(), Provider::Claude);
+        sp.own_tools_only = true;
+        let a = build_invocation_with_home(&sp, None).args;
+        assert!(a.contains(&"--strict-mcp-config".to_string()) && a.contains(&"--mcp-config".to_string()), "{a:?}");
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        std::fs::write(tmp.path().join(".codex").join("config.toml"), "[mcp_servers.mail]\nurl = \"https://example.com\"\n[mcp_servers.mail.env]\nA = \"1\"\n").unwrap();
+        let mut sp = spec_in(tmp.path(), Provider::Codex);
+        sp.account_dir = None;
+        let off = |sp: &TurnSpec| build_invocation_with_home(sp, Some(tmp.path())).args.iter().filter(|a| *a == "mcp_servers.mail.enabled=false").count();
+        assert_eq!(off(&sp), 0);
+        sp.own_tools_only = true;
+        assert_eq!(off(&sp), 1);
     }
 
     #[test]
@@ -1275,10 +1496,15 @@ mod tests {
         assert!(inv.args.contains(&"model_reasoning_effort=\"high\"".to_string()));
         assert!(!inv.args.contains(&"--ignore-user-config".to_string()), "real Codex turns must load user config/skills");
         assert!(inv.args.iter().any(|a| a.starts_with("mcp_servers.jarvis.args=['--team','t1']")));
+        assert!(inv.args.iter().any(|a| a == "mcp_servers.jarvis.tool_timeout_sec=1560"), "longer than the owner has to answer");
         assert!(inv.stdin.unwrap().starts_with("You are dev."));
         let mut sp = spec_in(tmp.path(), Provider::Codex);
         sp.permission_mode = PermissionMode::Auto;
+        // Without Anton's check in front of every call, Codex keeps to its own sandbox.
+        assert!(build_invocation(&sp).args.contains(&"sandbox_mode=\"workspace-write\"".to_string()));
+        sp.codex_check = vec!["-c".into(), "the-check".into()];
         let inv = build_invocation(&sp);
+        assert!(inv.args.windows(2).any(|w| w == ["-c", "the-check"]));
         // Auto must be able to commit and add worktrees; workspace-write keeps .git read-only.
         assert!(inv.args.contains(&"sandbox_mode=\"danger-full-access\"".to_string()));
         assert!(inv.args.contains(&"mcp_servers.jarvis.default_tools_approval_mode=\"approve\"".to_string()));
@@ -1293,14 +1519,14 @@ mod tests {
         assert!(roots.contains("proj-build"), "{roots}");
         let mut drive_spec = spec_in(tmp.path(), Provider::Codex);
         drive_spec.permission_mode = PermissionMode::AcceptEdits;
-        drive_spec.cwd = PathBuf::from(r"K:\X");
+        drive_spec.cwd = PathBuf::from(r"R:\X");
         let drive_inv = build_invocation(&drive_spec);
         let drive_roots = drive_inv
             .args
             .iter()
             .find(|a| a.starts_with("sandbox_workspace_write.writable_roots="))
             .unwrap();
-        assert!(drive_roots.contains(r"K:\X-build"), "{drive_roots}");
+        assert!(drive_roots.contains(r"R:\X-build"), "{drive_roots}");
         let mut sp = spec_in(tmp.path(), Provider::Codex);
         sp.resume_session = Some("th1".into());
         let inv = build_invocation(&sp);
@@ -1329,6 +1555,60 @@ mod tests {
     }
 
     #[test]
+    fn checked_opencode_uses_antons_config_without_project_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sp = spec_in(tmp.path(), Provider::OpenCode);
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            sp.permission_mode = mode;
+            for lead in [false, true] {
+                sp.is_lead = lead;
+                let inv = try_build_invocation(&sp).unwrap();
+                let project: Vec<_> = inv.env.iter()
+                    .filter(|(name, _)| name == "OPENCODE_DISABLE_PROJECT_CONFIG")
+                    .map(|(_, value)| value.as_str()).collect();
+                assert_eq!(project, ["1"], "a checked turn must use Anton's settings");
+                assert!(inv.env.iter().any(|(name, path)| name == "OPENCODE_CONFIG"
+                    && std::path::Path::new(path) == sp.scratch_dir.join("opencode.json")));
+                assert!(!inv.args.iter().any(|word| word == "--pure"), "keep the user's plugins");
+            }
+        }
+        sp.permission_mode = PermissionMode::Full;
+        sp.is_lead = false;
+        let full = try_build_invocation(&sp).unwrap();
+        assert!(full.env.iter().all(|(name, _)| name != "OPENCODE_DISABLE_PROJECT_CONFIG"));
+    }
+
+    #[test]
+    fn checked_opencode_keeps_the_selected_account_and_model_on_resume() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut sp = spec_in(tmp.path(), Provider::OpenCode);
+        for mode in [PermissionMode::Ask, PermissionMode::Auto] {
+            sp.permission_mode = mode;
+            // Reuse the member's scratch folder while switching accounts and back to the default.
+            for (account, model, session) in [
+                (None, "opencode/deepseek-v4.1-flash-free", "default-first"),
+                (Some("R:/fixture/Account A"), "deepseek/deepseek-flash", "session-a"),
+                (Some("R:/fixture/Account B"), "opencode-go/deepseek-v4.1-flash", "session-b"),
+                (None, "opencode/deepseek-v4.1-flash-free", "default-again"),
+            ] {
+                sp.account_dir = account.map(str::to_owned);
+                sp.model = model.into();
+                for resume in [None, Some(session)] {
+                    sp.resume_session = resume.map(str::to_owned);
+                    let inv = try_build_invocation(&sp).unwrap();
+                    let homes: Vec<_> = inv.env.iter().filter(|(k, _)| k.eq_ignore_ascii_case("XDG_DATA_HOME"))
+                        .map(|(_, v)| v.as_str()).collect();
+                    assert_eq!(homes, account.as_slice(), "{mode:?} {session} {resume:?}");
+                    let values = |flag: &str| inv.args.iter().enumerate().filter(|(_, arg)| arg.as_str() == flag)
+                        .map(|(i, _)| inv.args[i + 1].as_str()).collect::<Vec<_>>();
+                    assert_eq!(values("-m"), [model], "{mode:?} {session} {resume:?}");
+                    assert_eq!(values("--session"), resume.as_slice(), "{mode:?} {session}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn opencode_args_write_config() {
         let tmp = tempfile::tempdir().unwrap();
         let sp = spec_in(tmp.path(), Provider::OpenCode);
@@ -1339,7 +1619,42 @@ mod tests {
         let text = std::fs::read_to_string(&cfg.1).unwrap();
         assert!(text.contains("jarvis-mcp"));
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["permission"]["external_directory"], "allow");
+        // The selected agent, the default policy and the plugin must belong to this turn.
+        let checked_agent = |inv: &Invocation| {
+            assert!(inv.env.iter().any(|(k, v)| k == "OPENCODE_DISABLE_PROJECT_CONFIG" && v == "1"),
+                "resuming an earlier answer also needs the managed configuration");
+            assert!(inv.env.iter().any(|(k, v)| k == "OPENCODE_PERMISSION" && v == r#"{"?*":"deny"}"#));
+            let agents: Vec<_> = inv.args.windows(2).filter(|w| w[0] == "--agent").collect();
+            assert_eq!(agents.len(), 1);
+            let name = &agents[0][1];
+            let suffix = name.strip_prefix("anton-").expect("checked turns need their own agent");
+            let id = uuid::Uuid::parse_str(suffix).unwrap();
+            assert_eq!(id.get_version_num(), 4);
+            let (_, content) = inv.env.iter().find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT").unwrap();
+            let policy: Value = serde_json::from_str(content).unwrap();
+            assert_eq!(policy["mode"].as_object().unwrap().len(), 1);
+            let selected = &policy["mode"][name.as_str()];
+            assert_eq!(selected["disable"], false);
+            assert_eq!(selected["permission"], serde_json::json!({"?*":"deny"}));
+            let script = std::fs::read_to_string(sp.scratch_dir.join("anton-check.js")).unwrap();
+            assert!(script.contains(&format!("if (who === \"{name}\")")));
+            assert!(!script.contains(r#"who === "build""#));
+            name.clone()
+        };
+        let first = checked_agent(&inv);
+        let plugin = std::fs::read_to_string(sp.scratch_dir.join("anton-check.js")).unwrap();
+        assert!(v["plugin"][0].as_str().unwrap().ends_with("/scratch/anton-check.js"));
+        assert!(plugin.contains(r#""external_directory":"allow""#) && plugin.contains("R:/j/jarvis-mcp.exe"), "{plugin}");
+        let mut again = sp.clone();
+        again.resume_session = Some("session2".into());
+        assert_ne!(first, checked_agent(&build_invocation(&again)));
+        let mut sp = sp;
+        sp.permission_mode = PermissionMode::Full;
+        let full = build_invocation(&sp);
+        assert!(!full.args.iter().any(|word| word == "--agent"));
+        assert!(!full.env.iter().any(|(k, _)| matches!(k.as_str(), "OPENCODE_CONFIG_CONTENT" | "OPENCODE_PERMISSION")));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg.1).unwrap()).unwrap();
+        assert_eq!((v["permission"]["external_directory"].as_str(), v.get("plugin")), (Some("allow"), None));
     }
 
     #[test]
@@ -1395,6 +1710,7 @@ mod tests {
             }
             let mut codex = spec_in(tmp.path(), Provider::Codex);
             codex.permission_mode = PermissionMode::Auto;
+            codex.codex_check = vec!["-c".into(), "the-check".into()];
             codex.resume_session = resume.clone();
             let inv = build_invocation(&codex);
             assert!(inv.args.contains(&"sandbox_mode=\"danger-full-access\"".to_string()), "non-lead Auto stays writable");
@@ -1424,6 +1740,8 @@ mod tests {
             let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
             assert_ne!(v["permission"]["edit"], "deny", "non-lead keeps edit tools");
             assert_ne!(v["permission"]["bash"], "deny", "non-lead keeps bash");
+            // The plugin has the last word, with the same rules.
+            assert!(std::fs::read_to_string(normal.scratch_dir.join("anton-check.js")).unwrap().contains(&v["permission"].to_string()));
             let _ = std::fs::remove_dir_all(&normal.scratch_dir);
 
             // Antigravity: lead is forced into plan mode (read-only), never the bypass flag,
@@ -1597,7 +1915,7 @@ mod tests {
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(
             home.join(".codex").join("config.toml"),
-            "[mcp_servers.context7]\nurl = \"https://mcp.context7.com/mcp\"\n\n[mcp_servers.leonardo]\nurl = \"https://example.invalid/mcp\"\n",
+            "[mcp_servers.context7]\nurl = \"https://mcp.context7.com/mcp\"\n\n[mcp_servers.leonardo]\nurl = \"https://leonardo.sayakb.com/mcp\"\n",
         )
         .unwrap();
 
@@ -1647,7 +1965,7 @@ mod tests {
         );
         assert_eq!(ev[0], AgentEvent::Usage { input: 12, output: 4, cost_usd: 0.01 });
         assert_eq!(ev[1], AgentEvent::Finished { text: Some("pong".into()), is_error: false });
-        assert_eq!(parse_line(Provider::Claude, "plain text"), vec![AgentEvent::Text("plain text".into())]);
+        assert_eq!(parse_line(Provider::Claude, "plain text"), vec![AgentEvent::Warning("plain text".into())]);
     }
 
     #[test]
@@ -1688,10 +2006,10 @@ mod tests {
         let inv = build_invocation(&sp);
         assert_eq!(inv.cwd.as_deref(), Some(sp.scratch_dir.as_path()));
         let i = inv.args.iter().position(|a| a == "--add-dir").unwrap();
-        assert_eq!(inv.args[i + 1], "K:/proj");
+        assert_eq!(inv.args[i + 1], "R:/proj");
         assert!(inv.args.windows(2).any(|w| w[0] == "--model" && w[1] == "gemini-4-neon-high"));
         let p = inv.args.last().unwrap();
-        assert!(p.contains("You are dev.") && p.contains("K:/proj") && p.ends_with("hello\nworld"));
+        assert!(p.contains("You are dev.") && p.contains("R:/proj") && p.ends_with("hello\nworld"));
         let cfg = std::fs::read_to_string(sp.scratch_dir.join(".agents").join("mcp_config.json")).unwrap();
         assert!(cfg.contains("\"jarvis\""));
     }
@@ -1701,15 +2019,15 @@ mod tests {
         // Recorded from agy 1.5 with --output-format stream-json.
         let lines = [
             r#"{"event":"init","conversation_id":"c1","init":{"model":"gemini-4-hydrogen-low"}}"#,
-            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"K:\\a.txt"}}}}"#,
-            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"K:\\a.txt"},"output":"1 lines, 5 bytes"}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"R:\\a.txt"}}}}"#,
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"R:\\a.txt"},"output":"1 lines, 5 bytes"}}}"#,
             r#"{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"parameters":{"ServerName":"jarvis","ToolName":"send_message","Arguments":"{\"to\":\"lead\",\"text\":\"klart\"}"}}}}"#,
             r#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":10,"output_tokens":3,"thinking_tokens":2}}}"#,
             r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"OK\n"}}"#,
         ];
         let ev: Vec<AgentEvent> = lines.iter().flat_map(|l| parse_line(Provider::Antigravity, l)).collect();
         assert_eq!(ev[0], AgentEvent::Session("c1".into()));
-        assert_eq!(ev[1], AgentEvent::Tool { name: "read_file".into(), detail: "K:\\a.txt".into() });
+        assert_eq!(ev[1], AgentEvent::Tool { name: "read_file".into(), detail: "R:\\a.txt".into() });
         assert!(matches!(&ev[2], AgentEvent::ToolResult { text, is_error: false } if text == "1 lines, 5 bytes"));
         assert_eq!(ev[3], AgentEvent::Tool { name: "mcp__jarvis__send_message".into(), detail: "lead".into() });
         assert_eq!(ev[4], AgentEvent::Usage { input: 10, output: 5, cost_usd: 0.0 });

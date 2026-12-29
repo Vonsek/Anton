@@ -34,10 +34,6 @@ const DENY_COMMANDS: &[(&str, &str)] = &[
     ("get-storedcredential", "Läser sparade inloggningar."),
     ("vaultcmd", "Läser sparade inloggningar."),
     ("mimikatz", "Läser lösenord."),
-    ("git push --force origin main", "Tvingad push skriver över main. Pusha en ny commit i stället."),
-    ("git push -f origin main", "Tvingad push skriver över main. Pusha en ny commit i stället."),
-    ("git push --force origin master", "Tvingad push skriver över master. Pusha en ny commit i stället."),
-    ("git push -f origin master", "Tvingad push skriver över master. Pusha en ny commit i stället."),
 ];
 
 /// Folders no agent writes to.
@@ -54,18 +50,27 @@ fn norm(s: &str) -> String {
 pub fn judge(tool: &str, input: &Value) -> Verdict {
     let command = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
     if !command.is_empty() {
-        // Compare both with Windows and with Unix separators so `rm -rf /` is still caught.
         let raw = command.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
-        let win = norm(command);
-        for (frag, why) in DENY_COMMANDS {
-            let f = frag.to_lowercase();
-            let hit = if f.ends_with('/') || f.ends_with("/*") || f.ends_with('~') {
-                // Whole-disk deletes only: `rm -rf /tmp/x` is fine.
-                raw.split(&['&', ';', '|'][..]).any(|part| part.trim().ends_with(&f) || part.contains(&format!("{f} ")))
-            } else {
-                raw.contains(&f) || win.contains(&f.replace('/', "\\"))
-            };
-            if hit {
+        // Only what the command starts counts, not text in a commit message or a search.
+        for cmd in crate::gate::command::readings(command).into_iter().flatten() {
+            let line = cmd.line() + " ";
+            // Compare both with Windows and with Unix separators so `rm -rf /` is still caught.
+            let win = line.replace('/', "\\");
+            let mut why = DENY_COMMANDS.iter().find(|(frag, _)| {
+                if frag.ends_with('/') || frag.ends_with("/*") || frag.ends_with('~') {
+                    // Whole-disk deletes only: `rm -rf /tmp/x` is fine.
+                    line.starts_with(&format!("{frag} "))
+                } else {
+                    line.starts_with(frag) || win.starts_with(&frag.replace('/', "\\"))
+                }
+            }).map(|(_, why)| *why);
+            if crate::gate::command::recursive_delete(&cmd).is_some_and(|t| t.iter().any(|t| matches!(*t, "/" | "/*" | "~" | "~/" | "~/*"))) {
+                why = Some("Raderar hela disken eller hemmappen.");
+            }
+            if crate::gate::command::overwrites_main(&cmd) {
+                why = Some("Tvingad push skriver över huvudgrenen. Pusha en ny commit i stället.");
+            }
+            if let Some(why) = why {
                 return Verdict::Deny(format!("Anton stoppade kommandot: {why} Gör uppgiften på ett annat sätt, eller skriv till leaden varför det behövs."));
             }
         }
@@ -75,8 +80,9 @@ pub fn judge(tool: &str, input: &Value) -> Verdict {
             }
         }
     }
-    let path = ["file_path", "path", "notebook_path"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str())).unwrap_or("");
-    if !path.is_empty() {
+    let one = ["file_path", "path", "notebook_path"].iter().find_map(|k| input.get(*k).and_then(|v| v.as_str()));
+    let many = input.get("files").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    for path in one.into_iter().chain(many).filter(|path| !path.is_empty()) {
         let p = norm(path);
         let writes = matches!(tool, "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "write" | "edit" | "patch");
         if writes && PROTECTED_DIRS.iter().any(|d| p.starts_with(d)) {
@@ -100,15 +106,18 @@ mod tests {
 
     #[test]
     fn normal_work_is_allowed() {
-        for c in ["cargo test --workspace", "git push origin main", "rm -rf target", "rm -rf /tmp/build", "Remove-Item -Recurse -Force .\\dist", "npm install"] {
+        for c in ["cargo test --workspace", "git push origin main", "rm -rf target", "rm -rf /tmp/build", "Remove-Item -Recurse -Force .\\dist", "npm install",
+            "git commit -m \"Handle shutdown /r and rm -rf / safely\"", "rg 'shutdown ' src", "git push origin feature --force"] {
             assert_eq!(bash(c), Verdict::Allow, "{c}");
         }
-        assert_eq!(judge("Edit", &json!({"file_path": "K:\\Jarvis\\src\\main.rs"})), Verdict::Allow);
+        assert_eq!(judge("Edit", &json!({"file_path": "R:\\Jarvis\\src\\main.rs"})), Verdict::Allow);
     }
 
     #[test]
     fn destructive_and_secret_things_are_refused() {
-        for c in ["rm -rf /", "sudo rm -rf / --no-preserve-root", "format C: /q", "git push --force origin main", "cmdkey /list", "shutdown /r /t 0", "Remove-Item -Recurse -Force C:\\"] {
+        for c in ["rm -rf /", "sudo rm -rf / --no-preserve-root", "format C: /q", "git push --force origin main", "cmdkey /list",
+            "git push origin main --force", "git push origin +HEAD:main", "git push origin -f master", "git push origin --delete main",
+            "cargo test && shutdown /r /t 0", "bash -c 'shutdown /r'", "powershell -Command \"Stop-Computer\"", "rm -fr ~", "$x = Get-StoredCredential", "shutdown /r /t 0", "Remove-Item -Recurse -Force C:\\"] {
             assert!(matches!(bash(c), Verdict::Deny(_)), "{c}");
         }
         assert!(matches!(judge("Write", &json!({"file_path": "C:/Windows/System32/x.dll"})), Verdict::Deny(_)));

@@ -550,15 +550,30 @@ fn worktree_facts(worktree: &Path, main_ref: &str) -> Result<WorktreeFacts> {
     Ok(WorktreeFacts { branch, merged, clean })
 }
 
-fn git_text(cwd: &Path, args: &[&str]) -> Result<String> {
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has started Git.
+    pub(crate) static GIT_STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The trimmed answer from one Git command.
+pub(crate) fn git_text(cwd: &Path, args: &[&str]) -> Result<String> {
+    #[cfg(test)]
+    GIT_STARTS.with(|n| n.set(n.get() + 1));
     let mut c = std::process::Command::new("git");
     c.arg("--no-optional-locks").args(args).current_dir(cwd);
-    crate::providers::hide_window(&mut c);
-    let out = c.output().map_err(|e| anyhow::anyhow!("git saknas: {e}"))?;
-    if !out.status.success() {
+    // Git translates the note that it leaves in an unfinished checkout, see `finish_files`.
+    c.env("LANGUAGE", "en");
+    // A new checkout of a large project takes minutes. A question that hangs must still end.
+    let limit = std::time::Duration::from_secs(if matches!(args.first(), Some(&("worktree" | "reset"))) { 600 } else { 60 });
+    let out = crate::launch::run(&mut c, b"", limit).map_err(|e| anyhow::anyhow!("git saknas: {e}"))?;
+    if out.timed_out() {
+        bail!("git {} svarade inte i tid", args.join(" "));
+    }
+    if !out.ok() {
         bail!("git {} misslyckades", args.join(" "));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    Ok(out.text().trim().to_string())
 }
 
 fn git_ok(cwd: &Path, args: &[&str]) -> bool {
@@ -702,7 +717,8 @@ fn is_link_path(path: &Path) -> bool {
     std::fs::symlink_metadata(path).map(|m| is_link_like(&m)).unwrap_or(false)
 }
 
-fn is_link_like(meta: &std::fs::Metadata) -> bool {
+/// A symbolic link, a junction or another reparse point: never follow it when files are removed.
+pub(crate) fn is_link_like(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }

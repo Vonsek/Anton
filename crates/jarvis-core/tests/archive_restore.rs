@@ -187,17 +187,17 @@ fn archive_names_stay_in_the_archives_category() {
 #[test]
 fn containment_helper_normalizes_drive_roots_and_components() {
     // Synthetic strings only; no filesystem access.
-    assert!(is_filesystem_root(Path::new(r"K:\")));
-    assert!(is_filesystem_root(Path::new(r"k:/")));
-    assert!(!is_filesystem_root(Path::new(r"K:\dest")));
-    assert!(paths_overlap(r"k:\", r"k:\dest"), "drive root contains a destination on that drive");
-    assert!(paths_overlap(r"K:\dest", r"k:\"));
-    assert!(paths_overlap(r"K:\Jarvis", r"k:/jarvis/sub"));
-    assert!(paths_overlap(r"K:\a\b", r"K:\a"));
-    assert!(paths_overlap(r"K:\a", r"K:\a"));
-    assert!(!paths_overlap(r"K:\a", r"K:\ab"), "prefix by characters is not containment");
-    assert!(!paths_overlap(r"K:\a", r"L:\a"));
-    assert!(!paths_overlap(r"K:\Jarvis\Temp", r"K:\Jarvis\Tempx"));
+    assert!(is_filesystem_root(Path::new(r"R:\")));
+    assert!(is_filesystem_root(Path::new(r"r:/")));
+    assert!(!is_filesystem_root(Path::new(r"R:\dest")));
+    assert!(paths_overlap(r"r:\", r"r:\dest"), "drive root contains a destination on that drive");
+    assert!(paths_overlap(r"R:\dest", r"r:\"));
+    assert!(paths_overlap(r"R:\Jarvis", r"r:/jarvis/sub"));
+    assert!(paths_overlap(r"R:\a\b", r"R:\a"));
+    assert!(paths_overlap(r"R:\a", r"R:\a"));
+    assert!(!paths_overlap(r"R:\a", r"R:\ab"), "prefix by characters is not containment");
+    assert!(!paths_overlap(r"R:\a", r"L:\a"));
+    assert!(!paths_overlap(r"R:\Jarvis\Temp", r"R:\Jarvis\Tempx"));
 }
 
 #[cfg(windows)]
@@ -207,11 +207,11 @@ fn filesystem_roots_are_rejected_without_touching_disk() {
     let source = tmp.path().join("dummy");
     make_dummy(&source);
     let archive = tmp.path().join("archive-on-root-test");
-    assert!(archive_folder(Path::new(r"K:\"), &archive).is_err());
+    assert!(archive_folder(Path::new(r"R:\"), &archive).is_err());
     assert!(!archive.exists(), "a drive root source creates nothing");
-    assert!(archive_folder(&source, Path::new(r"K:\")).is_err());
+    assert!(archive_folder(&source, Path::new(r"R:\")).is_err());
     let not_archive = tmp.path().join("missing-archive");
-    assert!(restore_archive(&not_archive, Path::new(r"K:\")).is_err());
+    assert!(restore_archive(&not_archive, Path::new(r"R:\")).is_err());
 }
 
 #[test]

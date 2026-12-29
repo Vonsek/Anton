@@ -1,6 +1,6 @@
 //! Files the owner attaches to a message for a team's lead.
 //!
-//! Every attachment is copied into `<data_dir>/uploads/<team>/<timestamp>-<name>` and the
+//! Every attachment is copied into `<data_dir>/uploads/<team>/<prefix>-<name>` and the
 //! message the lead receives gets one `Bifogad fil: <absolute path>` line per file, so any
 //! agent can read it straight from disk.
 
@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 /// The largest file the phone app (and the desktop) accepts.
 pub const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 
-/// Copies bigger than this show a short "Kopierar…" toast while they run on the UI thread.
+/// The synchronous import path shows a copying notice above this size.
 pub const LARGE_COPY_TOAST_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Adds paths that are not already in the list, keeping the first pick/drop order.
@@ -55,14 +55,33 @@ fn sanitize_component(s: &str) -> String {
     }
 }
 
-fn unique_path(dir: &Path, name: &str, ts: i64) -> PathBuf {
-    let mut candidate = dir.join(format!("{ts}-{name}"));
-    let mut n = 2;
-    while candidate.exists() {
-        candidate = dir.join(format!("{ts}-{n}-{name}"));
-        n += 1;
+fn store_file(dir: &Path, name: &str, mut input: impl std::io::Read) -> Result<PathBuf> {
+    let ts = crate::model::now_ms();
+    let mut n = 1u64;
+    let (path, mut file) = loop {
+        let path = if n == 1 { dir.join(format!("{ts}-{name}")) }
+            else { dir.join(format!("{ts}-{n}-{name}")) };
+        match std::fs::File::create_new(&path) {
+            Ok(file) => break (path, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(error) => return Err(error.into()),
+        }
+    };
+    // A selected file may grow between the metadata check and the copy.
+    let result = std::io::copy(&mut std::io::Read::take(&mut input, MAX_UPLOAD_BYTES + 1), &mut file)
+        // The message that names the file is saved on the disk, so the file has to be there too.
+        .and_then(|size| file.sync_all().map(|()| size));
+    drop(file);
+    match result {
+        Ok(size) if size <= MAX_UPLOAD_BYTES => Ok(absolute(&path)),
+        other => {
+            if let Err(cleanup) = std::fs::remove_file(&path) {
+                eprintln!("Could not discard a partial attachment: {cleanup}");
+            }
+            other?;
+            bail!("Filen är för stor (max 50 MB)")
+        }
     }
-    candidate
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -71,6 +90,45 @@ fn absolute(p: &Path) -> PathBuf {
     } else {
         std::env::current_dir().map(|d| d.join(p)).unwrap_or_else(|_| p.to_path_buf())
     }
+}
+
+/// Keep only the copies belonging to a confirmed delivery. An early return
+/// during copying, cancellation or persistence drops the entire pending batch.
+#[must_use]
+pub struct PendingUploads(Vec<PathBuf>);
+
+impl PendingUploads {
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    /// Adds bytes that never existed as a file the owner picked.
+    pub fn save(&mut self, data_dir: &Path, team: &str, name: &str, bytes: &[u8]) -> Result<()> {
+        self.0.push(save_bytes(data_dir, team, name, bytes)?);
+        Ok(())
+    }
+
+    pub fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for PendingUploads {
+    fn drop(&mut self) {
+        for copy in &self.0 {
+            if let Err(error) = std::fs::remove_file(copy) {
+                eprintln!("Could not discard an incomplete attachment: {error}");
+            }
+        }
+    }
+}
+
+pub fn copy_batch(data_dir: &Path, team: &str, paths: &[PathBuf]) -> Result<PendingUploads> {
+    let mut copies = PendingUploads(Vec::with_capacity(paths.len()));
+    for path in paths {
+        copies.0.push(copy_file(data_dir, team, path)?);
+    }
+    Ok(copies)
 }
 
 /// Copies one file the owner picked into the team's uploads folder and returns its
@@ -86,9 +144,8 @@ pub fn copy_file(data_dir: &Path, team_id: &str, source: &Path) -> Result<PathBu
     let name = safe_file_name(&source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
     let dir = uploads_dir(data_dir, team_id);
     std::fs::create_dir_all(&dir).with_context(|| format!("Kunde inte skapa mappen {}", dir.display()))?;
-    let dest = unique_path(&dir, &name, crate::model::now_ms());
-    std::fs::copy(source, &dest).with_context(|| format!("Kunde inte kopiera {}", source.display()))?;
-    Ok(absolute(&dest))
+    let input = std::fs::File::open(source).with_context(|| format!("Kunde inte läsa {}", source.display()))?;
+    store_file(&dir, &name, input).with_context(|| format!("Kunde inte kopiera {}", source.display()))
 }
 
 /// Saves bytes uploaded from the phone into the team's uploads folder and returns its
@@ -100,9 +157,84 @@ pub fn save_bytes(data_dir: &Path, team_id: &str, file_name: &str, bytes: &[u8])
     let name = safe_file_name(file_name);
     let dir = uploads_dir(data_dir, team_id);
     std::fs::create_dir_all(&dir).with_context(|| format!("Kunde inte skapa mappen {}", dir.display()))?;
-    let dest = unique_path(&dir, &name, crate::model::now_ms());
-    std::fs::write(&dest, bytes).with_context(|| format!("Kunde inte spara {}", dest.display()))?;
-    Ok(absolute(&dest))
+    store_file(&dir, &name, bytes).with_context(|| format!("Kunde inte spara {name}"))
+}
+
+/// An upload retry must produce the same path in the subsequent message.
+/// None means the ID belongs to another request or the stored bytes changed.
+pub fn save_device_upload(
+    store: &crate::store::Store,
+    data_dir: &Path,
+    team: &str,
+    name: &str,
+    bytes: &[u8],
+    id: uuid::Uuid,
+) -> Result<Option<PathBuf>> {
+    use crate::archive::sha256_hex;
+    use std::io::{ErrorKind, Write};
+
+    if bytes.len() as u64 > MAX_UPLOAD_BYTES {
+        bail!("The attachment exceeds 50 MB.");
+    }
+    let name = safe_file_name(name);
+    let key = sha256_hex(id.as_bytes());
+    let fingerprint = sha256_hex(&serde_json::to_vec(&(team, &name, sha256_hex(bytes)))?);
+    // Reserve the identity in this host's profile. Never hold the database
+    // writer during file I/O or store the payload, pairing key or raw ID.
+    let matched = store.with_meta(&format!("device_upload:{key}"), |previous| match previous {
+        Some(original) => (None, original == fingerprint),
+        None => (Some(fingerprint), true),
+    })?;
+    if !matched {
+        return Ok(None);
+    }
+
+    let dir = absolute(&uploads_dir(data_dir, team));
+    let path = dir.join(format!("mobile-{}-{name}", &key[..32]));
+    if !path.try_exists()? {
+        std::fs::create_dir_all(&dir)?;
+        checked_folder(data_dir, &dir)?;
+        // A crash after reservation can be retried at this exact path. Even
+        // competing workers can only publish a complete file, once.
+        let mut pending = tempfile::NamedTempFile::new_in(&dir)?;
+        pending.write_all(bytes)?;
+        pending.as_file().sync_all()?;
+        match pending.into_temp_path().persist_noclobber(&path) {
+            Ok(()) => return Ok(Some(path)),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                // A concurrent transfer won. Verify its copy below.
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    check_attachment(data_dir, team, &path)?;
+    Ok(same_bytes(&path, bytes)?.then_some(path))
+}
+
+fn same_bytes(path: &Path, expected: &[u8]) -> Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != expected.len() as u64 {
+        return Ok(false);
+    }
+    let mut block = [0; 16 * 1024];
+    for chunk in expected.chunks(block.len()) {
+        file.read_exact(&mut block[..chunk.len()])?;
+        if &block[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(file.read(&mut block[..1])? == 0)
+}
+
+fn checked_folder(data_dir: &Path, dir: &Path) -> Result<PathBuf> {
+    let folder = dir.canonicalize()?;
+    let root = uploads_root(data_dir).canonicalize()?;
+    if folder.parent() != Some(&root) {
+        bail!("Filen hör inte till det här samtalet.");
+    }
+    Ok(folder)
 }
 
 /// True when `path` points at a stored upload under `<data_dir>/uploads`.
@@ -119,6 +251,23 @@ pub fn is_stored_upload(data_dir: &Path, path: &Path) -> bool {
         }
     }
     clean.starts_with(root)
+}
+
+/// The phone attaches the absolute path returned by this conversation's upload.
+pub fn check_attachment(data_dir: &Path, team: &str, path: &Path) -> Result<()> {
+    let dir = absolute(&uploads_dir(data_dir, team));
+    if !path.is_absolute() || path.parent() != Some(&dir) || !is_stored_upload(data_dir, path) {
+        bail!("Filen hör inte till det här samtalet.");
+    }
+    let file = std::fs::symlink_metadata(path).context("Filen finns inte")?;
+    if !file.is_file() || file.len() > MAX_UPLOAD_BYTES {
+        bail!("Ogiltig bilaga.");
+    }
+    let folder = checked_folder(data_dir, &dir)?;
+    if path.canonicalize()?.parent() != Some(&folder) {
+        bail!("Filen hör inte till det här samtalet.");
+    }
+    Ok(())
 }
 
 fn uploads_root(data_dir: &Path) -> PathBuf {
@@ -186,6 +335,35 @@ mod tests {
         // Only files: no leading blank line.
         let only = with_attachments("", &[a.clone()]);
         assert_eq!(only, format!("Bifogad fil: {}", a.display()));
+    }
+
+    #[test]
+    fn phone_upload_identity_receipt_survives_reopen_without_storing_the_payload() {
+        let data = tempfile::tempdir().unwrap();
+        let db = data.path().join("jarvis.db");
+        let id = uuid::Uuid::new_v4();
+        let content = "fixture attachment contents";
+        let save = |store: &crate::store::Store, bytes: &[u8]| {
+            save_device_upload(store, data.path(), "chat", "sample.bin", bytes, id).unwrap()
+        };
+        let path = {
+            let store = crate::store::Store::open(&db).unwrap();
+            save(&store, content.as_bytes()).unwrap()
+        };
+        let reopened = crate::store::Store::open(&db).unwrap();
+        let receipt: String = reopened.conn().query_row(
+            "SELECT key || value FROM meta WHERE key GLOB 'device_upload:*'", [], |row| row.get(0),
+        ).unwrap();
+        assert!(!receipt.contains(content));
+        assert!(!receipt.contains(&id.simple().to_string()));
+        assert!(!receipt.contains("sample.bin"));
+        assert_eq!(save(&reopened, content.as_bytes()).unwrap(), path);
+        // Model a completed reservation with no file published yet.
+        std::fs::remove_file(&path).unwrap();
+        assert!(save(&reopened, b"changed").is_none());
+        assert!(!path.exists());
+        assert_eq!(save(&reopened, content.as_bytes()).unwrap(), path);
+        assert_eq!(std::fs::read(path).unwrap(), content.as_bytes());
     }
 
     #[test]

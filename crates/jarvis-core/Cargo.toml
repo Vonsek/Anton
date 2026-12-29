@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+semantic-memory = ["dep:ort", "dep:sentencepiece-rs"]
+voice-memory-tests = ["semantic-memory"]
+
 [dependencies]
 tungstenite = { version = "0.21", default-features = false, features = ["handshake"] }
 tempfile = "3"
@@ -11,7 +15,7 @@ jarvis-learning = { path = "../jarvis-learning" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 uuid.workspace = true
 chrono.workspace = true
 dirs.workspace = true
@@ -20,6 +24,11 @@ pbkdf2 = { version = "0.12", features = ["hmac"] }
 sha2 = "0.10"
 base64 = "0.22"
 ureq = { version = "2", features = ["json"] }
+calcard = { version = "0.3", default-features = false }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"], optional = true }
+sentencepiece-rs = { version = "=0.2.2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_System_RemoteDesktop", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_System_EventLog", "Win32_System_Performance", "Win32_System_Registry", "Win32_System_WindowsProgramming", "Wdk_System_SystemInformation"] }

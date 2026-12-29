@@ -103,7 +103,7 @@ fn collapse_repeats(word: &str) -> String {
     out
 }
 
-fn is_ping_or_greeting(trimmed: &str) -> bool {
+pub(crate) fn is_ping_or_greeting(trimmed: &str) -> bool {
     let norm: String = trimmed
         .to_lowercase()
         .chars()
@@ -133,7 +133,7 @@ fn is_ping_or_greeting(trimmed: &str) -> bool {
     const PINGS: &[&str] = &[
         "hej", "hejsan", "hallå", "halla", "tja", "tjena", "tjabba", "yo",
         "hello", "hi", "hey", "ping", "jarvis", "lead",
-        "hej jarvis", "hallå jarvis", "halla jarvis", "hej lead", "hallå lead",
+        "hej jarvis", "hallå jarvis", "halla jarvis", "anton", "hej anton", "hallå anton", "halla anton", "hej lead", "hallå lead",
         "test", "test test", "är du där", "ar du dar", "hör du mig", "hor du mig",
         "lever du", "vaken",
     ];
@@ -143,7 +143,7 @@ fn is_ping_or_greeting(trimmed: &str) -> bool {
     const SQUASHED_PINGS: &[&str] = &[
         "hej", "hejsan", "halå", "hala", "tja", "tjena", "tjaba", "yo",
         "helo", "hi", "hey", "ping", "jarvis", "lead",
-        "hej jarvis", "halå jarvis", "hala jarvis", "hej lead", "halå lead",
+        "hej jarvis", "halå jarvis", "hala jarvis", "anton", "hej anton", "halå anton", "hala anton", "hej lead", "halå lead",
     ];
     SQUASHED_PINGS.contains(&squashed.as_str())
 }
@@ -245,7 +245,7 @@ fn normalize_question_text(lower: &str) -> String {
         .map(|c| if c.is_alphanumeric() || c.is_whitespace() || c == '\'' { c } else { ' ' })
         .collect();
     clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    for prefix in ["hej jarvis ", "hej lead ", "jarvis ", "lead ", "hej "] {
+    for prefix in ["hej anton ", "hej jarvis ", "hej lead ", "anton ", "jarvis ", "lead ", "hej "] {
         if let Some(rest) = clean.strip_prefix(prefix) {
             clean = rest.trim().to_string();
         }
@@ -577,12 +577,13 @@ pub fn build_spec(
         cwd,
         mcp: None,
         permission_mode: PermissionMode::Ask,
-        isolate_plugins: true,
+        own_tools_only: true,
         account_dir,
         scratch_dir,
         context_tokens: 0,
         read_only: true,
         is_lead: false,
+        codex_check: Vec::new(),
     }
 }
 
@@ -754,7 +755,7 @@ mod tests {
             id: "t1".into(),
             name: "Jarvis".into(),
             description: String::new(),
-            project_path: "K:/Jarvis".into(),
+            project_path: "R:/Jarvis".into(),
             permission_mode: PermissionMode::Full,
             isolate_plugins: false,
             created_at: 0,
@@ -774,7 +775,7 @@ mod tests {
             &[],
             true,
             "Hur går det?",
-            PathBuf::from("K:/Jarvis"),
+            PathBuf::from("R:/Jarvis"),
             None,
             dir.path().join("claude"),
         );
@@ -804,7 +805,7 @@ mod tests {
             &[],
             true,
             "Hur går det?",
-            PathBuf::from("K:/Jarvis"),
+            PathBuf::from("R:/Jarvis"),
             None,
             dir.path().join("codex"),
         );
@@ -833,7 +834,7 @@ mod tests {
             &[],
             true,
             "Hur går det?",
-            PathBuf::from("K:/Jarvis"),
+            PathBuf::from("R:/Jarvis"),
             None,
             dir.path().join("opencode"),
         );
@@ -864,7 +865,7 @@ mod tests {
             &[],
             true,
             "Hur går det?",
-            PathBuf::from("K:/Jarvis"),
+            PathBuf::from("R:/Jarvis"),
             None,
             agy_scratch.clone(),
         );
@@ -883,7 +884,7 @@ mod tests {
             id: "t1".into(),
             name: "Spelet".into(),
             description: String::new(),
-            project_path: "K:/Spelet".into(),
+            project_path: "R:/Spelet".into(),
             permission_mode: PermissionMode::Auto,
             isolate_plugins: true,
             created_at: 0,
@@ -956,7 +957,7 @@ mod tests {
             id: "t1".into(),
             name: "alpha".into(),
             description: String::new(),
-            project_path: "K:/missing".into(),
+            project_path: "R:/missing".into(),
             permission_mode: PermissionMode::Auto,
             isolate_plugins: false,
             created_at: 0,

@@ -60,9 +60,12 @@ impl Provider {
     pub fn suggested_models(self) -> &'static [&'static str] {
         match self {
             Provider::Claude => &[
+                OPUS,
+                SONNET,
+                "claude-haiku-5-5",
+                "claude-fable-5-2",
                 "claude-opus-5-5",
                 "claude-sonnet-5-5",
-                "claude-haiku-5-5",
                 "opus",
                 "sonnet",
                 "haiku",
@@ -72,6 +75,7 @@ impl Provider {
                 "deepseek/deepseek-flash",
                 "opencode-go/deepseek-v4.1-flash",
                 "opencode/deepseek-v4.1-flash-free",
+                "openrouter/anthropic/claude-sonnet-5-6",
                 "openrouter/anthropic/claude-sonnet-5-5",
             ],
             Provider::Antigravity => &[
@@ -86,6 +90,21 @@ impl Provider {
     pub fn default_model(self) -> &'static str {
         self.suggested_models()[0]
     }
+}
+
+/// The strongest and the balanced current Claude models.
+pub const OPUS: &str = "claude-opus-5-6";
+pub const SONNET: &str = "claude-sonnet-5-6";
+
+#[test]
+fn current_claude_models_are_listed_with_opus_first() {
+    let listed = Provider::Claude.suggested_models();
+    for id in [OPUS, SONNET, "claude-haiku-5-5", "claude-fable-5-2"] {
+        assert!(listed.contains(&id), "{id} is missing");
+    }
+    assert!(listed.contains(&"claude-opus-5-5"), "existing members still find their model");
+    assert_eq!(Member::new("t", "new", false).model, OPUS);
+    assert!(Provider::OpenCode.suggested_models().contains(&"openrouter/anthropic/claude-sonnet-5-6"));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -288,6 +307,11 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// Waits for the owner or for a new message from the owner.
+    pub fn halted(self) -> bool {
+        matches!(self, RunStatus::Paused | RunStatus::Error)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             RunStatus::Offline => "offline",

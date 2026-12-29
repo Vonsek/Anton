@@ -255,8 +255,8 @@ impl VerificationStatus {
 
     pub fn parse(s: &str) -> VerificationStatus {
         match s.trim().to_ascii_lowercase().as_str() {
-            "fail" => VerificationStatus::Fail,
-            _ => VerificationStatus::Pass,
+            "pass" => VerificationStatus::Pass,
+            _ => VerificationStatus::Fail,
         }
     }
 }
@@ -281,7 +281,7 @@ pub struct OrgVerifiedResult {
     pub origin: String,
     /// Anton team member name who authored `commit_sha`.
     /// Must be populated by Anton from the run ledger (`org_runs` row whose `head_after == commit_sha`),
-    /// never from git author (which can be shared by multiple agents) or caller-supplied free text.
+    /// never from git author (shared by multiple agents) or caller-supplied free text.
     #[serde(default)]
     pub commit_author: String,
 }
@@ -390,6 +390,8 @@ impl TeamStatusSummary {
 pub struct OrgSnapshot {
     pub projects: Vec<OrgProject>,
     pub teams: Vec<TeamStatusSummary>,
+    #[serde(default)]
+    pub open_goals: Vec<crate::roadmap::tree::GoalSummary>,
     pub open_blockers: Vec<OrgBlocker>,
     pub pending_decisions: Vec<OrgDecision>,
     pub budgets: Vec<OrgBudget>,
@@ -729,24 +731,10 @@ pub fn events_for_team(store: &Store, team_id: &str, limit: usize) -> Result<Vec
     Ok(rows)
 }
 
-fn with_savepoint<T>(conn: &rusqlite::Connection, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    conn.execute_batch(&format!("SAVEPOINT {name}"))?;
-    match f() {
-        Ok(val) => {
-            conn.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
-            Ok(val)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"));
-            Err(err)
-        }
-    }
-}
-
 /// Inserts or updates a project by `name` (case-insensitive) and logs an idempotent registration event.
 pub fn upsert_project(store: &Store, project: &OrgProject, actor: &str) -> Result<OrgProject> {
     let conn = store.conn();
-    with_savepoint(conn, "org_upsert_project", || {
+    store.write(|| {
         let now = now_ms();
         let aliases_json = serde_json::to_string(&project.aliases)?;
         let existing_id: Option<String> = conn
@@ -795,7 +783,7 @@ pub fn upsert_project(store: &Store, project: &OrgProject, actor: &str) -> Resul
                 store,
                 NewEvent::new("project.registered", actor, &payload)
                     .with_project(Some(project.id.clone()))
-                    .with_idempotency_key(format!("project:registered:{}", project.name.to_ascii_lowercase())),
+                    .with_idempotency_key(format!("project:registered:{}", project.id)),
             )?;
             project.id.clone()
         };
@@ -851,8 +839,7 @@ pub fn record_decision(
     idempotency_key: Option<&str>,
 ) -> Result<AppendOutcome> {
     let conn = store.conn();
-    conn.execute_batch("SAVEPOINT org_record_decision")?;
-    let res = (|| -> Result<AppendOutcome> {
+    store.write(|| {
         let payload = serde_json::json!({
             "decision_id": decision.id,
             "title": decision.title,
@@ -887,17 +874,7 @@ pub fn record_decision(
             )?;
         }
         Ok(outcome)
-    })();
-    match res {
-        Ok(outcome) => {
-            conn.execute_batch("RELEASE SAVEPOINT org_record_decision")?;
-            Ok(outcome)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT org_record_decision; RELEASE SAVEPOINT org_record_decision");
-            Err(err)
-        }
-    }
+    })
 }
 
 pub fn list_decisions(store: &Store, status: Option<DecisionStatus>) -> Result<Vec<OrgDecision>> {
@@ -932,8 +909,7 @@ pub fn record_blocker(
     idempotency_key: Option<&str>,
 ) -> Result<AppendOutcome> {
     let conn = store.conn();
-    conn.execute_batch("SAVEPOINT org_record_blocker")?;
-    let res = (|| -> Result<AppendOutcome> {
+    store.write(|| {
         let actor = blocker.owner.as_deref().unwrap_or("system");
         let payload = serde_json::json!({
             "blocker_id": blocker.id,
@@ -967,24 +943,14 @@ pub fn record_blocker(
             )?;
         }
         Ok(outcome)
-    })();
-    match res {
-        Ok(outcome) => {
-            conn.execute_batch("RELEASE SAVEPOINT org_record_blocker")?;
-            Ok(outcome)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT org_record_blocker; RELEASE SAVEPOINT org_record_blocker");
-            Err(err)
-        }
-    }
+    })
 }
 
 /// Resolves an open blocker atomically with its `blocker.resolved` event.
 /// Calling twice returns `false` the second time.
 pub fn resolve_blocker(store: &Store, blocker_id: &str, actor: &str) -> Result<bool> {
     let conn = store.conn();
-    with_savepoint(conn, "org_resolve_blocker", || {
+    store.write(|| {
         let now = now_ms();
         let changed = conn.execute(
             "UPDATE org_blockers SET status='resolved', resolved_at=?2 WHERE id=?1 AND status='open'",
@@ -1033,7 +999,7 @@ pub fn list_blockers(store: &Store, only_open: bool) -> Result<Vec<OrgBlocker>> 
 /// any real transition (including changing a value back) emits a new `budget.updated` event.
 pub fn upsert_budget(store: &Store, budget: &OrgBudget, actor: &str) -> Result<()> {
     let conn = store.conn();
-    with_savepoint(conn, "org_upsert_budget", || {
+    store.write(|| {
         let existing: Option<(f64, f64, i64, i64)> = conn
             .query_row(
                 "SELECT limit_val, used_val, window_start, window_end \
@@ -1104,6 +1070,12 @@ pub fn list_budgets(store: &Store) -> Result<Vec<OrgBudget>> {
 /// Team budgets count only their team; global budgets count all teams. Budgets with no
 /// usage in the window keep their existing value. Returns how many rows changed.
 pub fn refresh_budget_usage(store: &Store, now: i64) -> Result<usize> {
+    refresh_budget_usage_for(store, None, now)
+}
+
+/// The scheduler sweeps all budgets once. Before each worker starts, recheck
+/// the same global and team limits as the gate against the latest turn usage.
+pub(crate) fn refresh_budget_usage_for(store: &Store, team_id: Option<&str>, now: i64) -> Result<usize> {
     let conn = store.conn();
     let active: Vec<(String, String, String, String, f64, i64, i64)> = {
         let mut st = conn.prepare(
@@ -1111,9 +1083,10 @@ pub fn refresh_budget_usage(store: &Store, now: i64) -> Result<usize> {
              FROM org_budgets \
              WHERE limit_val > 0.0 \
                AND (window_start = 0 OR window_start <= ?1) \
-               AND (window_end = 0 OR window_end > ?1)",
+               AND (window_end = 0 OR window_end > ?1) \
+               AND (?2 IS NULL OR scope_type = 'global' OR (scope_type = 'team' AND scope_id = ?2))",
         )?;
-        let rows = st.query_map(params![now], |r| {
+        let rows = st.query_map(params![now, team_id], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1159,8 +1132,7 @@ pub fn record_verified_result(
     idempotency_key: Option<&str>,
 ) -> Result<AppendOutcome> {
     let conn = store.conn();
-    conn.execute_batch("SAVEPOINT org_record_verified")?;
-    let res = (|| -> Result<AppendOutcome> {
+    store.write(|| {
         let payload = serde_json::json!({
             "result_id": result.id,
             "kind": result.kind.as_str(),
@@ -1200,28 +1172,19 @@ pub fn record_verified_result(
             )?;
         }
         Ok(outcome)
-    })();
-    match res {
-        Ok(outcome) => {
-            conn.execute_batch("RELEASE SAVEPOINT org_record_verified")?;
-            Ok(outcome)
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT org_record_verified; RELEASE SAVEPOINT org_record_verified");
-            Err(err)
-        }
-    }
+    })
 }
 
-/// Returns the single latest verified result per `(project_id, team_id)` scope.
+/// A report, review or build is not a test result. Rank the runner's attempts
+/// before excluding retired evidence so a withdrawal never revives an older pass.
 pub fn latest_verified_results(store: &Store) -> Result<Vec<OrgVerifiedResult>> {
     let mut s = store.conn().prepare(&format!(
         "SELECT {VERIFIED_COLS} \
          FROM ( \
            SELECT {VERIFIED_COLS}, \
                   ROW_NUMBER() OVER (PARTITION BY COALESCE(project_id, ''), COALESCE(team_id, '') ORDER BY verified_at DESC, rowid DESC) AS rn \
-           FROM org_verified_results \
-         ) WHERE rn = 1 ORDER BY verified_at DESC"
+           FROM org_verified_results WHERE origin='runner' AND kind='test' \
+         ) AS last WHERE rn = 1 AND NOT EXISTS (SELECT 1 FROM org_retired_tests x WHERE x.result_id=last.id) ORDER BY verified_at DESC"
     ))?;
     let rows = s
         .query_map([], verified_from_row)?
@@ -1229,22 +1192,30 @@ pub fn latest_verified_results(store: &Store) -> Result<Vec<OrgVerifiedResult>> 
     Ok(rows)
 }
 
-/// All recorded verification results, newest first. Used by the verified status source.
-pub fn all_verified_results(store: &Store) -> Result<Vec<OrgVerifiedResult>> {
-    let mut s = store.conn().prepare(&format!(
-        "SELECT {VERIFIED_COLS} FROM org_verified_results ORDER BY verified_at DESC, rowid DESC"
-    ))?;
-    let rows = s
-        .query_map([], verified_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+/// Select the last attempt before inspecting its verdict. A failed rerun must
+/// invalidate a prior pass, even when both were recorded in the same millisecond.
+pub fn latest_runner_test(
+    store: &Store,
+    team: &str,
+    task: Option<&str>,
+) -> Result<Option<OrgVerifiedResult>> {
+    Ok(store.conn().query_row(
+        &format!(
+            "SELECT {VERIFIED_COLS} FROM org_verified_results
+             WHERE team_id=?1 AND task_id IS ?2 AND origin='runner' AND kind='test'
+               AND NOT EXISTS (SELECT 1 FROM org_retired_tests x WHERE x.result_id=org_verified_results.id)
+             ORDER BY verified_at DESC, rowid DESC LIMIT 1"
+        ),
+        params![team, task],
+        verified_from_row,
+    ).optional()?)
 }
 
 /// Reads the full organisation status in a single read transaction (fixed query count, no N+1)
 /// so `latest_event_seq` always matches the exact state observed by the snapshot.
 pub fn snapshot(store: &Store, launched_team_ids: &[String]) -> Result<OrgSnapshot> {
     let conn = store.conn();
-    with_savepoint(conn, "org_snapshot", || {
+    store.read_snapshot(|store| {
         let projects = list_projects(store)?;
         let raw_teams = store.teams()?;
         let launched_set: HashSet<&str> = launched_team_ids.iter().map(String::as_str).collect();
@@ -1330,6 +1301,7 @@ pub fn snapshot(store: &Store, launched_team_ids: &[String]) -> Result<OrgSnapsh
         Ok(OrgSnapshot {
             projects,
             teams,
+            open_goals: crate::roadmap::tree::open(store)?,
             open_blockers,
             pending_decisions,
             budgets,
@@ -1523,10 +1495,38 @@ fn contains_natural_phrase(haystack_lower: &str, phrase_lower: &str) -> bool {
     false
 }
 
+/// The content key identifies the latest dispatch. An older open request can still
+/// match the same brief, even while the latest dispatch is recent or pending.
+fn unkeyed_handoff(store: &Store, team: &str, latest: &str, keep_latest: bool, brief: &str) -> Result<Option<Id>> {
+    use crate::delegation::{outstanding, REQUEST, RESULT};
+    // Keep the sender literal for the partial messages_requests index, as in delegation::follow.
+    let mut query = store.conn().prepare_cached(&format!(
+        "SELECT m.id, m.text FROM messages m
+         WHERE m.team_id=?1 AND m.sender='{REQUEST}' AND m.id<>?2
+           AND NOT EXISTS(SELECT 1 FROM messages r WHERE r.id='result-'||m.id AND r.sender=?3)"
+    ))?;
+    let mut rows = query.query(params![team, latest, RESULT])?;
+    let expected = normalize_route_text(brief);
+    let mut found = keep_latest.then(|| latest.to_owned());
+    while let Some(row) = rows.next()? {
+        let text: String = row.get(1)?;
+        if normalize_route_text(&text) != expected { continue; }
+        let id: Id = row.get(0)?;
+        // A later order in the originating conversation can supersede picked-up work.
+        if !outstanding(store, team, &id)? { continue; }
+        if found.replace(id).is_some() {
+            bail!("Several requests match this brief. Retry with the original idempotency_key. Nothing was sent.");
+        }
+    }
+    Ok(found)
+}
+
 /// Routes `text` to `target_team_id`'s lead atomically and without duplicates.
 ///
 /// - When `explicit_key` is provided, deduplication is permanent across restarts.
 /// - Otherwise a SHA-256 content key deduplicates retries and restarts within `dedupe_window_ms`.
+/// - An outstanding private handoff can outlive that time window.
+/// - Private retries may add or omit a key. Only one explicit key can adopt a content-only delivery.
 /// - Conflicting reuse of an `idempotency_key` for another team or payload is rejected with `Err`.
 /// - Fail-closed legacy case: if a pre-D0 `org_routed_requests` row has an empty `payload_hash`
 ///   and its referenced `messages` row has been pruned, we cannot verify the original payload,
@@ -1546,7 +1546,7 @@ pub fn route_to_team(
         bail!("Meddelandet är tomt");
     }
     let conn = store.conn();
-    with_savepoint(conn, "org_route_to_team", || {
+    store.write(|| {
         let team = store.team(target_team_id)?;
         let members = store.members(&team.id)?;
         let lead = members
@@ -1556,24 +1556,31 @@ pub fn route_to_team(
 
         let explicit = explicit_key.map(str::trim).filter(|s| !s.is_empty());
         let idem_key = match explicit {
+            // Keep private handoffs separate from other senders and their raw keys out of project events.
+            Some(k) if from == crate::delegation::REQUEST => format!("anton:explicit:{}", sha256_hex(&[k.as_bytes()])),
             Some(k) => k.to_string(),
+            // The sender determines who receives the reply. A direct message
+            // from the owner may never consume a private Anton handoff.
+            None if from == crate::delegation::REQUEST => format!("anton:{}", route_key_for_content(&team.id, trimmed)),
             None => route_key_for_content(&team.id, trimmed),
         };
+        // A caller can retry an earlier version's content-only handoff. Check the permanent
+        // key first so a conflict can never be hidden by a more recent matching brief.
+        let alias = (from == crate::delegation::REQUEST && explicit.is_some())
+            .then(|| format!("anton:{}", route_key_for_content(&team.id, trimmed)));
+        let keys = std::iter::once(idem_key.as_str()).chain(alias.as_deref());
         let now = now_ms();
-
         let payload_hash = route_payload_hash(&team.id, trimmed);
-        let existing: Option<(String, Option<String>, i64, String, Option<String>)> = conn
-            .query_row(
+        for key in keys.clone() {
+            let existing: Option<(String, Option<String>, i64, String, Option<String>)> = conn.query_row(
                 "SELECT r.team_id, r.message_id, r.created_at, r.payload_hash, m.text \
                  FROM org_routed_requests r \
                  LEFT JOIN messages m ON m.id = r.message_id \
                  WHERE r.idempotency_key=?1",
-                params![idem_key],
+                params![key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .optional()?;
-
-        if let Some((existing_team_id, existing_message_id, created_at, stored_hash, existing_text)) = existing {
+            ).optional()?;
+            let Some((existing_team_id, mut existing_message_id, created_at, stored_hash, existing_text)) = existing else { continue };
             let existing_hash = if !stored_hash.is_empty() {
                 Some(stored_hash)
             } else {
@@ -1587,14 +1594,39 @@ pub fn route_to_team(
                     idem_key
                 );
             }
-            let within_window = explicit.is_some()
+            let adopting = key != idem_key.as_str();
+            let within_window = (explicit.is_some() && !adopting)
                 || (dedupe_window_ms > 0 && now.saturating_sub(created_at) < dedupe_window_ms);
-            if within_window {
+            let mut reuse = within_window;
+            if from == crate::delegation::REQUEST {
+                if let Some(id) = existing_message_id.as_deref() {
+                    reuse = within_window || crate::delegation::outstanding(store, &team.id, id)?;
+                    if explicit.is_none() {
+                        existing_message_id = unkeyed_handoff(store, &team.id, id, reuse, trimmed)?;
+                        reuse = existing_message_id.is_some();
+                    }
+                }
+            }
+            if reuse {
+                if adopting {
+                    // A second distinct key represents another job, even for an identical brief.
+                    let id = existing_message_id.as_deref().ok_or_else(|| anyhow!("Det gamla uppdraget saknar meddelande."))?;
+                    if conn.prepare_cached(
+                        "SELECT 1 FROM org_routed_requests WHERE message_id=?1 AND idempotency_key GLOB 'anton:explicit:*'",
+                    )?.exists([id])? {
+                        break;
+                    }
+                    conn.execute(
+                        "INSERT INTO org_routed_requests(idempotency_key,team_id,message_id,payload_hash,created_at)
+                         VALUES(?1,?2,?3,?4,?5)",
+                        params![idem_key, team.id, id, payload_hash, created_at],
+                    )?;
+                }
                 return Ok(RouteOutcome::Deduplicated {
                     team_id: team.id,
                     team_name: team.name,
                     existing_message_id,
-                    idempotency_key: idem_key,
+                    idempotency_key: idem_key.clone(),
                 });
             }
         }
@@ -1615,14 +1647,17 @@ pub fn route_to_team(
             "INSERT OR IGNORE INTO inbox(message_id, member_id, delivered_at) VALUES(?1,?2,NULL)",
             params![msg.id, lead.id],
         )?;
-        conn.execute(
-            "INSERT INTO org_routed_requests(idempotency_key, team_id, message_id, payload_hash, created_at) \
-             VALUES(?1, ?2, ?3, ?4, ?5) \
-             ON CONFLICT(idempotency_key) DO UPDATE SET \
-               team_id=excluded.team_id, message_id=excluded.message_id, \
-               payload_hash=excluded.payload_hash, created_at=excluded.created_at",
-            params![idem_key, team.id, msg.id, payload_hash, now],
-        )?;
+        // One message and event. Its content alias lets a later unkeyed retry find it.
+        for key in keys {
+            conn.execute(
+                "INSERT INTO org_routed_requests(idempotency_key, team_id, message_id, payload_hash, created_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT(idempotency_key) DO UPDATE SET \
+                   team_id=excluded.team_id, message_id=excluded.message_id, \
+                   payload_hash=excluded.payload_hash, created_at=excluded.created_at",
+                params![key, team.id, msg.id, payload_hash, now],
+            )?;
+        }
         let payload = serde_json::json!({
             "team_name": team.name,
             "message_id": msg.id,
@@ -1943,17 +1978,17 @@ fn run_from_row(r: &Row) -> rusqlite::Result<OrgRun> {
 /// Strictly read-only git HEAD lookup (`git -C <dir> rev-parse HEAD`).
 /// Never modifies, resets, or deletes any worktree or git state.
 pub fn read_git_head_readonly(repo_dir: &Path) -> Option<String> {
+    read_git_head_while(repo_dir, &|spent| spent.as_secs() < 20)
+}
+
+pub(crate) fn read_git_head_while(repo_dir: &Path, waits: &dyn Fn(std::time::Duration) -> bool) -> Option<String> {
     if !repo_dir.is_dir() {
         return None;
     }
     let mut cmd = std::process::Command::new("git");
     cmd.arg("-C").arg(repo_dir).args(["rev-parse", "HEAD"]);
-    crate::providers::hide_window(&mut cmd);
-    let out = cmd.output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let out = crate::launch::run_while(&mut cmd, b"", waits).ok().filter(|out| out.ok())?;
+    let sha = out.text().trim().to_string();
     (!sha.is_empty()).then_some(sha)
 }
 
@@ -1963,7 +1998,7 @@ pub fn read_git_head_readonly(repo_dir: &Path) -> Option<String> {
 /// `running` row per `(team_id, member)` at any time.
 pub fn start_run(store: &Store, req: StartRun) -> Result<OrgRun> {
     let conn = store.conn();
-    with_savepoint(conn, "org_start_run", || {
+    store.write(|| {
         let now = now_ms();
         let run = OrgRun {
             id: new_id(),
@@ -2002,6 +2037,10 @@ pub fn start_run(store: &Store, req: StartRun) -> Result<OrgRun> {
                 run.owner_identity
             ],
         )?;
+        // The host and the project checkout can be unrelated. Snapshot the
+        // host at reservation time and keep an unknown build explicitly null.
+        let release = crate::status::running_release_commit(store)
+            .filter(|commit| crate::status::is_full_commit(commit));
         let payload = serde_json::json!({
             "run_id": run.id,
             "member": run.member,
@@ -2009,6 +2048,7 @@ pub fn start_run(store: &Store, req: StartRun) -> Result<OrgRun> {
             "provider": run.provider,
             "reason": run.reason,
             "head_before": run.head_before,
+            "release_commit": release,
         });
         append_event(
             store,
@@ -2016,6 +2056,15 @@ pub fn start_run(store: &Store, req: StartRun) -> Result<OrgRun> {
         )?;
         Ok(run)
     })
+}
+
+/// Whether an earlier turn of this member still holds its single `running` ledger slot.
+pub fn has_running_run(store: &Store, team_id: &str, member: &str) -> Result<bool> {
+    Ok(store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM org_runs WHERE team_id=?1 AND member=?2 AND status='running')",
+        [team_id, member],
+        |r| r.get(0),
+    )?)
 }
 
 /// Finishes a currently `running` ledger entry atomically and logs `run.finished`.
@@ -2033,7 +2082,7 @@ pub fn finish_run(
         bail!("finish_run requires a terminal status, not running");
     }
     let conn = store.conn();
-    with_savepoint(conn, "org_finish_run", || {
+    store.write(|| {
         let now = now_ms();
         let changed = conn.execute(
             "UPDATE org_runs \
@@ -2101,37 +2150,45 @@ pub fn force_close_run_indeterminate(
 /// deleting any worktree), recording `head_after` via read-only `git rev-parse HEAD`.
 /// Live owners (`is_run_alive(&run) == true`) are skipped and protected.
 /// Idempotent across restarts: repeated calls return an empty list and emit no events.
+/// Processes and Git are asked before the write begins, because a slow drive must not lock the
+/// database for everybody.
 pub fn sweep_indeterminate_runs_if<F>(store: &Store, mut is_run_alive: F) -> Result<Vec<OrgRun>>
 where
     F: FnMut(&OrgRun) -> bool,
 {
     let conn = store.conn();
-    with_savepoint(conn, "org_sweep_indeterminate_runs", || {
-        let mut s = conn.prepare(
-            "SELECT r.id, r.team_id, r.member, r.task_id, r.provider, r.provider_session_id, \
-                    r.reason, r.status, r.exit_code, r.head_before, r.head_after, r.summary, \
-                    r.started_at, r.ended_at, r.owner_identity, COALESCE(t.project_path, '') \
-             FROM org_runs r \
-             LEFT JOIN teams t ON t.id = r.team_id \
-             WHERE r.status = 'running' \
-             ORDER BY r.started_at ASC",
-        )?;
-        let orphans: Vec<(OrgRun, String)> = s
-            .query_map([], |r| Ok((run_from_row(r)?, r.get::<_, String>(15)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(s);
-
+    let mut s = conn.prepare(
+        "SELECT r.id, r.team_id, r.member, r.task_id, r.provider, r.provider_session_id, \
+                r.reason, r.status, r.exit_code, r.head_before, r.head_after, r.summary, \
+                r.started_at, r.ended_at, r.owner_identity, COALESCE(t.project_path, '') \
+         FROM org_runs r \
+         LEFT JOIN teams t ON t.id = r.team_id \
+         WHERE r.status = 'running' \
+         ORDER BY r.started_at ASC",
+    )?;
+    let running: Vec<(OrgRun, String)> = s
+        .query_map([], |r| Ok((run_from_row(r)?, r.get::<_, String>(15)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(s);
+    let mut orphans = Vec::new();
+    for (run, project_path) in running {
+        if is_run_alive(&run) {
+            continue;
+        }
+        let head_after = if project_path.trim().is_empty() {
+            run.head_after.clone()
+        } else {
+            read_git_head_readonly(Path::new(&project_path)).or_else(|| run.head_after.clone())
+        };
+        orphans.push((run, head_after));
+    }
+    if orphans.is_empty() {
+        return Ok(Vec::new());
+    }
+    store.write(|| {
         let now = now_ms();
         let mut swept = Vec::with_capacity(orphans.len());
-        for (mut run, project_path) in orphans {
-            if is_run_alive(&run) {
-                continue;
-            }
-            let head_after = if project_path.trim().is_empty() {
-                run.head_after.clone()
-            } else {
-                read_git_head_readonly(Path::new(&project_path)).or_else(|| run.head_after.clone())
-            };
+        for (mut run, head_after) in orphans {
             let summary = if run.summary.trim().is_empty() {
                 "Oavslutad körning vid omstart (indeterminate)".to_string()
             } else {
@@ -2455,7 +2512,7 @@ where
     let lease_ms = probe_lease_ms.max(1);
     let expires_at = now.saturating_add(lease_ms);
     let conn = store.conn();
-    with_savepoint(conn, "org_check_run_brake", || {
+    store.write(|| {
         let brake = get_run_brake(store, team_id)?;
         match brake.state {
             BrakeState::Closed => Ok(BrakeVerdict::Allow),
@@ -2548,7 +2605,7 @@ pub fn record_run_brake_success(
     probe_token: Option<&str>,
 ) -> Result<RunBrake> {
     let conn = store.conn();
-    with_savepoint(conn, "org_brake_success", || {
+    store.write(|| {
         let prev = get_run_brake(store, team_id)?;
         match prev.state {
             BrakeState::HalfOpen => {
@@ -2617,7 +2674,7 @@ pub fn record_run_brake_failure(
     let threshold = threshold.max(1);
     let backoff_ms = backoff_ms.max(0);
     let conn = store.conn();
-    with_savepoint(conn, "org_brake_failure", || {
+    store.write(|| {
         let prev = get_run_brake(store, team_id)?;
         match prev.state {
             BrakeState::HalfOpen => {
@@ -2722,7 +2779,7 @@ pub fn cancel_run_brake_probe(
     }
     let backoff_ms = backoff_ms.max(0);
     let conn = store.conn();
-    with_savepoint(conn, "org_brake_cancel_probe", || {
+    store.write(|| {
         let prev = get_run_brake(store, team_id)?;
         if prev.state != BrakeState::HalfOpen {
             return Ok(prev);
@@ -2799,37 +2856,6 @@ impl PolicyVerdict {
             "owner" => Some(Self::Owner),
             "lead_after_qa" => Some(Self::LeadAfterQa),
             _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OrgPolicyRule {
-    pub kind: String,
-    pub verdict: PolicyVerdict,
-    pub updated_at: i64,
-    pub updated_by: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalChannel {
-    DesktopUi,
-    PhoneUi,
-    Mcp,
-    AgentChat,
-}
-
-impl ApprovalChannel {
-    pub fn is_owner_ui(&self) -> bool {
-        matches!(self, Self::DesktopUi | Self::PhoneUi)
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::DesktopUi => "desktop_ui",
-            Self::PhoneUi => "phone_ui",
-            Self::Mcp => "mcp",
-            Self::AgentChat => "agent_chat",
         }
     }
 }
@@ -2942,6 +2968,76 @@ fn is_plain_github_comment_cmd(cmd: &str) -> bool {
     operation == Some("close") || body
 }
 
+/// The folders in Anton's data that hold one folder for each team, and how many parts below them
+/// it takes to be inside one: `projects\team` and `worktrees\team\member`.
+pub(crate) const TEAMS: &[(&str, usize)] = &[("projects", 1), ("worktrees", 2)];
+
+/// The folders in Anton's data that agents work in or get files from.
+pub(crate) const SHARED: &[&str] = &["runtime", "uploads", "screens", "anton", "ios", "whisper"];
+
+/// A command or a path in lower case with backslashes. The command may already be in lower case for
+/// a to z, and a user can be called Åsa.
+fn with_backslashes(text: &str) -> String {
+    text.to_lowercase().replace('/', "\\").replace("\\\\", "\\")
+}
+
+/// What follows the name of the data folder at every place in the text.
+fn after_data<'a>(text: &'a str, data: &Path) -> Vec<&'a str> {
+    let folder = with_backslashes(&data.to_string_lossy());
+    let folder = folder.trim_end_matches('\\');
+    if !data.is_absolute() || folder.is_empty() {
+        return vec![];
+    }
+    // Git Bash writes C:\ as /c/.
+    let bash = format!("\\{}", folder.replacen(':', "", 1));
+    [folder, &bash].iter().flat_map(|name| text.match_indices(*name).map(|(at, _)| &text[at + name.len()..]).collect::<Vec<_>>()).collect()
+}
+
+/// Every path in the data folder that a command names, without the folder itself. Quotes are taken
+/// away first: in `"data/projects/a"/../b` the path does not end where the quote does.
+fn named_in_data(cmd: &str, data: &Path) -> Vec<String> {
+    let text = with_backslashes(&cmd.replace(['"', '\''], ""));
+    after_data(&text, data).into_iter()
+        .map(|rest| rest[..rest.find(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')')).unwrap_or(rest.len())].to_owned()).collect()
+}
+
+/// Whether a command names Anton's own data. The folders that agents work in or get files from are
+/// left out. Of those with one folder for each team, only what is inside such a folder is.
+fn touches_data(cmd: &str, data: &Path) -> bool {
+    let named = named_in_data(cmd, data);
+    named.iter().any(|path| match path.strip_prefix('\\') {
+        Some(inner) => {
+            let parts: Vec<_> = inner.split('\\').collect();
+            let plain = |part: &&str| !part.is_empty() && !part.starts_with('.') && !part.contains(['*', '?', '[', '{', '$', '%', '`']);
+            let of_a_team = TEAMS.iter().any(|(folder, depth)| parts[0] == *folder && parts.len() > *depth && parts[1..=*depth].iter().all(plain));
+            // Skills and plugins there are links to the owner's own, and Claude Code tells an agent to read its
+            // long results there. `gate::places` looks at where they lead.
+            let of_claude = parts[0] == "accounts" && parts.len() > 3 && plain(&parts[1]) && matches!(parts[2], "skills" | "plugins" | "agents" | "commands" | "projects");
+            inner.contains("..") || !(SHARED.contains(&parts[0]) || of_a_team || of_claude)
+        }
+        // `data2` is another folder.
+        None => path.is_empty(),
+    // A path inside quotes can go on after a space.
+    }) || !named.is_empty() && crate::gate::command::readings(cmd).iter().flatten().flat_map(|c| &c.args).any(|arg| {
+        after_data(&with_backslashes(arg), data).iter().any(|rest| rest.starts_with('\\') && rest.split('\\').any(|part| part == ".."))
+    })
+}
+
+/// Whether a folder in `projects` or `worktrees` is the team's own. Agents also keep Git worktrees and
+/// builds beside the project, as `providers::codex_writable_roots` allows.
+pub(crate) fn is_teams(folder: &str, team: &str) -> bool {
+    folder == team || ["-wt", "-build"].iter().any(|end| folder.strip_suffix(end) == Some(team))
+}
+
+/// Whether a command names another team's work folder and does more than read. The members of one
+/// team can work in each other's folders, because a lead may have to test what a developer made.
+pub(crate) fn changes_others_work(cmd: &str, data: &Path, team: &str) -> bool {
+    named_in_data(cmd, data).iter().any(|path| {
+        let mut parts = path.split('\\').skip(1);
+        parts.next().is_some_and(|first| TEAMS.iter().any(|(folder, _)| first == *folder)) && !parts.next().is_some_and(|folder| is_teams(folder, &team.to_lowercase()))
+    }) && !crate::gate::command::only_reads(cmd)
+}
+
 /// Derive the D4 action kind strictly from the actual tool call and arguments.
 /// Any agent-supplied `kind` or `action_kind` label in `input` is ignored.
 pub fn derive_action_kind(tool: &str, input: &serde_json::Value) -> DerivedAction {
@@ -2963,11 +3059,11 @@ pub fn derive_action_kind(tool: &str, input: &serde_json::Value) -> DerivedActio
         }
     }
 
-    // Direct outbound communication tools.
+    // Direct outbound communication tools, and the owner's own connectors.
     if matches!(
         tool_lc.as_str(),
         "send_email" | "discord_post" | "webhook_post" | "external_send"
-    ) {
+    ) || crate::gate::connectors::asks(tool.trim(), input) {
         return DerivedAction::Gated {
             kind: "external_send",
             target,
@@ -3021,13 +3117,12 @@ pub fn derive_action_kind(tool: &str, input: &serde_json::Value) -> DerivedActio
     // Shell / git / gh command inspection.
     if matches!(
         tool_lc.as_str(),
-        "bash" | "shell" | "run_command" | "exec" | "git" | "gh"
+        "bash" | "shell" | "powershell" | "pwsh" | "run_command" | "exec" | "git" | "gh"
     ) {
         let cmd = first_str_field(input, &["command", "cmd", "args"]);
         let cmd_lc = cmd.to_ascii_lowercase();
 
         if cmd_lc.contains("secrets.bin")
-            || cmd_lc.contains("credentials.json")
             || cmd_lc.contains("publish_secret")
         {
             return DerivedAction::Gated {
@@ -3041,8 +3136,7 @@ pub fn derive_action_kind(tool: &str, input: &serde_json::Value) -> DerivedActio
                 target,
             };
         }
-        if cmd_lc.contains(r"r:\program\jarvis\data")
-            || cmd_lc.contains("r:/program/jarvis/data")
+        if touches_data(&cmd_lc, &crate::paths::data_dir())
             || (cmd_lc.contains("jarvis.db")
                 && (cmd_lc.contains("cp ")
                     || cmd_lc.contains("copy ")
@@ -3127,109 +3221,6 @@ pub fn lookup_policy_verdict(store: &Store, kind: &str) -> Result<PolicyVerdict>
     }
 }
 
-pub fn list_policy_rules(store: &Store) -> Result<Vec<OrgPolicyRule>> {
-    let mut s = store.conn().prepare(
-        "SELECT kind, verdict, updated_at, updated_by FROM org_policy ORDER BY kind ASC",
-    )?;
-    let rows = s.query_map([], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for item in rows {
-        let (kind, raw, updated_at, updated_by) = item?;
-        let verdict = PolicyVerdict::parse(&raw)
-            .ok_or_else(|| anyhow::anyhow!("Ogiltig policy-status i org_policy: '{raw}'"))?;
-        out.push(OrgPolicyRule {
-            kind,
-            verdict,
-            updated_at,
-            updated_by,
-        });
-    }
-    Ok(out)
-}
-
-/// Update a rule in `org_policy`. Only the human owner via desktop/phone UI may call this,
-/// and code-fixed `block` kinds can never be weakened.
-pub fn set_policy_verdict(
-    store: &Store,
-    kind: &str,
-    verdict: PolicyVerdict,
-    updated_by: &str,
-    channel: ApprovalChannel,
-) -> Result<OrgPolicyRule> {
-    let kind_norm = kind.trim().to_ascii_lowercase();
-    if kind_norm.is_empty() {
-        anyhow::bail!("Åtgärdstyp (kind) får inte vara tom.");
-    }
-    if updated_by != "user" || !channel.is_owner_ui() {
-        let _ = append_event(
-            store,
-            NewEvent::new(
-                "policy.refused_agent_write",
-                updated_by,
-                &serde_json::json!({
-                    "kind": kind_norm,
-                    "attempted_verdict": verdict.as_str(),
-                    "channel": channel.as_str(),
-                }),
-            ),
-        );
-        anyhow::bail!("Endast ägaren via desktop- eller mobil-UI får ändra org_policy.");
-    }
-    if is_code_fixed_block(&kind_norm) && verdict != PolicyVerdict::Block {
-        let _ = append_event(
-            store,
-            NewEvent::new(
-                "policy.refused_block_weaken",
-                updated_by,
-                &serde_json::json!({
-                    "kind": kind_norm,
-                    "attempted_verdict": verdict.as_str(),
-                    "channel": channel.as_str(),
-                }),
-            ),
-        );
-        anyhow::bail!("Säkerhetsspärren för '{kind_norm}' är låst i kod och kan inte lättas.");
-    }
-
-    let now = now_ms();
-    with_savepoint(store.conn(), "org_set_policy_verdict", || {
-        store.conn().execute(
-            "INSERT INTO org_policy (kind, verdict, updated_at, updated_by)
-             VALUES (?1,?2,?3,?4)
-             ON CONFLICT(kind) DO UPDATE SET
-               verdict=excluded.verdict,
-               updated_at=excluded.updated_at,
-               updated_by=excluded.updated_by",
-            params![kind_norm, verdict.as_str(), now, updated_by],
-        )?;
-        let _ = append_event(
-            store,
-            NewEvent::new(
-                "policy.updated",
-                updated_by,
-                &serde_json::json!({
-                    "kind": kind_norm,
-                    "verdict": verdict.as_str(),
-                    "channel": channel.as_str(),
-                }),
-            ),
-        )?;
-        Ok(OrgPolicyRule {
-            kind: kind_norm.clone(),
-            verdict,
-            updated_at: now,
-            updated_by: updated_by.to_string(),
-        })
-    })
-}
-
 /// Anti-self-approval check for `lead_after_qa` (`deploy` / `release`):
 /// 1. Leads never execute merge/push/tag (QA executes after lead's go).
 /// 2. Requires a `pass` row in `org_verified_results` bound to exact `commit_sha`.
@@ -3250,153 +3241,33 @@ pub fn check_lead_after_qa(
             "Teamledaren får aldrig merga, pusha eller tagga; QA utför release efter klartecken.".into(),
         ));
     }
-    let mut s = store.conn().prepare(&format!(
-        "SELECT {VERIFIED_COLS} FROM org_verified_results
-         WHERE commit_sha=?1 AND status='pass' AND origin='runner'
-         ORDER BY verified_at DESC, rowid DESC"
-    ))?;
-    let rows = s
-        .query_map(params![sha], verified_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let req = requester.trim();
-    for row in rows {
+    // This action has no team or task scope. A narrower check cannot authorize
+    // release of a whole revision. Check the last verdict, including failures.
+    let latest = store.conn().query_row(
+        &format!(
+            "SELECT {VERIFIED_COLS} FROM org_verified_results
+             WHERE commit_sha=?1 AND origin='runner' AND kind='test'
+               AND task_id IS NULL AND team_id IS NULL AND project_id IS NULL
+             ORDER BY verified_at DESC, rowid DESC LIMIT 1"
+        ),
+        [sha],
+        verified_from_row,
+    ).optional()?;
+    if let Some(row) = latest {
         let verifier = row.verified_by.trim();
         let author = row.commit_author.trim();
-        if verifier.is_empty() || author.is_empty() {
-            continue;
+        if row.status == VerificationStatus::Pass
+            && !verifier.is_empty()
+            && !author.is_empty()
+            && !verifier.eq_ignore_ascii_case(requester.trim())
+            && !verifier.eq_ignore_ascii_case(author)
+        {
+            return Ok(Ok(row));
         }
-        if !req.is_empty() && verifier.eq_ignore_ascii_case(req) {
-            continue;
-        }
-        if verifier.eq_ignore_ascii_case(author) {
-            continue;
-        }
-        return Ok(Ok(row));
     }
     Ok(Err(format!(
         "Saknar godkänd QA-verifiering (runner) på commit '{sha}' av annan medlem än författare och beställare."
     )))
-}
-
-/// Create a `pending_owner` decision bound to `(payload_hash, target)` with `expires_at`.
-#[allow(clippy::too_many_arguments)]
-pub fn request_owner_decision(
-    store: &Store,
-    kind: &str,
-    title: &str,
-    payload: &serde_json::Value,
-    target: &str,
-    requested_by: &str,
-    project_id: Option<&str>,
-    team_id: Option<&str>,
-    ttl_ms: i64,
-    now: i64,
-) -> Result<OrgDecision> {
-    let payload_hash = canonical_payload_hash(payload);
-    let expires_at = now.saturating_add(ttl_ms.max(1));
-    let decision = OrgDecision {
-        id: new_id(),
-        project_id: project_id.map(str::to_string),
-        team_id: team_id.map(str::to_string),
-        title: title.to_string(),
-        decision: format!("pending_owner:{kind}"),
-        rationale: format!("Kräver ägarens godkännande för '{kind}' på '{target}'."),
-        decided_by: requested_by.to_string(),
-        status: DecisionStatus::PendingOwner,
-        created_at: now,
-        updated_at: now,
-        expires_at: Some(expires_at),
-        payload_hash,
-        target: target.to_string(),
-        consumed_at: None,
-    };
-    record_decision(store, &decision, None)?;
-    Ok(decision)
-}
-
-/// Approve a `pending_owner` decision. Accepted ONLY from the human owner via Desktop or Phone UI.
-/// Refuses MCP calls, agent chat, non-owner actors, and expired decisions.
-pub fn approve_owner_decision(
-    store: &Store,
-    decision_id: &str,
-    actor: &str,
-    channel: ApprovalChannel,
-    now: i64,
-) -> Result<OrgDecision> {
-    if actor != "user" || !channel.is_owner_ui() {
-        let _ = append_event(
-            store,
-            NewEvent::new(
-                "policy.refused_agent_write",
-                actor,
-                &serde_json::json!({
-                    "decision_id": decision_id,
-                    "channel": channel.as_str(),
-                }),
-            ),
-        );
-        anyhow::bail!("Endast ägaren via desktop- eller mobil-UI får godkänna beslut.");
-    }
-
-    let existing: Option<OrgDecision> = store
-        .conn()
-        .query_row(
-            &format!("SELECT {DECISION_COLS} FROM org_decisions WHERE id=?1"),
-            params![decision_id],
-            decision_from_row,
-        )
-        .optional()?;
-    let Some(dec) = existing else {
-        anyhow::bail!("Beslut '{decision_id}' hittades inte.");
-    };
-    if dec.status != DecisionStatus::PendingOwner {
-        anyhow::bail!(
-            "Beslut '{decision_id}' kan inte godkännas (status: {}).",
-            dec.status.as_str()
-        );
-    }
-    if dec.consumed_at.is_some() {
-        anyhow::bail!("Beslut '{decision_id}' har redan förbrukats.");
-    }
-    if dec.expires_at.is_some_and(|exp| exp <= now) {
-        let _ = expire_stale_decisions(store, now);
-        anyhow::bail!("Beslut '{decision_id}' har gått ut; en ny förfrågan krävs.");
-    }
-
-    with_savepoint(store.conn(), "org_approve_owner_decision", || {
-        let changed = store.conn().execute(
-            "UPDATE org_decisions
-             SET status='active', decided_by='user', updated_at=?1
-             WHERE id=?2 AND status='pending_owner' AND consumed_at IS NULL
-               AND (expires_at IS NULL OR expires_at > ?1)",
-            params![now, decision_id],
-        )?;
-        if changed == 0 {
-            anyhow::bail!("Beslut '{decision_id}' ändrades samtidigt och kunde inte godkännas.");
-        }
-        let _ = append_event(
-            store,
-            NewEvent::new(
-                "decision.approved",
-                "user",
-                &serde_json::json!({
-                    "decision_id": decision_id,
-                    "channel": channel.as_str(),
-                    "payload_hash": dec.payload_hash,
-                    "target": dec.target,
-                }),
-            )
-            .with_idempotency_key(format!("decision-approved:{decision_id}")),
-        )?;
-        store
-            .conn()
-            .query_row(
-                &format!("SELECT {DECISION_COLS} FROM org_decisions WHERE id=?1"),
-                params![decision_id],
-                decision_from_row,
-            )
-            .map_err(Into::into)
-    })
 }
 
 /// Atomically consume a single-use approved owner decision if and only if it is active,
@@ -3409,7 +3280,7 @@ pub fn consume_owner_decision(
     now: i64,
 ) -> Result<std::result::Result<(), String>> {
     let expected_hash = canonical_payload_hash(payload);
-    with_savepoint(store.conn(), "org_consume_owner_decision", || {
+    store.write(|| {
         let existing: Option<OrgDecision> = store
             .conn()
             .query_row(
@@ -3473,7 +3344,14 @@ pub fn consume_owner_decision(
 /// Fail-closed expiry sweep: marks all `pending_owner` decisions with `expires_at <= now`
 /// as `expired` and logs `decision.expired` idempotently.
 pub fn expire_stale_decisions(store: &Store, now: i64) -> Result<usize> {
-    with_savepoint(store.conn(), "org_expire_stale_decisions", || {
+    // Nearly always there is nothing to do, and then nobody has to wait for a busy database.
+    if !store.conn().query_row(
+        "SELECT EXISTS(SELECT 1 FROM org_decisions WHERE status='pending_owner' AND expires_at <= ?1)",
+        [now], |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(0);
+    }
+    store.write(|| {
         let mut s = store.conn().prepare(
             "SELECT id FROM org_decisions
              WHERE status='pending_owner' AND expires_at IS NOT NULL AND expires_at <= ?1",
@@ -3639,6 +3517,36 @@ mod tests {
     }
 
     #[test]
+    fn a_write_that_begins_with_a_read_waits_for_its_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("org.db");
+        let store = Store::open(&db).unwrap();
+        let count = |store: &Store| store.conn().query_row("SELECT value FROM meta WHERE key='n'", [], |r| r.get::<_, String>(0)).unwrap();
+        store.set_meta("n", "0").unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let own = Store::open(&db).unwrap();
+                    for _ in 0..50 {
+                        own.write(|| {
+                            let n: i64 = count(&own).parse()?;
+                            // Nested, as when one record writes its event.
+                            own.write(|| own.set_meta("n", &(n + 1).to_string()))
+                        }).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(count(&store), "200");
+        let failed: Result<()> = store.write(|| {
+            store.set_meta("n", "lost")?;
+            bail!("no")
+        });
+        assert!(failed.is_err() && store.conn().is_autocommit());
+        assert_eq!(count(&store), "200");
+    }
+
+    #[test]
     fn org_registry_crud_and_restart_sync_are_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("org-crud.db");
@@ -3662,6 +3570,19 @@ mod tests {
         let projects = list_projects(&store).unwrap();
         assert_eq!(projects.len(), 1);
         let project_id = projects[0].id.clone();
+        // Removed, then made again with the same name in another folder.
+        let mut again = team.clone();
+        again.id = new_id();
+        again.project_path = r"R:\Other".into();
+        again.name = "Second".into();
+        store.create_team(&again, &[Member::new(&again.id, "lead", true)]).unwrap();
+        for path in [r"R:\Other", r"R:\Moved"] {
+            again.project_path = path.into();
+            store.update_team(&again).unwrap();
+            assert_eq!(sync_teams_to_projects(&store).unwrap(), 1, "{path}");
+            store.conn().execute("DELETE FROM org_projects WHERE name='Second'", []).unwrap();
+        }
+        store.delete_team(&again.id).unwrap();
 
         // Decision with idempotency key.
         let decision = OrgDecision {
@@ -4426,6 +4347,30 @@ mod tests {
     }
 
     #[test]
+    fn the_startup_sweep_locks_nobody_out_while_it_looks_at_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("sweep.db");
+        let mut store = Store::open(&db).unwrap();
+        let team = Team { id: new_id(), name: "Sweep".into(), description: String::new(), project_path: String::new(),
+            permission_mode: PermissionMode::Auto, isolate_plugins: false, created_at: now_ms() };
+        store.create_team(&team, &[Member::new(&team.id, "lead", true)]).unwrap();
+        start_run(&store, StartRun {
+            team_id: team.id.clone(), member: "lead".into(), task_id: None, provider: "claude".into(),
+            provider_session_id: None, reason: "turn".into(), head_before: None, owner_identity: None,
+        }).unwrap();
+        let other = rusqlite::Connection::open(&db).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut wrote = false;
+        let swept = sweep_indeterminate_runs_if(&store, |_| {
+            wrote = other.execute("INSERT INTO meta(key,value) VALUES('other','1')", []).is_ok();
+            false
+        }).unwrap();
+        assert!(wrote, "another program could not save");
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].status, RunLedgerStatus::Indeterminate);
+    }
+
+    #[test]
     fn d2_orphan_sweep_marks_running_as_indeterminate_records_head_and_is_idempotent_on_restart() {
         let dir = tempfile::tempdir().unwrap();
         let repo_dir = dir.path().join("repo");
@@ -4495,6 +4440,55 @@ mod tests {
         assert!(second.is_empty());
         let events_after_second = events_for_team(&reopened, &team_id, 20).unwrap();
         assert_eq!(events_after_first.len(), events_after_second.len());
+    }
+
+    #[test]
+    fn d2_run_started_preserves_the_host_release_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("runs.db");
+        let first = "a".repeat(40);
+        let second = "B".repeat(64);
+        let checkout = "c".repeat(40);
+        let invalid = "x".repeat(40);
+        let mut expected = Vec::new();
+        // Simulate each host opening the same profile. The project's HEAD
+        // and a staged update are never the running desktop's release.
+        for (stamp, known) in [
+            (first.as_str(), Some(first.as_str())),
+            (second.as_str(), Some(second.as_str())),
+            ("unknown", None),
+            (first.as_str(), Some(first.as_str())),
+            ("", None),
+            (&first[..8], None),
+            (invalid.as_str(), None),
+        ] {
+            let store = Store::open(&db).unwrap();
+            store.set_meta("release_commit", &"d".repeat(40)).unwrap();
+            crate::status::record_running_build(&store, stamp).unwrap();
+            let run = start_run(&store, StartRun {
+                team_id: "fixture".into(),
+                member: "developer".into(),
+                task_id: Some("task".into()),
+                provider: "opencode".into(),
+                provider_session_id: None,
+                reason: "turn".into(),
+                head_before: Some(checkout.clone()),
+                owner_identity: None,
+            }).unwrap();
+            assert!(finish_run(&store, &run.id, RunLedgerStatus::Failed, Some(1), None, None, "fixture").unwrap());
+            expected.push((run.id, known));
+        }
+        let reopened = Store::open(&db).unwrap();
+        let starts: Vec<_> = events_for_team(&reopened, "fixture", 100).unwrap()
+            .into_iter().filter(|event| event.event_type == "run.started").collect();
+        assert_eq!(starts.len(), expected.len());
+        for (event, (id, host)) in starts.iter().rev().zip(expected) {
+            let payload: serde_json::Value = serde_json::from_str(&event.payload_json).unwrap();
+            assert_eq!(payload["run_id"], id);
+            assert_eq!(payload["task_id"], "task");
+            assert_eq!(payload["head_before"], checkout);
+            assert_eq!(payload.get("release_commit"), Some(&serde_json::json!(host)));
+        }
     }
 
     #[test]
@@ -4946,6 +4940,60 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn antons_own_data_is_protected_wherever_it_is_installed() {
+        let data = Path::new(r"D:\My apps\Anton\data");
+        for command in [
+            r#"copy-item x "D:\My apps\Anton\data\ui.ron""#, r#"rm "d:/my apps/anton/data/accounts/a""#, r#"cp a "/d/My apps/Anton/data/""#,
+            r#"ls "D:\My apps\Anton\data""#, r#"cp a "D:\My apps\Anton\data\uploads\..\ui.ron""#,
+            r#"rm -r "D:\My apps\Anton\data\projects""#, r#"rm -r "/d/My apps/Anton/data/worktrees/""#, r#"rm -r "D:\My apps\Anton\data\projects\*""#,
+            r#"cp a "D:\My apps\Anton\data\worktrees\ab12\..\..\jarvis.db""#, r#"ls "D:\My apps\Anton\data\projects\.""#, r#"rm "D:\My apps\Anton\data\projects\.\a""#,
+            // Every developer's copy, and the files that lock them.
+            r#"rm -r "D:\My apps\Anton\data\worktrees\ab12""#, r#"rm "D:\My apps\Anton\data\worktrees\ab12\.dev.lock""#,
+            r#"cat "/d/My apps/Anton/data/projects/ab12"/../../accounts/a"#, r#"cat "/d/My apps/Anton/data/projects/ab12/a b/../../../accounts/a""#,
+            r#"cat "/d/My apps/Anton/data/uploads"/../accounts/a"#,
+            r#"cat "D:\My apps\Anton\data\accounts\a\auth.json""#, r#"rm -r "D:\My apps\Anton\data\accounts\a\projects""#, r#"cat "D:\My apps\Anton\data\accounts\a\skills\..\auth.json""#,
+        ] {
+            assert!(touches_data(&command.to_lowercase(), data), "{command}");
+        }
+        // A team without a folder of its own works in `projects`, and every developer in `worktrees`.
+        for command in [r#"cd "/d/My apps/Anton/data/projects/5430668f034d" && git status"#, r#"cargo test --manifest-path "D:\My apps\Anton\data\worktrees\ab12\developer\Cargo.toml""#] {
+            assert!(!touches_data(&command.to_lowercase(), data), "{command}");
+        }
+        for command in [r#"python look.py "D:\My apps\Anton\data\uploads\a.png""#, r#"ls "D:\My apps\Anton\data2""#,
+            // An agent's own skills and long results, which `gate::places` looks closer at.
+            r#"python "D:\My apps\Anton\data\accounts\a\skills\x\run.py""#, r#"tail "/d/My apps/Anton/data/accounts/a/projects/x/tool-results/1.txt""#, "ls data", r"ls R:\other\data"] {
+            assert!(!touches_data(&command.to_lowercase(), data), "{command}");
+        }
+        let accent = concat!("copy a C:", r"\Users\Åsa\Anton\data\ui.ron").to_ascii_lowercase();
+        assert!(touches_data(&accent, Path::new(concat!("C:", r"\Users\Åsa\Anton\data"))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_team_works_in_its_own_folders_and_only_reads_in_the_others() {
+        let data = Path::new(r"D:\My apps\Anton\data");
+        for command in [
+            r#"cd "/d/My apps/Anton/data/worktrees/ab12/dev" && cargo test"#, r#"rm "D:\My apps\Anton\data\worktrees\AB12\reviewer\old.txt""#,
+            r#"cd "/d/My apps/Anton/data/projects/cd34" && git status --short && git log --all --format='%h %an <%ae>' -8; git worktree list; ls -la . 2>/dev/null"#,
+            r#"cat "D:\My apps\Anton\data\worktrees\cd34\dev\notes.md" | head -20"#, r#"git -C "/d/My apps/Anton/data/projects/cd34" log"#,
+            r#"cd "/d/My apps/Anton/data/projects/ab12-wt/fix" && cargo test"#, r"cp a R:\other\projects\b",
+        ] {
+            assert!(!changes_others_work(command, data, "ab12"), "{command}");
+            assert!(!touches_data(command, data), "{command}");
+        }
+        for command in [
+            r#"cd "/d/My apps/Anton/data/worktrees/cd34/dev" && cargo test"#, r#"cp a "D:\My apps\Anton\data\projects\cd34\index.html""#,
+            r#"echo x > "D:\My apps\Anton\data\projects\cd34\index.html""#, r#"git -C "/d/My apps/Anton/data/projects/cd34" reset --hard"#,
+            r#"cd "/d/My apps/Anton/data/projects/cd34" && git clean -fdx"#,
+            // Another team whose id begins with the same letters.
+            r#"rm "D:\My apps\Anton\data\projects\ab123\a.txt""#,
+        ] {
+            assert!(changes_others_work(command, data, "ab12"), "{command}");
+        }
+    }
+
     #[test]
     fn d4_unknown_kind_and_db_error_fail_closed() {
         let store = Store::open_in_memory().unwrap();
@@ -4998,31 +5046,13 @@ mod tests {
     }
 
     #[test]
-    fn d4_code_fixed_blocks_cannot_be_weakened_even_by_owner_ui() {
+    fn d4_code_fixed_blocks_cannot_be_weakened() {
         let store = Store::open_in_memory().unwrap();
 
         for kind in CODE_FIXED_BLOCK_KINDS {
             assert_eq!(lookup_policy_verdict(&store, kind).unwrap(), PolicyVerdict::Block);
 
-            // Even the human owner via Desktop UI cannot weaken a code-fixed block.
-            assert!(set_policy_verdict(
-                &store,
-                kind,
-                PolicyVerdict::Owner,
-                "user",
-                ApprovalChannel::DesktopUi,
-            )
-            .is_err());
-            assert!(set_policy_verdict(
-                &store,
-                kind,
-                PolicyVerdict::LeadAfterQa,
-                "user",
-                ApprovalChannel::PhoneUi,
-            )
-            .is_err());
-
-            // Even if someone tampers with org_policy directly in SQLite, lookup still returns Block.
+            // Even if someone changes org_policy directly in SQLite, lookup still returns Block.
             store
                 .conn()
                 .execute(
@@ -5034,43 +5064,35 @@ mod tests {
             assert_eq!(lookup_policy_verdict(&store, kind).unwrap(), PolicyVerdict::Block);
         }
 
-        // Agents and MCP calls can never write org_policy at all.
-        assert!(set_policy_verdict(
-            &store,
-            "spend",
-            PolicyVerdict::Block,
-            "lead",
-            ApprovalChannel::DesktopUi,
-        )
-        .is_err());
-        assert!(set_policy_verdict(
-            &store,
-            "spend",
-            PolicyVerdict::Block,
-            "user",
-            ApprovalChannel::Mcp,
-        )
-        .is_err());
-        assert!(set_policy_verdict(
-            &store,
-            "spend",
-            PolicyVerdict::Block,
-            "user",
-            ApprovalChannel::AgentChat,
-        )
-        .is_err());
-
-        // Legitimate owner UI update on a non-code-fixed kind succeeds.
-        let rule = set_policy_verdict(
-            &store,
-            "spend",
-            PolicyVerdict::Block,
-            "user",
-            ApprovalChannel::DesktopUi,
-        )
-        .unwrap();
-        assert_eq!(rule.verdict, PolicyVerdict::Block);
+        store.conn().execute("INSERT INTO org_policy(kind,verdict,updated_at,updated_by) VALUES('spend','block',1,'user')", []).unwrap();
         assert_eq!(lookup_policy_verdict(&store, "spend").unwrap(), PolicyVerdict::Block);
+    }
+
+    #[test]
+    fn d4_release_does_not_inherit_a_task_or_invalidated_qa_pass() {
+        let store = Store::open_in_memory().unwrap();
+        let sha = "c".repeat(40);
+        let allowed = || check_lead_after_qa(&store, &sha, "planner", "QA").unwrap().is_ok();
+        let record = |kind: &str, verdict: &str, task: Option<&str>, by: &str| {
+            store.conn().execute(
+                "INSERT INTO org_verified_results(id, task_id, kind, commit_sha, branch, status,
+                 summary, verified_by, verified_at, origin, commit_author)
+                 VALUES(?1, ?2, ?3, ?4, 'main', ?5, 'test', ?6, 10, 'runner', 'developer')",
+                params![new_id(), task, kind, sha, verdict, by],
+            ).unwrap();
+        };
+        record("test", "pass", Some("single-item"), "QA");
+        assert!(!allowed(), "a task check is not release QA");
+        record("build", "pass", None, "QA");
+        assert!(!allowed(), "compiling is not testing");
+        record("test", "pass", None, "QA");
+        assert!(allowed());
+        record("test", "fail", None, "QA");
+        assert!(!allowed(), "later failure must revoke the pass");
+        record("test", "pass", None, "QA");
+        assert!(allowed());
+        record("test", "pass", None, "developer");
+        assert!(!allowed(), "a self review may not fall back to an old approval");
     }
 
     #[test]
@@ -5226,42 +5248,34 @@ mod tests {
         ));
     }
 
+    fn owner_decision(store: &Store, kind: &str, payload: &serde_json::Value, target: &str, status: DecisionStatus, expires_at: i64) -> OrgDecision {
+        let decision = OrgDecision {
+            id: new_id(),
+            project_id: None,
+            team_id: None,
+            title: "Fixture".into(),
+            decision: format!("pending_owner:{kind}"),
+            rationale: String::new(),
+            decided_by: "user".into(),
+            status,
+            created_at: 1_000,
+            updated_at: 1_000,
+            expires_at: Some(expires_at),
+            payload_hash: canonical_payload_hash(payload),
+            target: target.into(),
+            consumed_at: None,
+        };
+        record_decision(store, &decision, None).unwrap();
+        decision
+    }
+
     #[test]
-    fn d4_owner_approval_bound_single_use_ui_only_and_expires() {
+    fn d4_owner_approval_is_bound_single_use_and_expires() {
         let store = Store::open_in_memory().unwrap();
         let payload = serde_json::json!({"to": "partner@example.com", "body": "Hej"});
         let altered = serde_json::json!({"to": "partner@example.com", "body": "Ändrad"});
 
-        let dec = request_owner_decision(
-            &store,
-            "external_send",
-            "Skicka e-post till partner",
-            &payload,
-            "partner@example.com",
-            "lead",
-            None,
-            None,
-            60_000,
-            1_000,
-        )
-        .unwrap();
-
-        // MCP, agent chat, and non-user actors can NEVER approve.
-        assert!(approve_owner_decision(&store, &dec.id, "user", ApprovalChannel::Mcp, 2_000).is_err());
-        assert!(
-            approve_owner_decision(&store, &dec.id, "user", ApprovalChannel::AgentChat, 2_000)
-                .is_err()
-        );
-        assert!(
-            approve_owner_decision(&store, &dec.id, "lead", ApprovalChannel::DesktopUi, 2_000)
-                .is_err()
-        );
-
-        // Approve legitimately from Phone UI.
-        let approved =
-            approve_owner_decision(&store, &dec.id, "user", ApprovalChannel::PhoneUi, 2_000)
-                .unwrap();
-        assert_eq!(approved.status, DecisionStatus::Active);
+        let dec = owner_decision(&store, "external_send", &payload, "partner@example.com", DecisionStatus::Active, 61_000);
 
         // Altered payload -> denied (and does not consume the decision).
         let wrong_payload = evaluate_gated_action(
@@ -5315,25 +5329,10 @@ mod tests {
         );
         assert!(matches!(reuse_eval, PolicyEval::Deny(_)));
 
-        // Expiry: pending_owner past expires_at is refused on late approval and swept idempotently.
-        let expiring = request_owner_decision(
-            &store,
-            "project_move",
-            "Arkivera projekt",
-            &payload,
-            r"R:\OldProj",
-            "lead",
-            None,
-            None,
-            5_000,
-            10_000,
-        )
-        .unwrap();
-        assert!(
-            approve_owner_decision(&store, &expiring.id, "user", ApprovalChannel::DesktopUi, 15_000)
-                .is_err(),
-            "late approval after expires_at must be refused"
-        );
+        // A question the owner never answered expires once.
+        owner_decision(&store, "project_move", &payload, r"R:\OldProj", DecisionStatus::PendingOwner, 15_000);
+        assert_eq!(expire_stale_decisions(&store, 14_000).unwrap(), 0);
+        assert_eq!(expire_stale_decisions(&store, 15_000).unwrap(), 1);
         assert_eq!(list_decisions(&store, Some(DecisionStatus::Expired)).unwrap().len(), 1);
         // Repeating sweep is idempotent.
         assert_eq!(expire_stale_decisions(&store, 20_000).unwrap(), 0);
@@ -5507,19 +5506,8 @@ mod tests {
         }
         let store = Store::open(&db_path).unwrap();
         assert_eq!(lookup_policy_verdict(&store, "spend").unwrap(), PolicyVerdict::Owner);
-        let dec = request_owner_decision(
-            &store,
-            "spend",
-            "Legacy migrated decision",
-            &serde_json::json!({"amount": 10}),
-            "api",
-            "lead",
-            None,
-            None,
-            10_000,
-            1_000,
-        )
-        .unwrap();
+        owner_decision(&store, "spend", &serde_json::json!({"amount": 10}), "api", DecisionStatus::PendingOwner, 11_000);
+        let dec = list_decisions(&store, Some(DecisionStatus::PendingOwner)).unwrap().pop().unwrap();
         assert!(!dec.payload_hash.is_empty());
         assert_eq!(dec.expires_at, Some(11_000));
     }

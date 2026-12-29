@@ -93,7 +93,7 @@ pub fn paths_overlap(a: &str, b: &str) -> bool {
     long[..short.len()] == short[..]
 }
 
-/// True for a filesystem root such as `K:\` or `/` (no folder components).
+/// True for a filesystem root such as `R:\` or `/` (no folder components).
 pub fn is_filesystem_root(path: &Path) -> bool {
     !path
         .components()
@@ -560,7 +560,7 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(u64, String)> {
     Ok((total, hex(&hasher.finalize())))
 }
 
-fn hash_file(path: &Path) -> Result<String> {
+pub(crate) fn hash_file(path: &Path) -> Result<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();

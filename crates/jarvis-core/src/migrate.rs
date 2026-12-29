@@ -313,7 +313,7 @@ mod tests {
         let t = dir.path().join("teams").join("mysquad");
         std::fs::create_dir_all(&t).unwrap();
         std::fs::create_dir_all(dir.path().join("teams").join("ptc-123")).unwrap();
-        std::fs::write(t.join("team.meta.json"), r#"{"cwd":"K:\\Proj","providerId":"anthropic","model":"claude-opus-5-5"}"#).unwrap();
+        std::fs::write(t.join("team.meta.json"), r#"{"cwd":"R:\\Proj","providerId":"anthropic","model":"claude-opus-5-5"}"#).unwrap();
         std::fs::write(
             t.join("members.meta.json"),
             r#"{"version":1,"members":[{"name":"developer","role":"member","workflow":"w","providerId":"codex","model":"gpt-6.3-astra","effort":"medium","color":"blue"},{"name":"gone","removedAt":5}]}"#,
@@ -321,7 +321,7 @@ mod tests {
         .unwrap();
         let found = find_agent_teams_teams(dir.path());
         assert_eq!(found.len(), 1);
-        assert_eq!(found[0].project_path, "K:\\Proj");
+        assert_eq!(found[0].project_path, "R:\\Proj");
         assert_eq!(found[0].members.len(), 1);
         assert_eq!(found[0].lead.model.as_deref(), Some("claude-opus-5-5"));
     }

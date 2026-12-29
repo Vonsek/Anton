@@ -2,7 +2,7 @@
 //!
 //! Sources (never touches credential or auth token files):
 //! - Claude Code: `rate_limit_event` JSON emitted on every turn (persisted per account) + plan from `claude auth status`.
-//! - Codex: `rate_limits` recorded by Codex in `<codex_home>/sessions/**/*.jsonl` (newest session file).
+//! - Codex: `account/rateLimits/read` from the Codex app server (see `codex_limits`), else `rate_limits` recorded in `<codex_home>/sessions/**/*.jsonl` (newest session file).
 //! - Antigravity: `agy usage` TSV output per account (`USERPROFILE` override for extra accounts).
 //! - OpenCode: Go usage endpoint for the standard account. Local spend is separate.
 
@@ -42,7 +42,7 @@ pub fn key(provider: Provider, account_id: Option<&str>) -> String {
     format!("{}:{}", provider.as_str(), account_id.unwrap_or("default"))
 }
 
-fn meta_key(provider: Provider, account_id: Option<&str>) -> String {
+pub(crate) fn meta_key(provider: Provider, account_id: Option<&str>) -> String {
     format!("quota:{}", key(provider, account_id))
 }
 
@@ -131,17 +131,63 @@ fn parse_go(value: &Value) -> Option<Vec<QuotaWindow>> {
         }).collect()
 }
 
+/// The plan is used up and Claude goes on with extra usage that is billed afterwards.
+pub const EXTRA: &str = "extra_usage";
+/// Percent left that can still be a limit already reached.
+const NEARLY_FULL: u8 = 5;
+/// Extra usage while the plan has room, or without a stated reset: the model itself costs extra.
+/// The stored label names the model, and holds only that one back.
+pub const EXTRA_MODEL: &str = "Extra usage";
+
+pub fn extra_label(model: &str) -> String {
+    format!("{EXTRA_MODEL} ({model})")
+}
+
+/// Limits that a turn on `model` reported while it ran.
+pub fn note_event(store: &Store, provider: Provider, account_id: Option<&str>, model: &str, mut windows: Vec<QuotaWindow>) {
+    let own = extra_label(model);
+    for w in windows.iter_mut().filter(|w| w.label == EXTRA_MODEL) {
+        w.label.clone_from(&own);
+    }
+    // The model runs within the plan again.
+    if !windows.iter().any(|w| w.label == own) && load(store, provider, account_id).is_some_and(|q| q.windows.iter().any(|w| w.label == own && w.status == EXTRA)) {
+        windows.push(QuotaWindow { label: own, remaining_pct: None, resets_at_ms: None, status: "allowed".into() });
+    }
+    update_windows(store, provider, account_id, windows);
+}
+
 pub fn exhausted(quota: &AccountQuota, now: i64) -> bool {
-    quota.windows.iter().any(|w| {
-        if quota.provider == Provider::Antigravity {
-            return w.label.starts_with("Gemini · ") && w.remaining_pct == Some(0)
-                && w.resets_at_ms.is_some_and(|reset| reset > now);
-        }
-        matches!(w.label.as_str(), "5-timmarsgräns" | "Veckogräns" | "Månadsgräns")
-            && w.resets_at_ms.is_some_and(|reset| reset > now)
-            && (matches!(w.status.as_str(), "rate-limited" | "rejected") ||
-                (matches!(quota.provider,Provider::OpenCode|Provider::Codex) && w.remaining_pct == Some(0)))
+    exhausted_until(quota, now).is_some()
+}
+
+/// Windows that limit the whole account, not only one model.
+pub fn general_windows(quota: &AccountQuota) -> impl Iterator<Item = &QuotaWindow> {
+    quota.windows.iter().filter(|w| match quota.provider {
+        Provider::Antigravity => w.label.starts_with("Gemini · "),
+        _ => matches!(w.label.as_str(), "5-timmarsgräns" | "Veckogräns" | "Månadsgräns"),
     })
+}
+
+/// When an exhausted account can be used again: every used-up window must have reset.
+pub fn exhausted_until(quota: &AccountQuota, now: i64) -> Option<i64> {
+    general_windows(quota)
+        .filter(|w| match quota.provider {
+            Provider::Antigravity => w.remaining_pct == Some(0),
+            _ => matches!(w.status.as_str(), "rate-limited" | "rejected" | EXTRA)
+                || (matches!(quota.provider, Provider::OpenCode | Provider::Codex) && w.remaining_pct == Some(0)),
+        })
+        .filter_map(|w| w.resets_at_ms.filter(|reset| *reset > now))
+        .max()
+}
+
+/// Percent left in the tightest current window. None when nothing current is known.
+pub fn room(quota: &AccountQuota, now: i64) -> Option<u8> {
+    general_windows(quota)
+        .filter(|w| w.resets_at_ms.is_none_or(|reset| reset > now))
+        .filter_map(|w| w.remaining_pct.or_else(|| {
+            matches!(w.status.as_str(), "allowed_warning" | "warning" | "approaching").then_some(15)
+        }))
+        .min()
 }
 
 /// Never inspect the CLI's credential files. Only the dedicated standard Go key
@@ -203,8 +249,20 @@ fn merge_probe(current: Option<AccountQuota>, mut incoming: AccountQuota) -> Acc
             incoming.plan = current.plan;
         }
         if incoming.windows.is_empty() {
+            // Kept windows keep their own time, so an old reading never looks fresh.
+            if !current.windows.is_empty() {
+                incoming.checked_at_ms = current.checked_at_ms;
+            }
             incoming.windows = current.windows;
-        } else {
+        } else if incoming.provider != Provider::Codex {
+            // A plain reading does not know about extra usage, and it can be a little behind. What is
+            // known stays until the limit resets or the reading shows real room.
+            for w in incoming.windows.iter_mut().filter(|w| w.status == "rejected" || w.remaining_pct.is_some_and(|left| left <= NEARLY_FULL)) {
+                if current.windows.iter().any(|old| old.label == w.label && old.status == EXTRA && old.resets_at_ms.is_none_or(|t| t > incoming.checked_at_ms)) {
+                    w.status = EXTRA.into();
+                }
+            }
+            // A Codex reading lists every window the plan has, so it replaces the old list.
             incoming.windows = merge_windows(&current.windows, incoming.windows);
         }
         if !incoming.windows.is_empty() && incoming.note.as_deref().is_some_and(|n| n.starts_with("Visas automatiskt")) {
@@ -236,12 +294,12 @@ pub fn status_label_sv(status: &str) -> Option<&'static str> {
     match status.trim().to_ascii_lowercase().as_str() {
         "allowed" | "ok" => Some("Inom gränsen"),
         "allowed_warning" | "warning" | "approaching" => Some("Nära gränsen"),
-        "rejected" | "blocked" | "exceeded" | "rate_limited" => Some("Gränsen nådd"),
+        "rejected" | "blocked" | "exceeded" | "rate_limited" | EXTRA => Some("Gränsen nådd"),
         _ => None,
     }
 }
 
-fn epoch_to_ms(v: i64) -> i64 {
+pub(crate) fn epoch_to_ms(v: i64) -> i64 {
     if v < 10_000_000_000 { v * 1000 } else { v }
 }
 
@@ -324,9 +382,34 @@ pub fn parse_claude_rate_limit(v: &Value) -> Option<Vec<QuotaWindow>> {
             });
         }
     }
+    if pays_extra(info) {
+        let named = info["rateLimitType"].as_str().map(claude_window_label);
+        let named = |w: &QuotaWindow| named.as_ref() == Some(&w.label);
+        // The limit that Claude names can be a little behind. One with room left is not used up.
+        let full = |w: &QuotaWindow| w.resets_at_ms.is_some()
+            && (w.remaining_pct == Some(0) || w.status == "rejected" || named(w) && w.remaining_pct.is_none_or(|left| left <= NEARLY_FULL));
+        let known = |w: &QuotaWindow| w.label != claude_window_label("overage");
+        if !out.iter().any(|w| known(w) && full(w)) {
+            let reset = out.iter().find(|w| named(w)).and_then(|w| w.resets_at_ms);
+            out.push(QuotaWindow { label: EXTRA_MODEL.into(), remaining_pct: None, resets_at_ms: reset, status: EXTRA.into() });
+        }
+        for w in out.iter_mut().filter(|w| known(w) && full(w)) {
+            w.status = EXTRA.into();
+        }
+    }
     // Sort 5-hour before weekly for consistent display order.
     out.sort_by_key(|w| if w.label.contains("5-timmars") { 0 } else { 1 });
     (!out.is_empty()).then_some(out)
+}
+
+/// `isUsingOverage` repeats Claude's own "overage in use". `overageStatus: allowed` alone only says
+/// that extra usage is available. A refused plan with allowed extra usage also goes on and costs.
+fn pays_extra(info: &Value) -> bool {
+    let allowed = matches!(info["overageStatus"].as_str(), Some("allowed" | "allowed_warning"));
+    if info["status"] == "rejected" {
+        return allowed;
+    }
+    info["isUsingOverage"] == true || info["rateLimitType"] == "overage"
 }
 
 fn claude_window_label(key: &str) -> String {
@@ -335,8 +418,42 @@ fn claude_window_label(key: &str) -> String {
         "seven_day" => "Veckogräns".into(),
         "seven_day_sonnet" => "Veckogräns (Sonnet)".into(),
         "seven_day_opus" => "Veckogräns (Opus)".into(),
+        "seven_day_overage_included" => "Veckogräns med extra användning".into(),
         other => other.replace('_', " "),
     }
+}
+
+/// Reads the answer to `/usage` in a Claude Code print session: the documented `usage_report`.
+/// The second value is true if the command cost anything, which it must never do.
+pub fn parse_claude_usage(output: &str) -> (Option<Vec<QuotaWindow>>, bool) {
+    let (mut windows, mut billed) = (None, false);
+    for line in output.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        billed |= v["type"] == "result" && v["total_cost_usd"].as_f64().is_some_and(|cost| cost > 0.0);
+        let Some(rows) = v["usage_report"]["rate_limits"]["limits"].as_array() else { continue };
+        let found: Vec<QuotaWindow> = rows.iter().filter_map(|row| {
+            let label = match row["kind"].as_str()? {
+                "session" => "5-timmarsgräns".to_owned(),
+                "weekly_all" => "Veckogräns".to_owned(),
+                "weekly_scoped" => {
+                    let scope = &row["scope"];
+                    let name = scope["model"]["display_name"].as_str().or(scope["surface"]["display_name"].as_str())?;
+                    format!("Veckogräns ({name})")
+                }
+                other => other.replace('_', " "),
+            };
+            let used = row["percent"].as_f64()?;
+            Some(QuotaWindow {
+                label,
+                remaining_pct: Some((100.0 - used).clamp(0.0, 100.0).floor() as u8),
+                resets_at_ms: row["resets_at"].as_str()
+                    .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok()).map(|t| t.timestamp_millis()),
+                status: if used >= 100.0 { "rejected" } else { "allowed" }.into(),
+            })
+        }).collect();
+        windows = Some(found).filter(|w| !w.is_empty());
+    }
+    (windows, billed)
 }
 
 /// Parses Claude plan tier from `claude auth status` JSON.
@@ -350,13 +467,17 @@ pub fn parse_claude_plan(text: &str) -> Option<String> {
         "max" => Some("Claude Max".into()),
         "pro" => Some("Claude Pro".into()),
         "team" => Some("Claude Team".into()),
+        // Claude's own word for a plan it does not name.
+        "other" => None,
         other => Some(other.replace('_', " ")),
     }
 }
 
-fn codex_window_label(minutes: i64) -> String {
+pub(crate) fn codex_window_label(minutes: i64) -> String {
     if minutes <= 360 {
         "5-timmarsgräns".into()
+    } else if minutes >= 40_000 {
+        "Månadsgräns".into()
     } else if minutes >= 9_000 {
         "Veckogräns".into()
     } else if minutes >= 1_440 {
@@ -422,9 +543,11 @@ pub fn parse_codex_session_jsonl(text: &str) -> Option<(Option<String>, Vec<Quot
     None
 }
 
+type CodexReading = (Option<String>, Vec<QuotaWindow>);
+
 /// Descends `dir` in reverse lexicographical order (`YYYY/MM/DD` newest first), scanning only
 /// the newest date directories instead of stat-ing the entire session history.
-fn scan_newest_codex_dir(dir: &Path, depth: u8, checked: &mut usize) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+fn scan_newest_codex_dir(dir: &Path, depth: u8, checked: &mut usize) -> Option<(SystemTime, CodexReading)> {
     if *checked >= 6 || depth > 4 {
         return None;
     }
@@ -452,14 +575,14 @@ fn scan_newest_codex_dir(dir: &Path, depth: u8, checked: &mut usize) -> Option<(
         }
     }
     jsonl.sort_by(|a, b| b.0.cmp(&a.0));
-    for (_, path) in jsonl {
+    for (written, path) in jsonl {
         if *checked >= 6 {
             break;
         }
         *checked += 1;
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Some(found) = parse_codex_session_jsonl(&raw) {
-                return Some(found);
+                return Some((written, found));
             }
         }
     }
@@ -476,6 +599,10 @@ pub fn default_codex_dir(codex_home_env: Option<OsString>, home: Option<PathBuf>
 
 /// Reads the newest Codex session file under `<codex_dir>/sessions/` for its latest rate limit.
 pub fn read_codex_quota_from_dir(codex_dir: &Path) -> Option<(Option<String>, Vec<QuotaWindow>)> {
+    codex_session_reading(codex_dir).map(|(_, reading)| reading)
+}
+
+fn codex_session_reading(codex_dir: &Path) -> Option<(SystemTime, CodexReading)> {
     let sessions = codex_dir.join("sessions");
     if !sessions.is_dir() {
         return None;
@@ -574,14 +701,16 @@ pub fn probe(
             let dir = account
                 .map(|a| PathBuf::from(&a.config_dir))
                 .or_else(|| default_codex_dir(std::env::var_os("CODEX_HOME"), dirs::home_dir()));
-            match dir.as_deref().and_then(read_codex_quota_from_dir) {
-                Some((plan, windows)) => AccountQuota {
+            match dir.as_deref().and_then(codex_session_reading) {
+                Some((written, (plan, windows))) => AccountQuota {
                     provider,
                     account_id,
                     plan,
                     windows,
                     note: None,
-                    checked_at_ms: now,
+                    // The file can be days old. Never present it as read just now.
+                    checked_at_ms: written.duration_since(SystemTime::UNIX_EPOCH)
+                        .map_or(now, |d| (d.as_millis() as i64).min(now)),
                 },
                 None => AccountQuota {
                     provider,
@@ -693,7 +822,7 @@ Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
     fn parses_claude_rate_limit_event_and_plan() {
         // Real stream-json line captured from Claude Code (`claude -p ... --output-format stream-json --verbose`).
         let ev: Value = serde_json::from_str(
-            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797973200,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.24,"resetsAt":1797973200,"status":"allowed"}}},"uuid":"0f399ef5-6a52-44cc-af80-3e0bab1bfd67","session_id":"0ea312ed-d3ce-4254-886f-53dd0f1bbc42","written_at":"2026-12-16T15:13:52.883Z"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1797973200,"rateLimitType":"seven_day","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"seven_day":{"utilization":0.24,"resetsAt":1797973200,"status":"allowed"}}},"uuid":"00000000-0000-4000-8000-000000000001","session_id":"00000000-0000-4000-8000-000000000002","written_at":"2026-12-16T15:13:52.883Z"}"#,
         )
         .unwrap();
         let w = parse_claude_rate_limit(&ev).unwrap();
@@ -702,6 +831,23 @@ Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
         assert_eq!(w[0].remaining_pct, Some(76));
         assert_eq!(w[0].resets_at_ms, Some(1_797_973_200_000));
         assert_eq!(status_label_sv(&w[0].status), Some("Inom gränsen"));
+
+        // Extra usage that is only available costs nothing. Extra usage that is in use does.
+        let extra = |status: &str, overage: &str, using: bool, used: f64| {
+            let ev = serde_json::json!({"type":"rate_limit_event","rate_limit_info":{"status":status,"resetsAt":1797973200,"rateLimitType":"five_hour",
+                "overageStatus":overage,"isUsingOverage":using,"unifiedWindows":{"five_hour":{"utilization":used,"resetsAt":1797973200,"status":"allowed"}}}});
+            let q = AccountQuota { provider: Provider::Claude, account_id: None, plan: None, note: None, checked_at_ms: 1, windows: parse_claude_rate_limit(&ev).unwrap() };
+            exhausted(&q, 1_797_973_000_000)
+        };
+        assert!(!extra("allowed", "allowed", false, 0.4));
+        assert!(!extra("allowed_warning", "allowed", false, 0.99));
+        assert!(extra("allowed", "allowed", true, 1.0));
+        assert!(extra("allowed", "allowed_warning", true, 0.99));
+        assert!(extra("rejected", "allowed", false, 1.0));
+        let only: Value = serde_json::from_str(r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"overage"}}"#).unwrap();
+        let q = AccountQuota { provider: Provider::Claude, account_id: None, plan: None, note: None, checked_at_ms: 1_000, windows: parse_claude_rate_limit(&only).unwrap() };
+        // Nothing says that the plan is used up, so this is about the model.
+        assert!(!exhausted(&q, 2_000) && q.windows.iter().any(|w| w.status == EXTRA && w.resets_at_ms.is_none()), "{:?}", q.windows);
 
         // Status-only Claude event (no utilization field): keeps the Swedish status rather than returning None.
         let status_only: Value = serde_json::from_str(
@@ -718,6 +864,8 @@ Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
             parse_claude_plan(r#"{"loggedIn":true,"planTier":"max_20x","subscriptionType":"max"}"#).as_deref(),
             Some("Claude Max 20x")
         );
+        assert_eq!(parse_claude_plan(r#"{"loggedIn":true,"subscriptionType":"other"}"#), None);
+        assert_eq!(claude_window_label("seven_day_overage_included"), "Veckogräns med extra användning");
     }
 
     #[test]
@@ -933,6 +1081,42 @@ Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n";
         assert_eq!(format_reset(now + 12 * 60 * 1000, now), "återställs om 12 min");
         assert_eq!(format_reset(now + (4 * 60 + 15) * 60 * 1000, now), "återställs om 4 h 15 min");
         assert_eq!(format_reset(now + (3 * 24 + 6) * 3600 * 1000, now), "återställs om 3 d 6 h");
+    }
+
+    #[test]
+    fn claude_limits_are_read_from_the_documented_usage_report() {
+        let output = concat!(
+            r#"{"type":"system","subtype":"init"}"#, "\n",
+            r#"{"type":"assistant","message":{"content":[]},"usage_report":{"session":{"total_cost_usd":0},"rate_limits":{"limits":[{"kind":"session","group":"session","percent":100,"resets_at":"2026-12-22T15:00:00Z","severity":"critical","is_active":true},{"kind":"weekly_all","group":"weekly","percent":49.5,"resets_at":"2026-12-23T09:00:00+00:00","severity":"normal","is_active":false},{"kind":"weekly_scoped","group":"weekly","percent":10,"resets_at":null,"scope":{"model":{"display_name":"Fable"}},"severity":"normal","is_active":false}]}}}"#, "\n",
+            r#"{"type":"result","subtype":"success","total_cost_usd":0}"#, "\n",
+        );
+        let (windows, billed) = parse_claude_usage(output);
+        let windows = windows.unwrap();
+        assert!(!billed);
+        assert_eq!(windows.iter().map(|w| (w.label.as_str(), w.remaining_pct)).collect::<Vec<_>>(),
+            [("5-timmarsgräns", Some(0)), ("Veckogräns", Some(50)), ("Veckogräns (Fable)", Some(90))]);
+        let reset = windows[0].resets_at_ms.unwrap();
+        let q = AccountQuota { provider: Provider::Claude, account_id: None, plan: None, windows, note: None, checked_at_ms: 1 };
+        assert_eq!(exhausted_until(&q, reset - 1), Some(reset));
+        // An older version would answer with a model turn. That must be noticed.
+        let (none, billed) = parse_claude_usage(r#"{"type":"result","subtype":"success","total_cost_usd":0.02}"#);
+        assert!(none.is_none() && billed);
+    }
+
+    #[test]
+    fn a_reading_keeps_its_own_age_and_codex_drops_windows_the_plan_no_longer_has() {
+        let w = |label: &str, left| QuotaWindow { label: label.into(), remaining_pct: Some(left), resets_at_ms: None, status: String::new() };
+        let q = |provider, checked_at_ms, windows| AccountQuota { provider, account_id: None, plan: None, windows, note: None, checked_at_ms };
+        // A plan check finds no limits. It must not make the old percentage look new.
+        let kept = merge_probe(Some(q(Provider::Claude, 1000, vec![w("Veckogräns", 40)])), q(Provider::Claude, 9000, vec![]));
+        assert_eq!((kept.checked_at_ms, kept.windows.len()), (1000, 1));
+        let codex = merge_probe(
+            Some(q(Provider::Codex, 1000, vec![w("5-timmarsgräns", 0), w("Veckogräns", 40)])),
+            q(Provider::Codex, 9000, vec![w("Veckogräns", 90)]),
+        );
+        assert_eq!((codex.checked_at_ms, codex.windows), (9000, vec![w("Veckogräns", 90)]));
+        assert_eq!(codex_window_label(43_200), "Månadsgräns");
+        assert_eq!(codex_window_label(10_080), "Veckogräns");
     }
 
     #[test]

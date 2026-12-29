@@ -1,9 +1,10 @@
 [workspace]
 resolver = "2"
 members = ["crates/jarvis-core", "crates/jarvis-app", "crates/jarvis-icon", "crates/jarvis-setup", "crates/jarvis-learning"]
+exclude = ["vendor/tiny_http"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -15,6 +16,10 @@ rusqlite = { version = "0.44", features = ["bundled"] }
 uuid = { version = "1", features = ["v4", "v7"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "7"
+
+# Unread request bodies must not crash or block the app. See THIRD_PARTY.md.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
 
 [profile.release]
 opt-level = 3

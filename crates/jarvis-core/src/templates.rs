@@ -20,6 +20,36 @@ const LEAD: &str = "Plan the work, split it into small tasks with clear acceptan
 
 pub(crate) const NEON_GATE: &str = "[neon-test-gate]";
 
+/// Use the same planner, implementer and independent reviewer in every new coding team.
+pub(crate) fn coding_members(
+    store: &crate::store::Store,
+    id: &str,
+) -> anyhow::Result<Vec<crate::model::Member>> {
+    use crate::model::Member;
+    let template = crate::templates::builtin_templates().into_iter()
+        .find(|t| t.id == "builtin-go-review").ok_or_else(|| anyhow::anyhow!("Utvecklingsmallen saknas"))?;
+    let mut lead = Member::new(id, "lead", true);
+    lead.provider = crate::adaptive::planner(store);
+    let (model, effort) = crate::adaptive::ceiling(lead.provider);
+    lead.model = model.into();
+    lead.effort = effort;
+    lead.prompt = template.lead_prompt;
+    let provider = lead.provider;
+    let mut members = vec![lead];
+    for (i, m) in template.members.iter().enumerate() {
+        let mut agent = m.to_member(id, i as i64 + 1).0;
+        if agent.name == "reviewer" {
+            agent.provider = provider;
+            agent.model = model.into();
+            agent.effort = effort;
+        } else {
+            (agent.provider, agent.model) = crate::adaptive::worker(store, "", "");
+        }
+        members.push(agent);
+    }
+    Ok(members)
+}
+
 pub fn builtin_templates() -> Vec<Template> {
     vec![
         Template {
@@ -29,8 +59,8 @@ pub fn builtin_templates() -> Vec<Template> {
             builtin: true,
             lead_prompt: LEAD.into(),
             members: vec![
-                pm("developer", "You implement tasks. Read the code first, make the smallest change that solves the task, run the relevant checks, then move the task to review and tell the reviewer what to look at.", "claude", "claude-sonnet-5-5", Some("medium")),
-                pm("reviewer", "You review changes for correctness, regressions and missing tests. Approve by moving the task to done, or comment exactly what must change and send it back to the developer.", "claude", "claude-opus-5-5", Some("high")),
+                pm("developer", "You implement tasks. Read the code first, make the smallest change that solves the task, run the relevant checks, then move the task to review and tell the reviewer what to look at.", "claude", "claude-sonnet-5-6", Some("medium")),
+                pm("reviewer", "You review changes for correctness, regressions and missing tests. Approve by moving the task to done, or comment exactly what must change and send it back to the developer.", "claude", "claude-opus-5-6", Some("high")),
                 pm("qa", "You verify features end to end: run the app or tests, try edge cases, and report reproducible findings as task comments.", "opencode", "deepseek/deepseek-flash", None),
             ],
         },
@@ -60,8 +90,8 @@ pub fn builtin_templates() -> Vec<Template> {
             builtin: true,
             lead_prompt: LEAD.into(),
             members: vec![
-                pm("developer", "You implement tasks and hand them to both reviewers.", "claude", "claude-sonnet-5-5", Some("medium")),
-                pm("reviewer-claude", "Independent reviewer. Focus on logic errors and edge cases.", "claude", "claude-opus-5-5", Some("high")),
+                pm("developer", "You implement tasks and hand them to both reviewers.", "claude", "claude-sonnet-5-6", Some("medium")),
+                pm("reviewer-claude", "Independent reviewer. Focus on logic errors and edge cases.", "claude", "claude-opus-5-6", Some("high")),
                 pm("reviewer-codex", "Independent reviewer. Focus on correctness, security and tests.", "codex", "gpt-6.3-astra", Some("high")),
             ],
         },
@@ -72,8 +102,8 @@ pub fn builtin_templates() -> Vec<Template> {
             builtin: true,
             lead_prompt: "Break the question into research tasks, assign them, and send the user a short, sourced summary when done.".into(),
             members: vec![
-                pm("researcher", "Find and verify facts from primary sources. Put findings with links in task comments.", "claude", "claude-sonnet-5-5", Some("high")),
-                pm("writer", "Turn verified findings into a clear, short report. Never add claims without a source.", "claude", "claude-sonnet-5-5", Some("medium")),
+                pm("researcher", "Find and verify facts from primary sources. Put findings with links in task comments.", "claude", "claude-sonnet-5-6", Some("high")),
+                pm("writer", "Turn verified findings into a clear, short report. Never add claims without a source.", "claude", "claude-sonnet-5-6", Some("medium")),
             ],
         },
     ]

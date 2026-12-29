@@ -17,12 +17,93 @@ pub fn label(p: Provider) -> &'static str {
     }
 }
 
+/// QA-A1 stays restricted when a project is renamed or a session resumes.
+/// Also recognize the display names and checkout folders used for Island Demo.
+fn restricted_project(name: &str, path: &str) -> bool {
+    let restricted = |part: &str| {
+        let n = part.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+        n.contains("qa-a1")
+            || ["demoatlas-lc", "island-demo", "islanddemo"].iter().any(|key| {
+                n == *key || n.strip_prefix(key).is_some_and(|tail| tail.starts_with(['-', '.']))
+            })
+    };
+    restricted(name) || path.split(['/', '\\']).any(restricted)
+}
+
+pub(crate) fn service_allowed(name: &str, path: &str, provider: Provider) -> bool {
+    provider != Provider::Claude || !restricted_project(name, path)
+}
+
+/// OpenCode is a runner and can also select a different service via a model ID.
+/// Check the normalized billing route before starting or resuming a project.
+pub(crate) fn check_turn(name: &str, path: &str, member: &crate::model::Member) -> Result<()> {
+    if !restricted_project(name, path) {
+        return Ok(());
+    }
+    let allowed = match member.provider {
+        Provider::Antigravity | Provider::Codex => true,
+        Provider::Claude => false,
+        Provider::OpenCode => matches!(
+            flash_only(&member.model)?,
+            FLASH | "deepseek/deepseek-flash" | "opencode/deepseek-v4.1-flash-free"
+        ),
+    };
+    anyhow::ensure!(allowed, "QA-A1 använder bara DeepSeek Flash, Gemini Neon eller Codex.");
+    Ok(())
+}
+
+/// A name that `check_turn` knows.
+pub(crate) const RESTRICTED: &str = "QA-A1";
+
+#[test]
+fn restricted_project_text_matches_the_routing_rule() {
+    for name in [RESTRICTED, "QA A1", "Island Demo", "IslandDemo", "demoatlas-lc"] {
+        assert!(names_restricted(&format!("Check {name} today")), "{name}");
+    }
+    assert!(!names_restricted("Check this island today"));
+}
+
+
+/// The text names the restricted project, in one word or two.
+pub(crate) fn names_restricted(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_')).filter(|w| !w.is_empty()).collect();
+    let named = |word: &str| restricted_project(word, "") || word.strip_suffix('s').is_some_and(|w| restricted_project(w, ""));
+    words.iter().any(|w| named(w)) || words.windows(2).any(|w| matches!(w[0], "island" | "qa" | "demoatlas") && named(&w.join("-")))
+}
+
+/// The same check for text without a folder of its own.
+pub(crate) fn check_text(text: &str, member: &crate::model::Member) -> Result<()> {
+    if names_restricted(text) { check_turn(RESTRICTED, "", member) } else { Ok(()) }
+}
+
+pub(crate) fn check_service(team: &crate::model::Team, provider: Provider) -> Result<()> {
+    anyhow::ensure!(service_allowed(&team.name, &team.project_path, provider),
+        "QA-A1 använder bara DeepSeek, Gemini eller Codex. Välj Neon eller Codex för granskning.");
+    Ok(())
+}
+
 pub fn default_service(s: &Store) -> Provider {
     match s.get_meta(SERVICE).as_deref() {
         Some("claude") => Provider::Claude,
         Some("codex") => Provider::Codex,
         _ => Provider::Antigravity,
     }
+}
+
+/// The service that plans and reviews in a new coding team: the owner's choice, or another one
+/// when that cannot be used on this computer.
+pub(crate) fn planner(s: &Store) -> Provider {
+    let chosen = default_service(s);
+    std::iter::once(chosen).chain(SERVICES).find(|p| crate::supervisor::accounts::usable(s, *p)).unwrap_or(chosen)
+}
+
+/// Who writes code and gives advice in a new coding team: DeepSeek Flash where OpenCode can be
+/// used, otherwise the everyday model of a service that can.
+pub(crate) fn worker(s: &Store, name: &str, path: &str) -> (Provider, String) {
+    std::iter::once(Provider::OpenCode).chain([planner(s)]).chain(SERVICES)
+        .find(|p| service_allowed(name, path, *p) && crate::supervisor::accounts::usable(s, *p))
+        .map_or_else(|| (Provider::OpenCode, FLASH.to_owned()), crate::supervisor::accounts::everyday)
 }
 
 pub fn ceiling(p: Provider) -> (&'static str, crate::model::Effort) {
@@ -45,8 +126,22 @@ pub fn managed(prompt: &str) -> bool {
 }
 
 pub fn switch(s: &Store, team: &str, p: Provider) -> Result<()> {
+    switch_inner(s, team, p, None, false)
+}
+
+pub(crate) fn switch_for_launch(s: &Store, team: &str, lead: &crate::supervisor::LeadOverride) -> Result<()> {
+    switch_inner(s, team, lead.provider, Some(lead), false)
+}
+
+/// A change that Anton makes by itself. An agent that is stopped stays stopped.
+pub(crate) fn switch_for_limit(s: &Store, team: &str, p: Provider) -> Result<()> {
+    switch_inner(s, team, p, None, true)
+}
+
+fn switch_inner(s: &Store, team: &str, p: Provider, launch: Option<&crate::supervisor::LeadOverride>, keep_stop: bool) -> Result<()> {
     anyhow::ensure!(SERVICES.contains(&p),"Välj Neon, Claude eller Codex.");
     let tx = rusqlite::Transaction::new_unchecked(s.conn(), rusqlite::TransactionBehavior::Immediate)?;
+    check_service(&s.team(team)?, p)?;
     let lead = s.lead(team)?;
     anyhow::ensure!(managed(&lead.prompt),"Teamet använder inte Flash-mallen.");
     let reviewer = s.member_by_name(team,"reviewer")?.ok_or_else(|| anyhow::anyhow!("Granskare saknas."))?;
@@ -54,27 +149,73 @@ pub fn switch(s: &Store, team: &str, p: Provider) -> Result<()> {
         OR EXISTS(SELECT 1 FROM runtime r JOIN members m ON m.id=r.member_id WHERE m.team_id=?1 AND r.pid IS NOT NULL)",
         [team],|r| r.get(0))?;
     anyhow::ensure!(!busy,"Stoppa teamet och vänta tills agenterna är klara.");
-    if lead.provider == p && reviewer.provider == p {return Ok(());}
+    let same_service = lead.provider == p && reviewer.provider == p;
+    if same_service && launch.is_none() { return Ok(()); }
+    if let Some(request) = launch {
+        anyhow::ensure!(!request.model.trim().is_empty(), "Välj en modell.");
+        if let Some(id) = &request.account_id {
+            anyhow::ensure!(s.accounts()?.iter().any(|a| a.provider == p && &a.id == id),
+                "Välj ett konto för den valda tjänsten.");
+        }
+    }
     for mut member in [lead, reviewer] {
+        // A lead-only account or effort change must not reset the reviewer.
+        if same_service && !member.is_lead { continue; }
         member.provider = p;
-        member.account_id = None;
-        let (model,effort) = ceiling(p);
-        member.model = model.into();
-        member.effort = effort;
+        if let Some(request) = launch.filter(|_| member.is_lead) {
+            member.account_id = request.account_id.clone();
+            member.model = request.model.trim().into();
+            member.effort = request.effort;
+        } else {
+            member.account_id = None;
+            let (model, effort) = ceiling(p);
+            member.model = model.into();
+            member.effort = effort;
+        }
         s.update_member(&member)?;
-        tx.execute("UPDATE runtime SET session_id=NULL,last_error=NULL,activity='',status='idle' WHERE member_id=?1",[member.id])?;
+        crate::supervisor::accounts::leave_session(s, &member.id)?;
+        tx.execute("UPDATE runtime SET session_id=NULL WHERE member_id=?1", [&member.id])?;
+        tx.execute("UPDATE runtime SET last_error=NULL,activity='',status='idle' WHERE member_id=?1 AND NOT (?2 AND status='paused')",
+            rusqlite::params![member.id, keep_stop])?;
     }
-    // The old service's report must not count as approval by the new reviewer.
-    for t in s.tasks(team)?.iter().filter(|t| t.status == TaskStatus::Review) {
-        s.add_comment(&t.id,"[review]","Ny granskning krävs efter tjänstebyte.")?;
-        let reviewer = s.member_by_name(team,"reviewer")?.ok_or_else(|| anyhow::anyhow!("Granskare saknas."))?;
-        let id = crate::model::new_id();
-        tx.execute("INSERT INTO messages(id,team_id,sender,recipient,text,created_at) VALUES(?1,?2,'lead','reviewer',?3,?4)",
-            params![id, team, format!("Review #{} after service switch. Inspect the diff and run tests.",t.number),now_ms()])?;
-        tx.execute("INSERT INTO inbox(message_id,member_id,delivered_at) VALUES(?1,?2,NULL)",params![id,reviewer.id])?;
-    }
+    // update_member also invalidates old verdicts inside this transaction.
     tx.commit()?;
     Ok(())
+}
+
+#[test]
+fn restricted_project_rechecks_the_opencode_model_on_fresh_and_resumed_turns() {
+    use crate::model::{Effort, Member};
+    use crate::supervisor::{route_turn, Budget};
+    let route = |team: &str, model: &str, resumed: bool| {
+        let mut member = Member::new("fixture", "worker", false);
+        member.provider = Provider::OpenCode;
+        member.model = model.into();
+        member.effort = Effort::Default;
+        route_turn(&crate::prefs::Prefs::default(), Budget::Fine, team, &member, &[], resumed,
+            None, resumed, resumed.then_some(model))
+    };
+    for resumed in [false, true] {
+        for allowed in [FLASH, "deepseek/deepseek-flash", "opencode/deepseek-v4.1-flash-free"] {
+            assert_eq!(route("QA-A1", allowed, resumed).unwrap().1, allowed);
+        }
+        for blocked in ["openrouter/anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5"] {
+            assert_eq!(route("Product", blocked, resumed).unwrap().1, blocked);
+            let result = route("QA-A1", blocked, resumed);
+            assert!(result.is_err(), "project exception ignored for {blocked}, resumed={resumed}");
+        }
+    }
+    let mut renamed = Member::new("fixture", "worker", false);
+    renamed.provider = Provider::OpenCode;
+    renamed.model = "openrouter/anthropic/claude-sonnet-5-5".into();
+    assert!(check_turn("Renamed", "projects/QA-A1/src", &renamed).is_err());
+    renamed.model = PRO.into();
+    assert!(check_turn("Renamed", "projects/QA-A1/src", &renamed).is_ok(), "Pro normalizes to Flash");
+    for service in [Provider::Antigravity, Provider::Codex] {
+        renamed.provider = service;
+        renamed.model = service.default_model().into();
+        assert!(check_turn("Renamed", "projects/QA-A1/src", &renamed).is_ok());
+    }
 }
 
 #[test]
@@ -115,6 +256,46 @@ fn service_selection_changes_both_roles_but_preserves_flash() {
         ("claude-fable-5-2",crate::model::Effort::High));
     assert_eq!(History::default().choose(Provider::Antigravity,crate::router::Tier::T4,0,true),
         ("gemini-4-neon-xhigh",crate::model::Effort::XHigh));
+}
+
+#[test]
+fn a_new_coding_team_uses_only_services_that_work_on_this_computer() {
+    use crate::readiness::Login;
+    use crate::supervisor::accounts::{note_installed, note_login};
+    let temp = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&temp.path().join("test.db")).unwrap();
+    let roster = |store: &mut Store, name: &str| {
+        crate::delegation::delegate(store, name, "code", Some(&["developer".into(), "Accessibility".into()])).unwrap();
+        let team = store.team_by_name(name).unwrap().unwrap().id;
+        store.members(&team).unwrap().into_iter().map(|m| (m.name.clone(), m)).collect::<std::collections::HashMap<_, _>>()
+    };
+    let all = roster(&mut store, "all");
+    assert_eq!((all["developer"].provider, all["developer"].model.as_str()), (Provider::OpenCode, FLASH));
+
+    note_installed(&store, Provider::OpenCode, false);
+    note_installed(&store, Provider::Antigravity, false);
+    let two = roster(&mut store, "two");
+    for (name, member) in &two {
+        assert_eq!(member.provider, Provider::Claude, "{name}");
+        assert!(!member.model.is_empty() && !member.model.contains("deepseek"), "{name}: {}", member.model);
+    }
+    assert_eq!(two["lead"].model, two["reviewer"].model);
+    // The developer can take a task, send it to review and get it back without Flash.
+    let team = store.team_by_name("two").unwrap().unwrap().id;
+    let mut task = store.create_task(&team, "Build", "Plan", Some("developer"), "lead").unwrap();
+    task.status = TaskStatus::Review;
+    store.update_task_checked(&task, "developer", false).unwrap();
+    store.add_comment(&task.id, "reviewer", "Handle empty input.").unwrap();
+    task.status = TaskStatus::Todo;
+    store.update_task_checked(&task, "reviewer", false).unwrap();
+
+    note_login(&store, Provider::Claude, None, &Login::SignedOut("signed out".into()));
+    assert!(roster(&mut store, "one").values().all(|m| m.provider == Provider::Codex));
+    // Claude is not used for this project, wherever it is installed.
+    note_login(&store, Provider::Claude, None, &Login::SignedIn("ok".into()));
+    assert!(roster(&mut store, "QA-A1").values().all(|m| m.provider != Provider::Claude && m.provider != Provider::OpenCode));
+    note_installed(&store, Provider::OpenCode, true);
+    assert_eq!(roster(&mut store, "again")["developer"].model, FLASH);
 }
 
 pub const FLASH: &str = "opencode-go/deepseek-v4.1-flash";

@@ -15,6 +15,9 @@ use std::process::Command;
 /// the lead's context.
 pub const MAX_GIT_OUTPUT_BYTES: usize = 60 * 1024;
 
+/// A lead waits for the answer, and nothing it may ask for takes this long.
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Runs `git` with already-validated arguments in `cwd`. Tests inject a fake runner.
 pub fn run<F>(op: &str, args: &Value, cwd: &Path, runner: &F) -> Result<String>
 where
@@ -39,21 +42,21 @@ fn cap_output(text: String) -> String {
 /// The real runner used by the MCP server. `--no-optional-locks` keeps read-only commands
 /// such as `status` from refreshing `.git/index` behind the owner's back.
 pub fn run_git(cwd: &Path, argv: &[String]) -> Result<String> {
-    let out = Command::new("git")
-        .arg("--no-optional-locks")
-        .args(argv)
-        .current_dir(cwd)
-        .output()
-        .map_err(|e| anyhow!("git not found: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut git = Command::new("git");
+    git.arg("--no-optional-locks").args(argv).current_dir(cwd);
+    let out = crate::launch::finished(&mut git, LIMIT).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => anyhow!("git {}: {e}", argv.join(" ")),
+        _ => anyhow!("git not found: {e}"),
+    })?;
+    let stdout = out.text().trim().to_string();
+    let stderr = out.error();
     let text = match (stdout.is_empty(), stderr.is_empty()) {
         (true, true) => String::new(),
         (true, false) => stderr,
         (false, true) => stdout,
         (false, false) => format!("{stdout}\n{stderr}"),
     };
-    if !out.status.success() {
+    if !out.ok() {
         bail!("git {} failed: {text}", argv.join(" "));
     }
     Ok(text)
@@ -128,7 +131,7 @@ mod tests {
     #[test]
     fn read_only_git_operations_run_with_the_exact_argv() {
         let (calls, runner) = record();
-        let cwd = Path::new("K:/proj");
+        let cwd = Path::new("R:/proj");
         assert_eq!(run("status", &json!({}), cwd, &runner).unwrap(), "ok");
         run("log", &json!({"n": 5}), cwd, &runner).unwrap();
         run("diff", &json!({"rev": "main..HEAD"}), cwd, &runner).unwrap();
@@ -150,7 +153,7 @@ mod tests {
     fn long_git_output_is_capped() {
         let huge = "x".repeat(MAX_GIT_OUTPUT_BYTES + 5000);
         let runner = move |_: &Path, _: &[String]| -> Result<String> { Ok(huge.clone()) };
-        let out = run("log", &json!({}), Path::new("K:/proj"), &runner).unwrap();
+        let out = run("log", &json!({}), Path::new("R:/proj"), &runner).unwrap();
         assert!(out.len() < MAX_GIT_OUTPUT_BYTES + 100, "output should be capped, was {} bytes", out.len());
         assert!(out.ends_with("… truncated"), "capped output is marked: {out:?}");
     }
@@ -192,7 +195,7 @@ mod tests {
     #[test]
     fn merge_push_and_other_write_operations_are_rejected_before_running_git() {
         let (calls, runner) = record();
-        let cwd = Path::new("K:/proj");
+        let cwd = Path::new("R:/proj");
         for (op, args) in [
             ("merge", json!({"ref": "upload-files"})),
             ("push", json!({"remote": "origin", "branch": "main"})),

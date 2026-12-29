@@ -30,11 +30,25 @@ pub fn open(store: &Store, id: &str) -> Result<String> {
     Ok(format!("Windows tog emot begäran att öppna {label}."))
 }
 
+/// Opens a web page or a new mail that the owner clicked on.
+pub fn open_link(address: &str) -> Result<()> {
+    ensure!(
+        ["https://", "http://", "mailto:"].iter().any(|scheme| address.starts_with(scheme)),
+        "Windows kunde inte öppna målet"
+    );
+    launch(address)
+}
+
+/// The page in Windows where notifications are turned on.
+pub fn open_notification_settings() -> Result<()> {
+    launch("ms-settings:notifications")
+}
+
 #[cfg(windows)]
 fn launch(target: &str) -> Result<()> {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
     let address: Vec<_> = target.encode_utf16().chain([0]).collect();
-    // SAFETY: NUL terminated fixed destination, no user-controlled argument or working directory.
+    // SAFETY: NUL terminated fixed destination or checked web or mail address, no arguments or working directory.
     let result = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),

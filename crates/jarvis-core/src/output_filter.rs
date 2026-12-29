@@ -442,6 +442,18 @@ fn filter_cargo_build(raw: &str) -> (String, bool) {
 
 // ---------- Git status filter ----------
 
+/// The first column is what the next commit contains and the second what it does not. Without
+/// both, "M " and " M" look the same.
+fn status_label(code: &str) -> String {
+    let (staged, changed) = code.split_at(1);
+    match (staged, changed) {
+        ("?" | "!", _) | ("U", _) | (_, "U") | ("A", "A") | ("D", "D") => code.to_owned(),
+        (" ", x) => format!("{x} not staged"),
+        (x, " ") => format!("{x} staged"),
+        (x, y) => format!("{x} staged, {y} not staged"),
+    }
+}
+
 fn filter_git_status(raw: &str) -> (String, bool) {
     let mut branch: Option<String> = None;
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -462,10 +474,10 @@ fn filter_git_status(raw: &str) -> (String, bool) {
         }
         // Short / porcelain format: `XY path` (2 status chars + space).
         if line.len() >= 4 && line.as_bytes()[2] == b' ' {
-            let code = line[..2].trim();
+            let code = &line[..2];
             let path = line[3..].trim();
-            if !code.is_empty() && !path.is_empty() {
-                groups.entry(code.to_string()).or_default().push(path.to_string());
+            if !code.trim().is_empty() && !path.is_empty() {
+                groups.entry(status_label(code)).or_default().push(path.to_string());
                 continue;
             }
         }
@@ -489,7 +501,7 @@ fn filter_git_status(raw: &str) -> (String, bool) {
         out.push("clean".into());
     } else {
         for (code, paths) in groups {
-            let max_show = if code == "??" { 20 } else { 50 };
+            let max_show = if code.starts_with("??") { 20 } else { 50 };
             if paths.len() > max_show {
                 let shown = paths[..max_show].join(", ");
                 out.push(format!("{code} ({}): {shown}, ... (+{} more)", paths.len(), paths.len() - max_show));
@@ -544,7 +556,7 @@ mod tests {
     #[test]
     fn cargo_test_all_pass_shrinks_185_line_output_to_one_line() {
         let mut raw = String::from(
-            "Väntar: R:\\Dev\\filters (PowerShell PID 1234). Aktiva byggen: cargo.exe PID 999\n\
+            "Väntar: R:\\Jarvis-wt\\rtk-filters (PowerShell PID 1234). Aktiva byggen: cargo.exe PID 999\n\
              Compiling jarvis-core v0.2.0 (R:\\Jarvis\\crates\\jarvis-core)\n\
              Finished `test` profile [unoptimized + debuginfo] target(s) in 1.25s\n\
              Running unittests src\\lib.rs (target\\debug\\deps\\jarvis_core-abc.exe)\n\n\
@@ -640,9 +652,15 @@ error: could not compile `jarvis-core` (lib) due to 1 previous error
         }
         let s_out = filter(OutputKind::GitStatus, &status, true);
         assert!(s_out.text.contains("## main...origin/main"));
-        assert!(s_out.text.contains("M (1): crates/jarvis-core/src/lib.rs"));
+        assert!(s_out.text.contains("M not staged (1): crates/jarvis-core/src/lib.rs"));
         assert!(s_out.text.contains("(+10 more)"));
         assert!(s_out.stats.filtered_bytes < s_out.stats.raw_bytes);
+
+        // A list this short is returned as git wrote it, so the filter is called directly.
+        let (staged, _) = filter_git_status("M  a.rs\n M b.rs\nMM c.rs\nA  d.rs\nUU e.rs\n");
+        for line in ["M staged (1): a.rs", "M not staged (1): b.rs", "M staged, M not staged (1): c.rs", "A staged (1): d.rs", "UU (1): e.rs"] {
+            assert!(staged.lines().any(|l| l == line), "missing {line}: {staged}");
+        }
 
         let log = "\
 commit 1234567890abcdef1234567890abcdef12345678

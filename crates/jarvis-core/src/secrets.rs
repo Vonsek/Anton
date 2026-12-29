@@ -88,7 +88,7 @@ pub fn validate_env_name(name: &str) -> Result<()> {
 
 /// Keys that change which account an agent CLI bills. Not sent to agents unless the user says so.
 pub fn changes_billing(name: &str) -> bool {
-    matches!(name.to_ascii_uppercase().as_str(), "ANTHROPIC_API_KEY" | "OPENAI_API_KEY" | "ANTHROPIC_AUTH_TOKEN" | "CODEX_API_KEY")
+    crate::model::Provider::ALL.into_iter().flat_map(crate::providers::billed_vars).any(|v| v.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
