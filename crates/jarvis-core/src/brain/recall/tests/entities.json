@@ -1,0 +1,29 @@
+{
+  "scope": "Development only. Fresh synthetic owner chat for every row. Each id names one stored exchange. The empty target means no source.",
+  "sources": {
+    "A": ["Vad skickade jag till Mirjam efter vernissagen?", "Ett handskrivet tackkort."],
+    "B": ["Vad skickade jag till Kasper efter vernissagen?", "En inramad skiss."],
+    "C": ["Vad fraktade jag från Säter till Avesta?", "En hopfälld vävstol."],
+    "D": ["Vad fraktade jag från Avesta till Säter?", "Två tomma tunnor."],
+    "E": ["Vad ligger i lådan märkt ”Dis”?", "Ett knippe nötta penslar."],
+    "F": ["Vad ligger i lådan märkt ”Gryning”?", "En burk röd krita."],
+    "G": ["Var lämnade jag skissblocket åt Elisabeth?", "På trappan till växthusateljén. Elisabeth kallas också Bettan."],
+    "H": ["Vad tappade jag i Florens?", "En mässingsknapp från rocken."],
+    "I": ["Vem hjälpte mig med mobiltelefonen?", "Dalia flyttade över mina kontakter."]
+  },
+  "cases": [
+    {"id":"person-missing","history":["A"],"query":"Vad skickade jag till Kasper efter vernissagen?","want":[]},
+    {"id":"person-present","history":["A","B"],"query":"Vad skickade jag till Kasper efter vernissagen?","want":["B"]},
+    {"id":"person-older","history":["B","A"],"query":"Vad skickade jag till Kasper efter vernissagen?","want":["B"]},
+    {"id":"person-both","history":["B","A"],"query":"Vad skickade jag till Mirjam och Kasper efter vernissagen?","want":["A","B"]},
+    {"id":"person-translated","history":["A"],"query":"What did I send Mirjam after the art opening?","want":["A"]},
+    {"id":"direction-missing","history":["C"],"query":"Vad fraktade jag från Avesta till Säter?","want":[]},
+    {"id":"direction-present","history":["D","C"],"query":"Vad fraktade jag från Avesta till Säter?","want":["D"]},
+    {"id":"direction-rephrased","history":["C"],"query":"Vad körde jag till Avesta från Säter?","want":["C"]},
+    {"id":"label-missing","history":["E"],"query":"Vad ligger i lådan märkt ”Gryning”?","want":[]},
+    {"id":"label-present","history":["F","E"],"query":"Vad ligger i lådan märkt ”Gryning”?","want":["F"]},
+    {"id":"alias-explicit","history":["G"],"query":"Var lämnade jag skissblocket åt Bettan?","want":["G"]},
+    {"id":"foreign-spelling","history":["H"],"query":"Vad tappade jag i Firenze?","want":["H"]},
+    {"id":"generic-synonym","history":["I"],"query":"Vem hjälpte mig med mobilen?","want":["I"]}
+  ]
+}

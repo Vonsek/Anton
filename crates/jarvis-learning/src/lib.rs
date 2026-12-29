@@ -1,6 +1,6 @@
 //! Learning event collection for Jarvis (step 8b).
 //!
-//! Collects numeric outcomes into a separate SQLite database in the selected storage folder (or a fallback folder
+//! Collects numeric outcomes into a separate SQLite database on H: (or a fallback folder
 //! when H: is missing). This crate only records events; it does not learn or act on them.
 
 use anyhow::{Context, Result};
@@ -124,7 +124,7 @@ pub fn now_ms() -> i64 {
 }
 
 /// Resolves the learning database path. `shared_root` is the configured Jarvis storage root
-/// (for example `H:\Jarvis` from a storage-root override), and is only passed for the
+/// (for example `R:\Storage` from the storage-root setting), and is only passed for the
 /// installed production data dir; every other data dir stays inside itself.
 /// Returns `(path, used_fallback)` where `used_fallback` is true only when the shared
 /// storage root was configured but missing/unusable.
@@ -185,6 +185,14 @@ CREATE TABLE IF NOT EXISTS learn_events (
 CREATE INDEX IF NOT EXISTS learn_events_ts ON learn_events(ts);
 CREATE INDEX IF NOT EXISTS learn_events_kind_ts ON learn_events(kind, ts);
 CREATE INDEX IF NOT EXISTS learn_events_task ON learn_events(task_id);
+CREATE TABLE IF NOT EXISTS learn_task_receipts (
+    event_id INTEGER PRIMARY KEY,
+    source_id BLOB NOT NULL UNIQUE
+);
+CREATE TRIGGER IF NOT EXISTS purge_task_receipt AFTER DELETE ON learn_events
+WHEN OLD.kind='task' BEGIN
+    DELETE FROM learn_task_receipts WHERE event_id=OLD.id;
+END;
 "#;
 
 /// Columns that must exist; used by tests to prove the privacy shape (numbers/ids/enums only).
@@ -248,6 +256,39 @@ impl LearnStore {
     }
 
     fn record_with_clock(&mut self, event: &LearnEvent, clock: impl FnOnce() -> i64) -> Result<i64> {
+        let id = self.insert_event(event)?;
+        self.prune_after_insert(clock());
+        Ok(id)
+    }
+
+    /// The caller can die after this commit but before acknowledging its
+    /// board row. A replay must not add another verdict or increment retries.
+    pub fn record_task_once(&mut self, source_id: &[u8], mut event: LearnEvent) -> Result<()> {
+        anyhow::ensure!(source_id.len() == 16 && event.kind == KIND_TASK, "Invalid task receipt");
+        let task = event.task_id.as_deref().context("Missing task ID")?;
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn, rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let seen: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM learn_task_receipts WHERE source_id=?1)",
+            [source_id], |r| r.get(0),
+        )?;
+        if seen {
+            return Ok(());
+        }
+        let rejected = event.reviewer_verdict.as_deref() == Some("changes_requested");
+        event.retries = Some(self.task_rejections(task)? + i64::from(rejected));
+        let id = self.insert_event(&event)?;
+        tx.execute(
+            "INSERT INTO learn_task_receipts(event_id,source_id) VALUES(?1,?2)",
+            params![id, source_id],
+        )?;
+        tx.commit()?;
+        self.prune_after_insert(now_ms());
+        Ok(())
+    }
+
+    fn insert_event(&self, event: &LearnEvent) -> Result<i64> {
         self.conn.execute(
             "INSERT INTO learn_events (
                 ts, kind, team_id, member_id, role, task_id, task_number, provider, model,
@@ -306,11 +347,13 @@ impl LearnStore {
                 event.gpu_temp_c,
             ],
         )?;
-        let id = self.conn.last_insert_rowid();
-        if let Err(error) = self.prune_at(clock()) {
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn prune_after_insert(&mut self, now: i64) {
+        if let Err(error) = self.prune_at(now) {
             eprintln!("Learning event recorded, retention failed: {error}");
         }
-        Ok(id)
     }
 
     /// Counts previous rejected-review events for a task (used for its retry counter).
@@ -452,6 +495,40 @@ mod tests {
         for forbidden in ["prompt", "output", "text", "message", "path", "title", "description", "comment", "content", "error", "raw"] {
             assert!(!cols.iter().any(|c| c == forbidden), "forbidden free-text column: {forbidden}");
         }
+    }
+
+    #[test]
+    fn task_receipt_is_atomic_idempotent_and_expires_with_the_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = LearnStore::open(&dir.path().join("learn.db")).unwrap();
+        let event = LearnEvent {
+            ts: now_ms(),
+            kind: KIND_TASK.into(),
+            task_id: Some("card".into()),
+            reviewer_verdict: Some("changes_requested".into()),
+            ..Default::default()
+        };
+        store.conn.execute_batch(
+            "CREATE TRIGGER deny_receipt BEFORE INSERT ON learn_task_receipts
+             BEGIN SELECT RAISE(ABORT,'receipt unavailable'); END;"
+        ).unwrap();
+        assert!(store.record_task_once(&[1; 16], event.clone()).is_err());
+        assert_eq!(store.count().unwrap(), 0, "orphan event after failed receipt");
+        store.conn.execute_batch("DROP TRIGGER deny_receipt").unwrap();
+        for key in [1, 1, 2, 1] {
+            store.record_task_once(&[key; 16], event.clone()).unwrap();
+        }
+        assert_eq!(store.count().unwrap(), 2);
+        assert_eq!(store.task_rejections("card").unwrap(), 2);
+        let retries: i64 = store.conn.query_row(
+            "SELECT retries FROM learn_events ORDER BY id DESC LIMIT 1", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(retries, 2);
+        assert_eq!(store.prune_at(event.ts + RETENTION_MS + 1).unwrap(), 2);
+        let receipts: i64 = store.conn.query_row(
+            "SELECT COUNT(*) FROM learn_task_receipts", [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(receipts, 0);
     }
 
     #[test]
