@@ -10,6 +10,7 @@
 
 use egui::emath::TSTransform;
 use egui::{Context, Id, Ui};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const FAST: f32 = 0.10;
@@ -23,36 +24,21 @@ static REDUCED: AtomicBool = AtomicBool::new(false);
 
 /// Reads the Windows animation setting once at startup.
 pub fn init() {
-    REDUCED.store(!system_animations_enabled(), Ordering::Relaxed);
+    REDUCED.store(!crate::fonts::system_animations_enabled(), Ordering::Relaxed);
 }
 
-static FORCED: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    // Belongs to the thread that draws the window, so two windows never change each other.
+    static FORCED: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The owner's own "less motion" setting, on top of Windows' setting.
 pub fn set_forced(on: bool) {
-    FORCED.store(on, Ordering::Relaxed);
+    FORCED.set(on);
 }
 
 pub fn reduced() -> bool {
-    REDUCED.load(Ordering::Relaxed) || FORCED.load(Ordering::Relaxed)
-}
-
-#[cfg(windows)]
-fn system_animations_enabled() -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut core::ffi::c_void, win_ini: u32) -> i32;
-    }
-    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
-    let mut on: i32 = 1;
-    // SAFETY: the call writes one BOOL into `on`, which lives for the whole call.
-    let ok = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, (&mut on as *mut i32).cast(), 0) };
-    ok == 0 || on != 0
-}
-
-#[cfg(not(windows))]
-fn system_animations_enabled() -> bool {
-    true
+    REDUCED.load(Ordering::Relaxed) || FORCED.get()
 }
 
 /// Accelerating curve, for things leaving only (they get out of the way fast at the end).
@@ -80,22 +66,38 @@ pub fn ease_out_back(t: f32) -> f32 {
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
 }
 
+#[derive(Clone, Default)]
+struct Entrances {
+    pass: u64,
+    visible: std::collections::HashMap<Id, (f64, u64)>,
+}
+
+impl Entrances {
+    fn start(&mut self, id: Id, now: f64, pass: u64) -> f64 {
+        // A notification or milestone that left the view has no active
+        // animation. Sweep once per pass so IDs can follow changing messages.
+        if self.pass != pass {
+            self.visible.retain(|_, (_, last)| pass.saturating_sub(*last) <= 1);
+            self.pass = pass;
+        }
+        let entry = self.visible.entry(id).or_insert((now, pass));
+        entry.1 = pass;
+        entry.0
+    }
+}
+
 /// 0 → 1 over `dur` seconds, starting the first frame `id` is drawn plus `delay`.
 pub fn appear_with(ctx: &Context, id: Id, delay: f32, dur: f32) -> f32 {
     let now = ctx.input(|i| i.time);
     let pass = ctx.cumulative_pass_nr();
-    // (start time, last pass drawn). Something that was off screen for a frame starts over,
-    // so a reopened dialog or page animates in again.
     let start = ctx.data_mut(|d| {
-        let slot = d.get_temp_mut_or_insert_with(id.with("appear"), || (now, pass));
-        if pass > slot.1 + 1 {
-            slot.0 = now;
-        }
-        slot.1 = pass;
-        slot.0
+        d.get_temp_mut_or_default::<Entrances>(Id::unique("entrances")).start(id, now, pass)
     });
-    // The app schedules the next animation frame for all visible views.
-    (((now - start) as f32 - delay) / dur).clamp(0.0, 1.0)
+    let t = (((now - start) as f32 - delay) / dur).clamp(0.0, 1.0);
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    t
 }
 
 /// Eased entrance progress for list item number `index`.
@@ -105,6 +107,48 @@ pub fn appear(ctx: &Context, id: Id, index: usize) -> f32 {
         return appear_with(ctx, id, 0.0, FAST);
     }
     ease_out(appear_with(ctx, id, index.min(MAX_STAGGER) as f32 * STAGGER, ENTER))
+}
+
+#[derive(Clone, Copy)]
+struct Place {
+    rank: usize,
+    drawn: f32,
+    from: f32,
+    started: f64,
+    pass: u64,
+}
+
+#[derive(Clone, Default)]
+struct Places {
+    pass: u64,
+    rows: std::collections::HashMap<Id, Place>,
+}
+
+/// How far from its place `y` to draw list row `id`, so that a row that changes rank
+/// moves there instead of jumping. `y` is measured from the top of the list.
+pub fn settle(ctx: &Context, id: Id, rank: usize, y: f32) -> f32 {
+    let still = reduced();
+    let now = ctx.input(|i| i.time);
+    let pass = ctx.cumulative_pass_nr();
+    let offset = ctx.data_mut(|d| {
+        let places = d.get_temp_mut_or_default::<Places>(Id::unique("places"));
+        if places.pass != pass {
+            places.rows.retain(|_, row| pass.saturating_sub(row.pass) <= 1);
+            places.pass = pass;
+        }
+        let row = places.rows.entry(id).or_insert(Place { rank, drawn: y, from: 0.0, started: now, pass });
+        if row.rank != rank {
+            (row.rank, row.from, row.started) = (rank, row.drawn - y, now);
+        }
+        let left = 1.0 - ease_in_out((now - row.started) as f32 / BASE);
+        let offset = if still { 0.0 } else { row.from * left };
+        (row.drawn, row.pass) = (y + offset, pass);
+        offset
+    });
+    if offset != 0.0 {
+        ctx.request_repaint();
+    }
+    offset
 }
 
 /// 0 → 1 while hovered, at FAST tempo.
@@ -177,6 +221,78 @@ pub fn think_lift(t: f32, i: usize, still: bool) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_home_notifications_release_departed_animation_keys() {
+        use egui_kittest::Harness;
+        #[derive(Default)]
+        struct View {
+            update: usize,
+            hidden: bool,
+            progress: f32,
+        }
+        let mut h = Harness::builder().build_ui_state(|ui, state: &mut View| {
+            if !state.hidden {
+                state.progress = appear_with(ui.ctx(), Id::unique("unchanged"), 0., 0.1);
+            }
+            for team in 0..4 {
+                let key = format!("reply:{team}:lead:{}", state.update);
+                enter(ui, Id::unique(("todo", key)), team, 6., |ui| {
+                    ui.label("Needs a reply");
+                });
+            }
+        }, View::default());
+        h.run_steps(45);
+        assert_eq!(h.state().progress, 1.);
+        let initial = h.ctx.data(|d| d.len());
+        for update in 1..=512 {
+            h.state_mut().update = update;
+            h.step();
+            assert_eq!(h.state().progress, 1., "a stable row started over");
+        }
+        let retained = h.ctx.data(|d| d.len());
+        eprintln!("512 updates across four teams, UI entries {initial} to {retained}");
+        assert!(retained <= initial + 8, "one-shot notifications left permanent keys");
+        let rows = h.ctx.data(|d| d.get_temp::<Entrances>(Id::unique("entrances"))).unwrap();
+        assert!(rows.visible.len() <= 9, "expired rows moved to another unbounded cache");
+        h.state_mut().hidden = true;
+        h.run_steps(2);
+        h.state_mut().hidden = false;
+        h.step();
+        assert_eq!(h.state().progress, 0., "reopened notification did not animate");
+    }
+
+    #[test]
+    fn a_row_that_changes_place_moves_there_and_then_rests() {
+        use egui_kittest::Harness;
+        #[derive(Default)]
+        struct View { swapped: bool, y: [f32; 2] }
+        let mut h = Harness::builder().build_ui_state(|ui, view: &mut View| {
+            for row in 0..2 {
+                let rank = if view.swapped { 1 - row } else { row };
+                let y = rank as f32 * 34.0;
+                view.y[row] = y + settle(ui.ctx(), Id::unique(("row", row)), rank, y);
+            }
+        }, View::default());
+        let step = |h: &mut Harness<'_, View>, time: f64| {
+            h.input_mut().time = Some(time);
+            h.step();
+            h.state().y
+        };
+        assert_eq!(step(&mut h, 1.0), [0.0, 34.0], "the first draw must not move");
+        h.state_mut().swapped = true;
+        assert_eq!(step(&mut h, 2.0), [0.0, 34.0], "the new order must start where the rows were");
+        let half = step(&mut h, 2.1);
+        assert!((half[0] - 17.0).abs() < 0.5 && (half[1] - 17.0).abs() < 0.5, "{half:?}");
+        assert_eq!(step(&mut h, 2.25), [34.0, 0.0]);
+        // Changing back halfway continues from what is on screen.
+        h.state_mut().swapped = false;
+        step(&mut h, 3.0);
+        let half = step(&mut h, 3.1);
+        h.state_mut().swapped = true;
+        let next = step(&mut h, 3.1);
+        assert!((next[0] - half[0]).abs() < 0.01 && (next[1] - half[1]).abs() < 0.01, "{next:?} {half:?}");
+    }
 
     #[test]
     fn click_survives_page_transition_ending_on_release() {

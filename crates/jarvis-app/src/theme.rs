@@ -1,7 +1,7 @@
 //! Glöd. Midnight surfaces, peach actions and matching daylight contrast.
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Margin, RichText, Stroke, Visuals};
-use jarvis_core::model::{Provider, RunStatus, TaskStatus};
+use jarvis_core::model::{RunStatus, TaskStatus};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 
@@ -181,11 +181,6 @@ pub fn task_color(s: TaskStatus) -> Color32 {
     }
 }
 
-/// Providers get no colour of their own: colour is reserved for state. One quiet ink.
-pub fn provider_color(_p: Provider) -> Color32 {
-    pal().ink3
-}
-
 /// A stable, quiet tint per agent name: the "name plate" that tells agents apart in a list.
 /// Muted inks that read as text on the page in both modes.
 pub fn name_color(name: &str) -> Color32 {
@@ -277,7 +272,7 @@ pub fn panel_frame() -> egui::Frame {
 
 /// Primary action button: the one filled button on a screen.
 pub fn primary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(pal().on_accent).font(medium(14.0)))
+    egui::Button::new(RichText::new(crate::language::tr_label(text)).color(pal().on_accent).font(medium(14.0)))
         .fill(pal().accent)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(R_SM))
@@ -290,7 +285,7 @@ pub fn primary_when(ui: &mut egui::Ui, enabled: bool, text: &str, missing: &str)
     if enabled {
         ui.add(primary(text))
     } else {
-        let b = egui::Button::new(RichText::new(text.to_string()).color(pal().ink3))
+        let b = egui::Button::new(RichText::new(crate::language::tr_label(text)).color(pal().ink3))
             .fill(pal().sunken)
             .stroke(Stroke::new(1.0, pal().rule))
             .corner_radius(CornerRadius::same(R_SM))
@@ -301,7 +296,7 @@ pub fn primary_when(ui: &mut egui::Ui, enabled: bool, text: &str, missing: &str)
 
 /// Destructive action: red ink on the page, not a filled alarm.
 pub fn danger(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(pal().red).font(medium(14.0)))
+    egui::Button::new(RichText::new(crate::language::tr_label(text)).color(pal().red).font(medium(14.0)))
         .fill(pal().raised)
         .stroke(Stroke::new(1.0, alpha(pal().red, 0.55)))
         .corner_radius(CornerRadius::same(R_SM))
@@ -309,7 +304,7 @@ pub fn danger(text: &str) -> egui::Button<'static> {
 }
 
 pub fn secondary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(pal().ink))
+    egui::Button::new(RichText::new(crate::language::tr_label(text)).color(pal().ink))
         .fill(pal().raised)
         .stroke(Stroke::new(1.0, pal().border))
         .corner_radius(CornerRadius::same(R_SM))
@@ -317,7 +312,75 @@ pub fn secondary(text: &str) -> egui::Button<'static> {
 }
 
 pub fn ghost(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(pal().ink2)).frame(false)
+    egui::Button::new(RichText::new(crate::language::tr_label(text)).color(pal().ink2)).frame(false)
+}
+
+/// A small action that is not the main thing on the page: no frame until the pointer is over it.
+#[allow(dead_code)]
+pub fn quiet(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(crate::language::tr_label(text)).color(pal().ink2))
+        .frame_when_inactive(false)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(R_SM))
+        .min_size(egui::vec2(0.0, 30.0))
+}
+
+/// One of several choices next to each other (tabs, segments, filters): the chosen one has a soft
+/// neutral fill and heavier text, in every view.
+#[allow(dead_code)]
+pub fn choice(ui: &mut egui::Ui, selected: bool, text: &str, role: egui::Role) -> egui::Response {
+    let label = crate::language::tr_label(text);
+    let ink = RichText::new(label.clone()).font(if selected { medium(14.0) } else { FontId::proportional(14.0) });
+    let button = egui::Button::new(ink.color(if selected { pal().ink } else { pal().ink2 }))
+        .frame_when_inactive(selected)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(R_SM))
+        .min_size(egui::vec2(0.0, 32.0));
+    let resp = ui.add(if selected { button.fill(chosen()) } else { button });
+    resp.widget_info(|| egui::WidgetInfo::selected(role, ui.is_enabled(), selected, &label));
+    resp
+}
+
+/// The fill of a chosen row, tab or segment.
+#[allow(dead_code)]
+pub fn chosen() -> Color32 {
+    mix(pal().page, pal().ink, if is_dark() { 0.12 } else { 0.07 })
+}
+
+/// A heading that folds its contents, with the same arrow as the rows in the settings.
+pub fn fold(heading: impl egui::IntoAtoms<'static>) -> egui::CollapsingHeader<'static> {
+    egui::CollapsingHeader::new(heading).icon(|ui, open, resp| {
+        let glyph = if open > 0.5 { "\u{E136}" } else { "\u{E13A}" };
+        ui.painter().text(resp.rect.center(), egui::Align2::CENTER_CENTER, glyph, FontId::proportional(14.0), pal().ink2);
+    })
+}
+
+/// Where the widget with keyboard focus is. `read_response` would take the focus from a field that
+/// got it in this frame by a click somewhere else, such as Paste in its menu.
+pub fn focus_rect(ctx: &egui::Context) -> Option<egui::Rect> {
+    let id = ctx.memory(|m| m.focused())?;
+    ctx.viewport(|v| v.this_pass.widgets.get(id).or_else(|| v.prev_pass.widgets.get(id)).map(|w| w.rect))
+}
+
+/// Actions that belong to a row or a message: always in place for the keyboard and for screen
+/// readers, drawn only while `shown` (the pointer is over the row), one of them has focus, or
+/// the screen is a touch screen.
+#[allow(dead_code)]
+pub fn reveal<R>(ui: &mut egui::Ui, id: egui::Id, shown: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let ctx = ui.ctx().clone();
+    let held = id.with("held");
+    let focused = ctx.data(|d| d.get_temp::<bool>(held)).unwrap_or(false);
+    let t = crate::motion::hover(&ctx, id, shown || focused || ctx.input(|i| i.has_touch_screen()));
+    let drawn = ui.scope(|ui| {
+        ui.multiply_opacity(t);
+        add(ui)
+    });
+    let now = focus_rect(&ctx).is_some_and(|r| drawn.response.rect.contains(r.center()));
+    if now != focused {
+        ctx.data_mut(|d| d.insert_temp(held, now));
+        ctx.request_repaint();
+    }
+    drawn.inner
 }
 
 /// Makes a hand-painted clickable area usable without a mouse and by screen readers:
@@ -393,48 +456,14 @@ fn visuals(c: &Pal, dark: bool) -> Visuals {
     v
 }
 
+/// How far one notch on the mouse wheel scrolls, in points.
+const WHEEL_NOTCH: f32 = 100.0;
+
 pub fn install(ctx: &egui::Context) {
-    // Manrope throughout, Instrument Serif Italic for names and Cascadia for logs.
-    let mut fonts = egui::FontDefinitions::default();
-    let add = |fonts: &mut egui::FontDefinitions, key: &str, bytes: &'static [u8]| {
-        let data = egui::FontData::from_static(bytes).tweak(egui::epaint::text::FontTweak { hinting: Some(false), ..Default::default() });
-        fonts.font_data.insert(key.into(), data.into());
-    };
-    // Static cuts: egui spaces variable-font instances wrongly, so no `wght` tweaks.
-    add(&mut fonts, "text", include_bytes!("../../../assets/fonts/Manrope-400.ttf"));
-    add(&mut fonts, "text-medium", include_bytes!("../../../assets/fonts/Manrope-500.ttf"));
-    add(&mut fonts, "text-bold", include_bytes!("../../../assets/fonts/Manrope-650.ttf"));
-    add(&mut fonts, "mono", include_bytes!("../../../assets/fonts/CascadiaMono.ttf"));
-    let defaults = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    let with = |first: &str| std::iter::once(first.to_string()).chain(defaults.iter().cloned()).collect::<Vec<_>>();
-    fonts.families.insert(FontFamily::Proportional, with("text"));
-    fonts.families.insert(FontFamily::Name("medium".into()), with("text-medium"));
-    fonts.families.insert(FontFamily::Name("semibold".into()), with("text-bold"));
-    let mono_defaults = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
-    fonts.families.insert(FontFamily::Monospace, std::iter::once("mono".to_string()).chain(mono_defaults).collect());
-    let load = |p: &str| std::fs::read(p).ok();
-    let windows_fonts = std::env::var("WINDIR").map(|w| format!("{w}\\Fonts")).unwrap_or_else(|_| "C:\\Windows\\Fonts".into());
-    // Fallbacks so every symbol in user and agent text has a glyph.
-    for (key, file) in [("segoe-symbol", "seguisym.ttf"), ("segoe-emoji", "seguiemj.ttf")] {
-        if let Some(data) = load(&format!("{windows_fonts}\\{file}")) {
-            fonts.font_data.insert(key.into(), egui::FontData::from_owned(data).into());
-            for fam in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("semibold".into()), FontFamily::Name("medium".into())] {
-                fonts.families.entry(fam).or_default().push(key.into());
-            }
-        }
-    }
-    // Phosphor icons (MIT): one line weight for every icon. They sit in Unicode's private
-    // area, so in the source an icon is written as an escape such as "\u{E4A6}" (trash).
-    // Names: https://phosphoricons.com, codepoints in egui-phosphor's codepoints.rs.
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    for fam in [FontFamily::Name("medium".into()), FontFamily::Name("semibold".into()), FontFamily::Monospace] {
-        let list = fonts.families.entry(fam).or_default();
-        let at = list.len().min(1);
-        list.insert(at, "phosphor".into());
-    }
-    add(&mut fonts, "display", include_bytes!("../../../assets/fonts/instrumentserif.ttf"));
-    fonts.families.insert(FontFamily::Name("display".into()), with("display"));
-    ctx.set_fonts(fonts);
+    // One notch on the wheel moves as far as in a browser. The default is less than half of that.
+    ctx.options_mut(|o| o.input_options.line_scroll_speed = WHEEL_NOTCH);
+    crate::fonts::install(ctx);
+    ctx.add_plugin(crate::rtl::ReadingOrder::default());
 
     ctx.set_visuals_of(egui::Theme::Light, visuals(&LIGHT, false));
     ctx.set_visuals_of(egui::Theme::Dark, visuals(&DARK, true));
@@ -444,6 +473,8 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.interact_size.y = 32.0;
         s.spacing.scroll.bar_width = 6.0;
         s.spacing.scroll.floating = true;
+        s.spacing.scroll.active_handle_opacity = 0.3;
+        s.spacing.scroll.interact_handle_opacity = 0.7;
         s.animation_time = crate::motion::FAST; // egui's own widgets (checkbox, collapsing) on the same tempo
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(14.0));
         s.text_styles.insert(egui::TextStyle::Button, FontId::new(14.0, FontFamily::Name("medium".into())));
@@ -470,21 +501,56 @@ pub fn keep_sharp(ctx: &egui::Context) {
     }
 }
 
-/// Human time like "nyss", "3 min", "14:05".
+/// Human time like "nyss", "3 min", "14:05", "Igår 14:05", "21/12 14:05".
 pub fn ago(ms: i64) -> String {
+    ago_in(crate::language::current(), ms)
+}
+
+pub fn ago_in(words: crate::language::Words, ms: i64) -> String {
     let now = chrono::Utc::now().timestamp_millis();
     let d = (now - ms).max(0) / 1000;
     if d < 10 {
-        "nyss".into()
+        if words == crate::language::Words::new("sv") { "nyss".into() } else { words.text("Just now").into() }
     } else if d < 60 {
         format!("{d} s")
     } else if d < 3600 {
         format!("{} min", d / 60)
     } else {
-        chrono::DateTime::from_timestamp_millis(ms)
-            .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
-            .unwrap_or_default()
+        moment(words, ms, chrono::Local::now().date_naive())
     }
+}
+
+/// A time of day, with its day when that is not `today`.
+fn moment(words: crate::language::Words, ms: i64, today: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    let Some(t) = chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&chrono::Local)) else {
+        return String::new();
+    };
+    let (day, time) = (t.date_naive(), t.format("%H:%M"));
+    if day == today {
+        time.to_string()
+    } else if Some(day) == today.pred_opt() {
+        format!("{} {time}", words.text("Yesterday"))
+    } else if day.year() != today.year() || words != crate::language::Words::new("sv") {
+        // "3/4" is April to some and March to others.
+        format!("{} {time}", day.format("%Y-%m-%d"))
+    } else {
+        format!("{}/{} {time}", day.day(), day.month())
+    }
+}
+
+#[test]
+fn an_older_time_says_which_day_it_was() {
+    use chrono::TimeZone;
+    let at = |y, m, d, h| chrono::Local.with_ymd_and_hms(y, m, d, h, 5, 0).unwrap();
+    let today = at(2026, 12, 22, 9).date_naive();
+    let label = |language, t: chrono::DateTime<chrono::Local>| moment(crate::language::Words::new(language), t.timestamp_millis(), today);
+    assert_eq!(label("sv", at(2026, 12, 22, 7)), "07:05");
+    assert_eq!(label("sv", at(2026, 12, 21, 14)), "Igår 14:05");
+    assert_eq!(label("sv", at(2026, 12, 3, 14)), "3/12 14:05");
+    assert_eq!(label("sv", at(2025, 12, 21, 14)), "2025-12-21 14:05");
+    assert_eq!(label("en", at(2026, 12, 21, 14)), "Yesterday 14:05");
+    assert_eq!(label("en", at(2026, 12, 3, 14)), "2026-12-03 14:05");
 }
 
 pub fn clock(ms: i64) -> String {
@@ -493,35 +559,35 @@ pub fn clock(ms: i64) -> String {
         .unwrap_or_default()
 }
 
-/// The day rail above a conversation: "Idag · tisdag 16 december" and the week number.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DAY_LABELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The day rail above a conversation: "I dag · tisdag 16 december" and the week number.
 pub fn day_rail(ms: i64) -> (String, String) {
+    #[cfg(test)]
+    DAY_LABELS.set(DAY_LABELS.get() + 1);
     use chrono::Datelike;
     let Some(t) = chrono::DateTime::from_timestamp_millis(ms).map(|t| t.with_timezone(&chrono::Local)) else {
         return (String::new(), String::new());
     };
     let today = chrono::Local::now().date_naive();
     let d = t.date_naive();
-    const DAYS: [&str; 7] = ["måndag", "tisdag", "onsdag", "torsdag", "fredag", "lördag", "söndag"];
-    const MONTHS: [&str; 12] = ["januari", "februari", "mars", "april", "maj", "juni", "juli", "augusti", "september", "oktober", "november", "december"];
-    let name = format!("{} {} {}", DAYS[d.weekday().num_days_from_monday() as usize], d.day(), MONTHS[d.month0() as usize]);
+    let words = crate::language::current();
+    let swedish = words == crate::language::Words::new("sv");
+    let mut name = words.date(d);
+    if d.year() != today.year() {
+        name = format!("{name} · {}", d.year());
+    }
     let label = if d == today {
-        format!("Idag · {name}")
+        format!("{} · {name}", crate::language::tr("I dag"))
     } else if Some(d) == today.pred_opt() {
-        format!("Igår · {name}")
+        format!("{} · {name}", crate::language::tr("Igår"))
     } else {
         name
     };
-    (label, format!("v. {}", d.iso_week().week()))
-}
-
-pub fn tokens(n: i64) -> String {
-    if n >= 1_000_000 {
-        format!("{:.1} M", n as f64 / 1e6)
-    } else if n >= 1000 {
-        format!("{:.1} k", n as f64 / 1e3)
-    } else {
-        n.to_string()
-    }
+    (label, format!("{}{}", if swedish { "v. " } else { "W" }, d.iso_week().week()))
 }
 
 /// The type scale, in points. Even sizes only, so text lands on whole pixels at
@@ -532,7 +598,7 @@ pub fn tokens(n: i64) -> String {
 pub const TYPE_SCALE: [f32; 8] = [12.0, 14.0, 16.0, 20.0, 24.0, 28.0, 32.0, 40.0];
 
 #[cfg(test)]
-mod type_tests {
+pub(crate) mod type_tests {
     use super::*;
 
     #[test]
@@ -548,8 +614,11 @@ mod type_tests {
     #[test]
     fn all_font_sizes_are_on_the_scale() {
         let sources = [
+            ("answer.rs", include_str!("answer.rs")),
             ("app.rs", include_str!("app.rs")),
             ("board.rs", include_str!("board.rs")),
+            ("cards.rs", include_str!("cards.rs")),
+            ("changes.rs", include_str!("changes.rs")),
             ("chat.rs", include_str!("chat.rs")),
             ("conv.rs", include_str!("conv.rs")),
             ("dialogs.rs", include_str!("dialogs.rs")),
@@ -593,7 +662,7 @@ mod type_tests {
         0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
     }
 
-    fn contrast(a: Color32, b: Color32) -> f64 {
+    pub(crate) fn contrast(a: Color32, b: Color32) -> f64 {
         let (x, y) = (lum(a), lum(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
     }
@@ -623,6 +692,46 @@ mod type_tests {
             need("gray dot on page", c.gray, c.page, 2.0);
             need("red on wash", c.red, mix(c.page, c.red, 0.16), 4.5);
             assert!(bad.is_empty(), "{bad:?}");
+        }
+    }
+
+    /// What the owner reads before he says yes, with the colours, washes and buttons as they are drawn.
+    #[test]
+    fn warnings_and_approvals_stay_readable() {
+        assert!(TYPE_SCALE.iter().all(|size| *size >= 12.0), "text too small to read");
+        fn painted(shape: &egui::Shape, fills: &mut Vec<Color32>, texts: &mut Vec<(Color32, f32)>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| painted(s, fills, texts)),
+                egui::Shape::Rect(r) if r.fill.a() > 0 => fills.push(r.fill),
+                egui::Shape::Text(t) => texts.extend(t.galley.job.sections.iter().map(|s| {
+                    (t.override_text_color.unwrap_or(if s.format.color == Color32::PLACEHOLDER { t.fallback_color } else { s.format.color }), s.format.font_id.size)
+                })),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        install(&ctx);
+        for choice in [ThemeChoice::Light, ThemeChoice::Dark] {
+            choice.apply(&ctx);
+            sync(&ctx);
+            let c = pal();
+            let inks = [c.ink, c.ink2, c.ochre, c.red, status_color(RunStatus::NeedsApproval), status_color(RunStatus::Error), task_color(TaskStatus::Review)];
+            for (i, ink) in inks.into_iter().enumerate() {
+                for (n, under) in [c.page, c.raised, c.sunken, wash(c.ochre), wash(c.red)].into_iter().enumerate() {
+                    assert!(contrast(ink, under) >= 4.5, "{choice:?}: ink {i} on {n} is {:.2}:1", contrast(ink, under));
+                }
+            }
+            for (name, button) in [("primary", primary as fn(&str) -> egui::Button<'static>), ("danger", danger), ("secondary", secondary)] {
+                let mut output = ctx.run_ui(Default::default(), |ui| { ui.add(button("Tillåt")); });
+                output.textures_delta.clear();
+                let (mut fills, mut texts) = (vec![], vec![]);
+                for s in &output.shapes { painted(&s.shape, &mut fills, &mut texts); }
+                let fill = *fills.last().expect("no button was drawn");
+                assert!(!texts.is_empty(), "{name} has no text");
+                for (ink, size) in texts {
+                    assert!(contrast(ink, fill) >= 4.5 && size >= 12.0, "{choice:?}: {name} is {:.2}:1 at {size}", contrast(ink, fill));
+                }
+            }
         }
     }
 
@@ -673,6 +782,38 @@ mod type_tests {
             assert!(contrast(fill, pal().cover) >= 3.0, "badge on cover {:.2}", contrast(fill, pal().cover));
             assert!(contrast(digits, fill) >= 4.5, "digits on badge {:.2}", contrast(digits, fill));
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn desktop_languages_use_installed_windows_script_fonts() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        let system = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
+        let samples = [
+            ("segoeui.ttf", "العربية اردو"),
+            ("Nirmala.ttc", "हिन्दी বাংলা"),
+            ("msyh.ttc", "简体中文"),
+            ("msgothic.ttc", "日本語 ひらがな"),
+            ("malgun.ttf", "한국어"),
+        ];
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            let missing = ui.fonts_mut(|fonts| {
+                let mut missing = Vec::new();
+                for (file, sample) in samples {
+                    if system.join(file).is_file() {
+                        for font in [FontId::proportional(14.), medium(14.), semibold(14.), reading_font(28.)] {
+                            if !fonts.has_glyphs(&font, sample) {
+                                missing.push((file, font.family));
+                            }
+                        }
+                    }
+                }
+                missing
+            });
+            assert!(missing.is_empty(), "installed writing systems missing from the UI: {missing:?}");
+        });
+        output.textures_delta.clear();
     }
 
     #[test]
@@ -738,5 +879,25 @@ mod type_tests {
             assert!(v.slider_trailing_fill, "slider progress should be visibly filled");
             assert_ne!(v.widgets.inactive.bg_fill, p.raised, "slider track must not vanish into raised cards");
         }
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    #[test]
+    fn one_notch_on_the_wheel_scrolls_as_far_as_in_a_browser() {
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(400.0, 300.0)).with_context_setup(super::install)
+            .build_ui_state(|ui, offset: &mut f32| {
+                *offset = egui::ScrollArea::vertical().auto_shrink([false, false])
+                    .show(ui, |ui| ui.allocate_space(egui::vec2(100.0, 5000.0))).state.clamped_offset().y;
+            }, 0.0);
+        h.run_steps(2);
+        h.hover_at(egui::pos2(200.0, 150.0));
+        h.input_mut().events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -1.0), phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE,
+        });
+        h.run_steps(90);
+        assert!((h.state() - 100.0).abs() < 1.5, "one notch moved {} points", h.state());
     }
 }

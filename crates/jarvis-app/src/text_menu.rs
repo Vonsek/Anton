@@ -1,10 +1,11 @@
 //! Right-click menu for every text field: Klipp ut, Kopiera, Klistra in, Markera allt.
 
+use crate::language::tr;
 use egui::text::CCursorRange;
 use egui::widgets::text_edit::TextEditState;
 use egui::{Response, TextBuffer};
 
-/// Call right after adding a `TextEdit` to give it the Swedish right-click menu.
+/// Call right after adding a `TextEdit` to give it the right-click menu.
 /// Returns the response, marked changed when the menu changed the text.
 pub fn attach(response: Response, text: &mut String) -> Response {
     attach_menu(response, text, true)
@@ -43,7 +44,7 @@ fn attach_menu(mut response: Response, text: &mut String, allow_copy: bool) -> R
     response.context_menu(|ui| {
         let has_text = !text.is_empty();
         if allow_copy {
-            if ui.add_enabled(selected.is_some(), egui::Button::new("Klipp ut")).clicked() {
+            if ui.add_enabled(selected.is_some(), egui::Button::new(tr("Klipp ut"))).clicked() {
                 if let Some(range) = selected {
                     ui.ctx().copy_text(range.slice_str(text).to_owned());
                     let cursor = text.delete_selected(&range);
@@ -54,19 +55,19 @@ fn attach_menu(mut response: Response, text: &mut String, allow_copy: bool) -> R
                 }
                 ui.close();
             }
-            if ui.add_enabled(selected.is_some(), egui::Button::new("Kopiera")).clicked() {
+            if ui.add_enabled(selected.is_some(), egui::Button::new(tr("Kopiera"))).clicked() {
                 if let Some(range) = selected {
                     ui.ctx().copy_text(range.slice_str(text).to_owned());
                 }
                 ui.close();
             }
         }
-        if ui.button("Klistra in").clicked() {
+        if ui.button(tr("Klistra in")).clicked() {
             ui.ctx().memory_mut(|m| m.request_focus(id));
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
             ui.close();
         }
-        if ui.add_enabled(has_text, egui::Button::new("Markera allt")).clicked() {
+        if ui.add_enabled(has_text, egui::Button::new(tr("Markera allt"))).clicked() {
             let mut st = TextEditState::load(ui.ctx(), id).unwrap_or_default();
             st.cursor.set_char_range(Some(CCursorRange::select_all_str(text)));
             st.store(ui.ctx(), id);

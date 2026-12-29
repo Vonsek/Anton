@@ -1,8 +1,53 @@
-use std::{collections::VecDeque, time::Instant};
+use std::{collections::VecDeque, time::{Duration, Instant}};
 
 use std::sync::{Arc, Mutex};
 
-type CurrentFrame = Arc<Mutex<Option<(Instant, &'static str)>>>;
+#[derive(Clone, Copy)]
+struct Frame {
+    started: Instant,
+    /// The kind of page, never which one.
+    route: &'static str,
+    phase: &'static str,
+    since: Instant,
+    longest: (Duration, &'static str),
+}
+
+impl Frame {
+    fn enter(&mut self, phase: &'static str) {
+        let now = Instant::now();
+        let spent = now.saturating_duration_since(self.since);
+        if spent > self.longest.0 {
+            self.longest = (spent, self.phase);
+        }
+        (self.phase, self.since) = (phase, now);
+    }
+}
+
+#[derive(Default)]
+struct Watched {
+    current: Option<Frame>,
+    /// A frame of a second or more, with the time it took in the end.
+    ended: Option<(Frame, Duration)>,
+}
+
+type CurrentFrame = Arc<Mutex<Watched>>;
+
+/// Keep one local sample. Never include requests, paths, team or window titles.
+fn save(path: &std::path::Path, frame: &Frame, phase: &str, took: Duration, finished: bool) {
+    let event = serde_json::json!({
+        "phase": phase,
+        "route": frame.route,
+        "elapsed_ms": took.as_millis(),
+        "finished": finished,
+        "timestamp_ms": jarvis_core::model::now_ms(),
+        "build": option_env!("ANTON_BUILD_COMMIT")
+    });
+    let temp = path.with_extension("tmp");
+    if let Err(e) = std::fs::write(&temp, event.to_string())
+        .and_then(|_| std::fs::rename(temp, path)) {
+        eprintln!("Kunde inte spara UI-mätning: {e}");
+    }
+}
 
 #[derive(Default)]
 struct StallWatch {
@@ -23,24 +68,20 @@ impl StallWatch {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 let Some(shared) = observer.upgrade() else { return };
-                let snapshot = *shared.lock().unwrap();
-                let Some((started, phase)) = snapshot else { continue };
-                if started.elapsed().as_secs() == 0 || reported == Some(started) {
+                let (current, ended) = {
+                    let mut watched = shared.lock().unwrap();
+                    (watched.current, watched.ended.take())
+                };
+                if let Some((frame, took)) = ended.filter(|(frame, _)| reported == Some(frame.started)) {
+                    save(&path, &frame, frame.longest.1, took, true);
+                }
+                let Some(frame) = current else { continue };
+                if frame.started.elapsed().as_secs() == 0 || reported == Some(frame.started) {
                     continue;
                 }
-                reported = Some(started);
-                // Keep one local sample. Never include requests, paths, team or window titles.
-                let event = serde_json::json!({
-                    "phase": phase,
-                    "elapsed_ms": started.elapsed().as_millis(),
-                    "timestamp_ms": jarvis_core::model::now_ms(),
-                    "build": option_env!("ANTON_BUILD_COMMIT")
-                });
-                let temp = path.with_extension("tmp");
-                if let Err(e) = std::fs::write(&temp, event.to_string())
-                    .and_then(|_| std::fs::rename(temp, &path)) {
-                    eprintln!("Kunde inte spara UI-mätning: {e}");
-                }
+                reported = Some(frame.started);
+                // The window may never come back, so say what is known now.
+                save(&path, &frame, frame.phase, frame.started.elapsed(), false);
             }
         });
     }
@@ -49,12 +90,18 @@ impl StallWatch {
 #[derive(Default)]
 pub struct Diagnostics {
     stalls: StallWatch,
+    /// The kind of page that is open, for `ui-stall.json`.
+    pub route: &'static str,
     last: Option<Instant>,
     intervals: VecDeque<u64>,
     samples: VecDeque<(Instant, usize)>,
     measured: Option<Instant>,
     pub display: String,
     previous_cpu: Option<(Instant, u64)>,
+    #[cfg(feature = "desktop-probe")]
+    phase_start: Option<(&'static str, Instant)>,
+    #[cfg(feature = "desktop-probe")]
+    pub(crate) phases: Vec<(&'static str, u128)>,
 }
 
 impl Diagnostics {
@@ -62,23 +109,50 @@ impl Diagnostics {
         self.stalls.start(dir);
     }
 
-    pub fn phase(&self, phase: &'static str) {
+    pub fn phase(&mut self, phase: &'static str) {
+        #[cfg(feature = "desktop-probe")]
+        self.measure_until(Some(phase));
         if let Some(current) = &self.stalls.current {
-            if let Some((_, name)) = current.lock().unwrap().as_mut() {
-                *name = phase;
+            if let Some(frame) = current.lock().unwrap().current.as_mut() {
+                frame.enter(phase);
             }
         }
     }
 
-    pub fn finish_frame(&self) {
+    #[cfg(feature = "desktop-probe")]
+    fn measure_until(&mut self, next: Option<&'static str>) {
+        let now = Instant::now();
+        if let Some((name, since)) = self.phase_start.take() {
+            self.phases.push((name, (now - since).as_micros()));
+        }
+        self.phase_start = next.map(|name| (name, now));
+    }
+
+    pub fn finish_frame(&mut self) {
+        #[cfg(feature = "desktop-probe")]
+        self.measure_until(None);
         if let Some(current) = &self.stalls.current {
-            *current.lock().unwrap() = None;
+            let mut watched = current.lock().unwrap();
+            if let Some(mut frame) = watched.current.take() {
+                frame.enter("");
+                let took = frame.started.elapsed();
+                if took.as_secs() > 0 {
+                    watched.ended = Some((frame, took));
+                }
+            }
         }
     }
 
     pub fn frame(&mut self, now: Instant, visible: bool) {
+        #[cfg(feature = "desktop-probe")]
+        {
+            self.phases.clear();
+            self.phase_start = Some(("frame", now));
+        }
         if let Some(current) = &self.stalls.current {
-            *current.lock().unwrap() = visible.then_some((now, "frame"));
+            current.lock().unwrap().current = visible.then_some(Frame {
+                started: now, route: self.route, phase: "frame", since: now, longest: (Duration::ZERO, "frame"),
+            });
         }
         if !visible {
             self.last = None;
@@ -169,7 +243,7 @@ impl Diagnostics {
 }
 
 #[cfg(windows)]
-fn process() -> std::io::Result<(usize, u64)> {
+pub(crate) fn process() -> std::io::Result<(usize, u64)> {
     use windows_sys::Win32::{
         Foundation::FILETIME,
         System::{
@@ -197,7 +271,40 @@ fn process() -> std::io::Result<(usize, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn a_stall_is_recorded_with_its_whole_length_and_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ui-stall.json");
+        let wait = |finished: bool| {
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let row = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+                if let Some(row) = row.filter(|r| r["finished"] == finished) { return row; }
+                assert!(Instant::now() < deadline, "no record with finished={finished}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let mut d = Diagnostics { route: "team", ..Default::default() };
+        d.watch(dir.path());
+        d.frame(Instant::now(), true);
+        d.phase("view");
+        let first = wait(false);
+        assert_eq!(first["phase"], "view");
+        assert_eq!(first["route"], "team");
+        std::thread::sleep(Duration::from_millis(300));
+        d.phase("dialogs");
+        d.finish_frame();
+        // Later frames are short and must not replace it.
+        d.route = "home";
+        d.frame(Instant::now(), true);
+        d.finish_frame();
+        let last = wait(true);
+        assert_eq!(last["phase"], "view", "the phase that took the time");
+        assert_eq!(last["route"], "team");
+        assert!(last["elapsed_ms"].as_u64().unwrap() >= first["elapsed_ms"].as_u64().unwrap() + 300);
+    }
+
     #[test]
     fn diagnostics_measure_intervals_not_paint_cost_and_reset_after_minimize() {
         let start = Instant::now();

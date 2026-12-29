@@ -5,6 +5,31 @@ pub struct Notifications {
     hwnd: Option<isize>,
     #[cfg(windows)]
     worker: Option<Worker>,
+    /// Windows took a notification and showed nothing.
+    missed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    told: bool,
+}
+
+pub const TURNED_OFF: &str = "Notifications are turned off in Windows, so those from Anton are not shown.";
+
+/// The owner has turned off notifications for all programs. Windows still accepts them without an
+/// error, so nothing else tells that they are never seen.
+#[cfg(windows)]
+pub fn turned_off() -> bool {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let text = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (key, name) = (text(r"Software\Microsoft\Windows\CurrentVersion\PushNotifications"), text("ToastEnabled"));
+    let (mut value, mut size) = (1u32, 4u32);
+    // SAFETY: both names end with NUL and the buffer has the four bytes that `size` says.
+    let found = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&raw mut value).cast(), &mut size)
+    } == 0;
+    found && value == 0
+}
+
+#[cfg(not(windows))]
+pub fn turned_off() -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -13,16 +38,46 @@ struct Worker {
     errors: std::sync::mpsc::Receiver<String>,
 }
 
+/// The window as Windows knows it.
+#[cfg(windows)]
+pub fn handle(window: &impl raw_window_handle::HasWindowHandle) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        raw_window_handle::RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// Whether the window still takes messages. A file dialog that is open does that for it, although
+/// nothing is drawn in the meantime.
+#[cfg(windows)]
+pub fn takes_messages(hwnd: isize) -> bool {
+    // SAFETY: Windows checks the handle.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsHungAppWindow(hwnd as _) == 0 }
+}
+
+#[cfg(not(windows))]
+pub fn handle<W>(_: &W) -> Option<isize> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn takes_messages(_: isize) -> bool {
+    false
+}
+
 impl Notifications {
     pub fn attach(&mut self, _frame: &eframe::Frame) {
         #[cfg(windows)]
         if self.hwnd.is_none() {
-            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-            if let Ok(handle) = _frame.window_handle() {
-                if let RawWindowHandle::Win32(win) = handle.as_raw() {
-                    self.hwnd = Some(win.hwnd.get());
-                }
-            }
+            self.hwnd = handle(_frame);
+        }
+    }
+
+    /// True once, when the owner can see it.
+    pub fn missed(&mut self, foreground: bool) -> bool {
+        foreground && !self.told && self.missed.load(std::sync::atomic::Ordering::Relaxed) && {
+            self.told = true;
+            true
         }
     }
 
@@ -45,9 +100,10 @@ impl Notifications {
             let hwnd = self.hwnd.ok_or("Windows-fönstret saknas för notiser.")?;
             let (tx, rx) = std::sync::mpsc::sync_channel(8);
             let (errors_tx, errors) = std::sync::mpsc::channel();
+            let missed = self.missed.clone();
             std::thread::Builder::new()
                 .name("anton-notiser".into())
-                .spawn(move || deliver(hwnd, rx, errors_tx))
+                .spawn(move || deliver(hwnd, rx, errors_tx, missed))
                 .map_err(|e| format!("Kunde inte starta Windows-notiser. {e}"))?;
             self.worker = Some(Worker { tx, errors });
         }
@@ -79,6 +135,7 @@ fn deliver(
     hwnd: isize,
     rx: std::sync::mpsc::Receiver<(String, String)>,
     errors: std::sync::mpsc::Sender<String>,
+    missed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use windows_sys::Win32::UI::{
         Shell::*,
@@ -108,6 +165,7 @@ fn deliver(
             continue;
         }
         loop {
+            if turned_off() { missed.store(true, std::sync::atomic::Ordering::Relaxed); }
             icon.uFlags = NIF_INFO;
             icon.szInfoTitle = wide(&item.0);
             icon.szInfo = wide(&item.1);
@@ -197,6 +255,10 @@ fn register(ctx: egui::Context) -> std::io::Result<Shortcut> {
 pub fn shortcut(app: &mut crate::app::JarvisApp, ctx: &egui::Context) {
     if !app.prefs.global_anton {
         app.services.shortcut = None;
+        app.services.shortcut_failed = false;
+        return;
+    }
+    if app.services.shortcut_failed {
         return;
     }
     let event = if let Some(active) = &app.services.shortcut {
@@ -215,9 +277,10 @@ pub fn shortcut(app: &mut crate::app::JarvisApp, ctx: &egui::Context) {
         }
     };
     if let Err(message) = event {
-        app.prefs.global_anton = false;
-        app.save_prefs();
-        app.toast_err(message);
+        // The setting stays on: another program may hold the keys only for now.
+        app.services.shortcut = None;
+        app.services.shortcut_failed = true;
+        app.toast_err(format!("{message} Anton försöker igen nästa gång du startar."));
         return;
     }
     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -226,6 +289,16 @@ pub fn shortcut(app: &mut crate::app::JarvisApp, ctx: &egui::Context) {
         app.welcome = None;
         crate::shell::focus_anton(app, ctx);
     }
+}
+
+#[test]
+fn hidden_notifications_are_told_once_when_the_owner_is_back() {
+    let mut desktop = Notifications::default();
+    assert!(!desktop.missed(true));
+    desktop.missed.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!desktop.missed(false), "nobody sees it behind another window");
+    assert!(desktop.missed(true));
+    assert!(!desktop.missed(true), "told again");
 }
 
 #[test]

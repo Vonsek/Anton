@@ -2,6 +2,8 @@
 //! the recent activity feed for a paired phone.
 use jarvis_core::model::{Task, TaskStatus};
 
+pub mod daily;
+
 #[derive(serde::Serialize, Default)]
 pub struct Progress {
     pub total: usize,

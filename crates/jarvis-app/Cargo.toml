@@ -12,6 +12,17 @@ path = "src/main.rs"
 name = "jarvis-mcp"
 path = "src/mcp_main.rs"
 
+[features]
+desktop-probe = []
+semantic-memory = ["jarvis-core/semantic-memory"]
+voice-memory-tests = ["semantic-memory", "jarvis-core/voice-memory-tests"]
+
+# Opt-in local measurement. It has no production entry point.
+[[example]]
+name = "desktop-probe"
+path = "src/desktop_probe.rs"
+required-features = ["desktop-probe"]
+
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 jarvis-core = { path = "../jarvis-core" }
@@ -29,15 +40,22 @@ ureq = { version = "2", features = ["json"] }
 qrcode = { version = "0.14", default-features = false }
 tiny_http = "0.12"
 sha2 = "0.10"
+unicode-bidi = "0.3" # Already used by usvg. The order of the words in Arabic and Urdu.
+base64 = "0.22" # Already used by jarvis-core and ureq. The pictures from the browser in "Se direkt".
+tempfile = "3" # Its empty profile.
+tungstenite = { version = "0.21", default-features = false, features = ["handshake"] } # Already used by jarvis-core.
+# Swedish speech to text. The runtime itself is downloaded with the speech model.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-24"] }
+url = "2" # Already used by ureq. Reads an address the way a browser does.
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_Security", "Win32_System_JobObjects"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
 
 [dev-dependencies]
 rusqlite.workspace = true # Seed an aged task in the temporary phone API database.
-egui_kittest = { version = "0.38", features = ["snapshot", "wgpu"] }
+egui_kittest = { version = "0.38", features = ["eframe", "snapshot", "wgpu"] }
 tempfile = "3"
