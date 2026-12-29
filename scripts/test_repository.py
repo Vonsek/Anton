@@ -9,6 +9,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class RepositoryTests(unittest.TestCase):
+    def test_windows_installer_builds_the_payload_before_packaging(self) -> None:
+        script = (ROOT / "scripts/build-installer.ps1").read_text(encoding="utf-8")
+        self.assertIn("env.ps1", script)
+        payload = script.index("cargo build --locked --release -p jarvis-app --bins")
+        setup = script.index("cargo build --locked --release -p jarvis-setup")
+        self.assertLess(payload, setup)
+        self.assertIn("$LASTEXITCODE", script[payload:setup])
+        self.assertIn("$LASTEXITCODE", script[setup:])
+        self.assertIn("jarvis-setup.exe", script[setup:])
+
     def test_public_guides_are_english(self) -> None:
         files = subprocess.check_output(["git", "ls-files", "*.md"], cwd=ROOT, text=True).splitlines()
         self.assertIn("README.md", files)
