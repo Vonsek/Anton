@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 final class ShareController: UIViewController {
     private var started = false
+    private let words = Words(Words.closest())
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
@@ -11,7 +12,7 @@ final class ShareController: UIViewController {
         let items = extensionContext?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
         guard providers.count == 1, let provider = providers.first else {
-            finish("Välj en fil, en bild eller en länk i taget.", saved: false)
+            finish("Share one file, image or link at a time.", saved: false)
             return
         }
         if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier)
@@ -24,7 +25,7 @@ final class ShareController: UIViewController {
                     try SharedDraft.stage(file: nil, name: nil, text: link.absoluteString)
                     Task { @MainActor in self.saved() }
                 } catch {
-                    Task { @MainActor in self.finish(error.localizedDescription, saved: false) }
+                    Task { @MainActor in self.finish("Could not share this item.", saved: false) }
                 }
             }
             return
@@ -32,7 +33,7 @@ final class ShareController: UIViewController {
         guard let type = provider.registeredTypeIdentifiers.compactMap({ UTType($0) }).first(where: {
             $0.conforms(to: .data) && !$0.conforms(to: .url)
         }) else {
-            finish("Kunde inte läsa filen.", saved: false)
+            finish("Could not share this item.", saved: false)
             return
         }
         let suggested = provider.suggestedName
@@ -47,19 +48,19 @@ final class ShareController: UIViewController {
                 try SharedDraft.stage(file: url, name: name, text: "")
                 Task { @MainActor in self.saved() }
             } catch {
-                Task { @MainActor in self.finish("Kunde inte spara filen. Max 50 MB. " + error.localizedDescription, saved: false) }
+                Task { @MainActor in self.finish("Could not read the file. Choose a file smaller than 50 MB.", saved: false) }
             }
         }
     }
 
     private func saved() {
-        finish("Öppna Anton för att granska och skicka utkastet till din dator.", saved: true)
+        finish("Open Anton to review and send the draft.", saved: true)
     }
 
     private func finish(_ message: String, saved: Bool) {
-        let alert = UIAlertController(title: saved ? "Utkast sparat" : "Delning misslyckades",
-                                      message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "OK", style: .default) { _ in
+        let alert = UIAlertController(title: words(saved ? "Saved" : "Error"),
+                                      message: words(message), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: words("Close"), style: .default) { _ in
             if saved {
                 self.extensionContext?.completeRequest(returningItems: nil)
             } else {

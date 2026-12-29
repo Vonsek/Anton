@@ -1,0 +1,16 @@
+# The app on its own, for installation with a free Apple account.
+#     xcodegen generate --spec sideload.yml
+# A free account can register ten App IDs a week. The widget and the share
+# extension would use one each, and they need app groups, which an unsigned
+# package cannot request. Use project.yml to build them.
+include:
+  - project.yml
+targets:
+  Jarvis:
+    dependencies:REPLACE:
+      - package: JarvisKit
+    entitlements:
+      properties:REPLACE: {}
+    info:
+      properties:
+        NSSupportsLiveActivities: false

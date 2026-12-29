@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// A chat in the app: the one with Jarvis, or the one with a team's lead.
@@ -13,14 +14,15 @@ public enum ChatID: Hashable, Sendable {
 
 /// A single pending navigation survives a cold start or the pairing screen.
 public struct AssistantShortcut: Sendable {
-    public private(set) var pending = false
+    private var target: ChatID?
+    public var pending: Bool { target != nil }
     public init() {}
-    public mutating func request() { pending = true }
+    public mutating func request(_ chat: ChatID = .jarvis) { target = chat }
 
     public mutating func consume(into path: inout [ChatID]) -> Bool {
-        guard pending else { return false }
-        pending = false
-        path = [.jarvis]
+        guard let target else { return false }
+        self.target = nil
+        path = [target]
         return true
     }
 }
@@ -35,6 +37,8 @@ public struct API: Sendable {
     }
 
     public static let keyHeader = "X-Jarvis-Key"
+    /// The host answers with errors in this language. Without it they are in Swedish.
+    public static let languageHeader = "X-Anton-Language"
 
     public func state() -> URLRequest {
         get("api/state")
@@ -44,12 +48,30 @@ public struct API: Sendable {
         get("api/team", query: "id=\(Self.encode(id))")
     }
 
-    /// Jarvis gets just the text; a team gets it addressed to its lead.
-    public func say(_ text: String, to chat: ChatID, files: [String]? = nil) -> URLRequest {
-        switch chat {
-        case .jarvis: return post("api/say", SayBody(text: text, team: nil, to: nil, files: files))
-        case .team(let id): return post("api/say", SayBody(text: text, team: id, to: "lead", files: files))
-        }
+    public func search(_ phrase: String) -> URLRequest {
+        get("api/search", query: "q=\(Self.encode(phrase))")
+    }
+
+    public func history(team: String, until: String) -> URLRequest {
+        get("api/history", query: "team=\(Self.encode(team))&until=\(Self.encode(until))")
+    }
+
+    /// Reuse a delivery ID when retrying the same draft after a lost response.
+    /// Two new messages with identical text are still independent requests.
+    public func say(
+        _ text: String, to chat: ChatID, files: [String]? = nil, deliveryID: UUID = UUID(), ask: String? = nil
+    ) -> URLRequest {
+        let body = SayBody(text: text, team: chat.teamID, to: chat.teamID == nil ? nil : "lead", files: files, ask: ask)
+        var request = post("api/say", body)
+        request.setValue(deliveryID.uuidString, forHTTPHeaderField: "Idempotency-Key")
+        return request
+    }
+
+    /// The host refuses a known ID with another text. A shared draft keeps its ID
+    /// through restarts, so the text decides the rest.
+    public static func deliveryID(of draft: UUID, text: String) -> UUID {
+        let hash = SHA256.hash(data: Data((draft.uuidString + text).utf8))
+        return hash.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 
     public func edit(_ chat: ChatID, id: String, expected: String, text: String) -> URLRequest {
@@ -70,20 +92,44 @@ public struct API: Sendable {
         return r
     }
 
-    public func read(team: String) -> URLRequest {
-        post("api/read", TeamBody(team: team))
+    public func read(team: String, through: String? = nil) -> URLRequest {
+        post("api/read", ReadBody(team: team, through: through))
     }
 
     public func decide(permission id: String, allow: Bool) -> URLRequest {
         post("api/decide", DecideBody(id: id, allow: allow))
     }
 
-    public func interrupt(member: String) -> URLRequest {
-        post("api/interrupt", MemberBody(member: member))
+    public func stopWork(team: String) -> URLRequest {
+        post("api/stop-work", TeamBody(team: team))
     }
 
-    public func retry(member: String) -> URLRequest {
-        post("api/retry", MemberBody(member: member))
+    public func retry(member: MemberInfo) -> URLRequest {
+        retry(member: member.id, at: member.at, paused: member.status == "paused")
+    }
+
+    public func retry(member: String, at: Int64? = nil, paused: Bool = false) -> URLRequest {
+        post("api/retry", RetryBody(member: member, at: at, paused: paused ? true : nil))
+    }
+
+    public func setResourceMode(_ mode: HostResources.Mode) -> URLRequest {
+        post("api/resource-mode", ["mode": mode.rawValue])
+    }
+
+    public func setHeavyWorkPaused(_ paused: Bool) -> URLRequest {
+        post(paused ? "api/pause-heavy" : "api/resume-heavy", [String: String]())
+    }
+
+    /// The host only accepts a folder it already lists as a project. Repeating
+    /// a request with the same ID returns the thread it created the first time.
+    public func newThread(project: String? = nil, requestID: UUID = UUID()) -> URLRequest {
+        var request = post("api/new-thread", project.map { ["project": $0] } ?? [String: String]())
+        request.setValue(requestID.uuidString, forHTTPHeaderField: "Idempotency-Key")
+        return request
+    }
+
+    public func archiveThread(_ id: String) -> URLRequest {
+        post("api/archive-thread", TeamBody(team: id))
     }
 
     public func start(team: String) -> URLRequest {
@@ -101,10 +147,17 @@ public struct API: Sendable {
 
     // MARK: - Building
 
-    struct SayBody: Encodable { let text: String; let team: String?; let to: String?; let files: [String]? }
+    struct SayBody: Encodable {
+        let text: String
+        let team: String?
+        let to: String?
+        let files: [String]?
+        let ask: String?
+    }
     struct TeamBody: Encodable { let team: String }
+    struct ReadBody: Encodable { let team: String; let through: String? }
     struct DecideBody: Encodable { let id: String; let allow: Bool }
-    struct MemberBody: Encodable { let member: String }
+    struct RetryBody: Encodable { let member: String; let at: Int64?; let paused: Bool? }
 
     func url(_ path: String, query: String?) -> URL {
         var parts = URLComponents(url: pairing.baseURL, resolvingAgainstBaseURL: false) ?? URLComponents()
@@ -140,12 +193,19 @@ public struct API: Sendable {
     }
 }
 
-/// What went wrong, in words the owner understands.
+/// What went wrong. `message` is a key in the shared language catalog, or the
+/// reason from the host, which is already in the owner's language.
 public enum JarvisError: Error, Equatable, Sendable {
     /// 401: the key is wrong or was renewed on the PC.
     case unauthorized
     /// 403: the phone app is switched off in Jarvis on the PC.
     case switchedOff(String)
+    /// 403 with a JSON error: this one command is refused. The pairing still works.
+    case refused(String)
+    /// 503: the PC has not started on the request, so the same one can be sent again.
+    case busy
+    /// 422: nobody spoke in the recording.
+    case unheard
     /// The PC answered with `{"error": "…"}`.
     case server(String)
     case badStatus(Int)
@@ -155,11 +215,13 @@ public enum JarvisError: Error, Equatable, Sendable {
 
     public var message: String {
         switch self {
-        case .unauthorized: return "Nyckeln stämmer inte längre. Koppla telefonen igen med QR-koden på datorn."
-        case .switchedOff(let text): return text.isEmpty ? "Mobilappen är avstängd i Anton på datorn." : text
-        case .server(let text): return text
-        case .badStatus(let code): return "Datorn svarade med fel \(code)."
-        case .decoding: return "Datorn svarade med något appen inte förstår. Uppdatera Anton på datorn."
+        case .unauthorized: return "The connection was refused. Check your settings on Windows."
+        case .switchedOff: return "Turned off on the computer."
+        case .unheard: return "No speech was heard. Try again."
+        case .busy: return "The computer is busy. Try again in a moment."
+        case .server(let reason), .refused(let reason): return reason
+        case .badStatus: return "The Windows PC could not perform this action."
+        case .decoding: return "The server returned an unexpected response."
         case .offline(let text): return text
         }
     }
@@ -172,21 +234,19 @@ public enum JarvisError: Error, Equatable, Sendable {
         if error is DecodingError { return .decoding }
         if let u = error as? URLError {
             switch u.code {
-            case .timedOut: return .offline("Datorn svarar inte. Är den vaken och är Anton igång?")
+            case .timedOut, .cannotConnectToHost:
+                return .offline("The computer is not answering. Check that it is awake and Anton is running.")
             case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
-                return .offline("Telefonen är inte uppkopplad.")
+                return .offline("This device is offline.")
             case .cannotFindHost, .dnsLookupFailed:
-                return .offline("Hittar inte datorn. Är Tailscale igång i telefonen?")
-            case .cannotConnectToHost:
-                return .offline("Når inte Anton på datorn. Är Anton igång?")
+                return .offline("Cannot find the computer. Check that Tailscale is on.")
             case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
                  .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot, .appTransportSecurityRequiresSecureConnection:
-                return .offline("Säker anslutning misslyckades. Använd https-adressen från Tailscale.")
-            case .cancelled: return .offline("Avbrutet.")
-            default: return .offline("Når inte datorn.")
+                return .offline("The secure connection failed. Use the Tailscale HTTPS link.")
+            default: return .offline("Offline")
             }
         }
-        return .offline("Når inte datorn.")
+        return .offline("Offline")
     }
 }
 
@@ -199,15 +259,28 @@ public enum Response {
         case 401:
             throw JarvisError.unauthorized
         case 403:
+            if let problem = problem(body) { throw JarvisError.refused(problem) }
             let text = String(data: body, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             throw JarvisError.switchedOff(text.hasPrefix("<") ? "" : text)
+        case 422:
+            throw JarvisError.unheard
+        case 503:
+            throw JarvisError.busy
         default:
-            if let obj = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
-               let text = obj["error"] as? String, !text.isEmpty {
-                throw JarvisError.server(text)
-            }
+            if let problem = problem(body) { throw JarvisError.server(problem) }
             throw JarvisError.badStatus(status)
         }
+    }
+
+    private static func problem(_ body: Data) -> String? {
+        let fields = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        guard let text = fields?["error"] as? String, !text.isEmpty else { return nil }
+        return text
+    }
+
+    /// Only a request that the host can recognize is sent again by itself.
+    public static func canRepeat(_ request: URLRequest, after status: Int) -> Bool {
+        status == 503 && ["Idempotency-Key", "X-Anton-Upload-ID"].contains { request.value(forHTTPHeaderField: $0) != nil }
     }
 
     public static func decode<T: Decodable>(_ type: T.Type, status: Int, body: Data) throws -> T {

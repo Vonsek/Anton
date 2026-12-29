@@ -1,4 +1,3 @@
-import Foundation
 import Observation
 import SwiftUI
 import UIKit
@@ -10,182 +9,112 @@ struct Toast: Equatable {
     var isError: Bool
 }
 
-/// The app's one source of truth. Pure state changes live in `AppReducer` (JarvisKit);
-/// this class does the networking, polling and audio around it.
+/// The phone's own parts: polling, voice, notifications and shared drafts. The
+/// conversation itself lives in `Workspace`, the same tested model as the Mac app.
 @MainActor
 @Observable
 final class AppModel {
+    let desk = Workspace(vault: PhoneVault(), transport: WindowsHost())
     let publicStatus = StatusPublisher()
-    private var pairingGeneration = UUID()
-    private(set) var pairing: Pairing?
-    private(set) var state = AppState()
+    let attention = AttentionNotifier()
+    let speaker = ReplySpeaker()
     var toast: Toast?
-    var drafts: [ChatID: String] = [:]
     private(set) var isRecording = false
     private(set) var isTranscribing = false
     private(set) var recordingChat: ChatID?
-    /// Bumped on every send so the view can play a haptic.
-    private(set) var sendCount = 0
+    /// Recordings that could not be written down yet. They stay until the computer
+    /// has answered or the owner removes them.
+    private(set) var unsentVoice: [UnsentVoice] = []
 
-    @ObservationIgnored private var client: APIClient?
-    @ObservationIgnored private var pollTask: Task<Void, Never>?
+    @ObservationIgnored private let shelf = VoiceShelf(
+        URL.applicationSupportDirectory.appendingPathComponent("recordings", isDirectory: true))
+    @ObservationIgnored private var computer: URL?
+    @ObservationIgnored private var limit: Task<Void, Never>?
+    @ObservationIgnored private var requestingPermission = false
     @ObservationIgnored private let recorder = Recorder()
 
-    static let pollInterval: Duration = .milliseconds(2500)
-
     init() {
-        if let p = PairingStore.load() {
-            pairing = p
-            client = APIClient(pairing: p)
-        }
+        attention.onDeny { [desk] id in await desk.denyFromNotification(id) }
     }
 
-    static func nowMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+    var words: Words { Words(UserDefaults.standard.string(forKey: "language") ?? "en") }
 
     // MARK: - Polling
 
-    func startPolling() {
-        guard pollTask == nil, client != nil else { return }
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                if !self.isRecording { await self.refresh() }
-                try? await Task.sleep(for: Self.pollInterval)
+    /// Runs only while the app is on screen. A failing host is asked less often.
+    func poll() async {
+        await desk.restore()
+        while !Task.isCancelled {
+            if !isRecording {
+                await desk.refresh()
+                publish()
             }
+            let pause = desk.refusal == nil ? min(15, 2 + desk.state.failures * 2) : 30
+            do { try await Task.sleep(for: .seconds(pause)) }
+            catch { return }
         }
     }
 
-    func stopPolling() {
-        pollTask?.cancel()
-        pollTask = nil
+    private var current: JarvisState? {
+        guard desk.paired, desk.online, desk.state.failures == 0 else { return nil }
+        return desk.state.snapshot
     }
 
-    func refresh() async {
-        guard let client else { return }
-        do {
-            let generation = pairingGeneration
-            let snap = try await client.state()
-            guard generation == pairingGeneration, !Task.isCancelled else { return }
-            publicStatus.publish(snap)
-            apply(.stateLoaded(snap, at: Self.nowMs()))
-        } catch {
-            apply(.stateFailed(JarvisError.wrap(error)))
-            return
-        }
-        if case .team(let id)? = state.openChat {
-            await loadDetail(id)
-        }
+    private func publish() {
+        guard !Task.isCancelled, let snapshot = current else { return }
+        publicStatus.publish(snapshot)
+        attention.see(snapshot)
+        let reply = desk.latestReplyID.flatMap { id in desk.lines.last { $0.messageID == id } }
+        speaker.observe(reply, in: desk.chat, language: words.choice.id)
     }
 
-    private func loadDetail(_ id: String) async {
-        guard let client else { return }
-        if let d = try? await client.team(id) {
-            apply(.detailLoaded(d, at: Self.nowMs()))
-        }
+    /// iOS decides when this runs. It reads the state once and never sends anything.
+    func checkInBackground() async {
+        guard attention.enabled else { return }
+        attention.schedule()
+        if desk.paired { await desk.refresh() } else { await desk.restore() }
+        guard !Task.isCancelled, let snapshot = current else { return }
+        publicStatus.publish(snapshot)
+        await attention.notify(snapshot, words: words)
     }
 
-    private func apply(_ action: AppAction) {
-        let effects = AppReducer.reduce(&state, action)
-        for effect in effects {
-            switch effect {
-            case .markRead(let team):
-                guard let client else { continue }
-                Task { try? await client.action(client.api.read(team: team)) }
-            case .fetchDetail(let team):
-                Task { await self.loadDetail(team) }
-            }
-        }
+    /// Follows the paired computer. A new key for the same one changes nothing here.
+    func connected(to next: URL?) {
+        guard next != computer else { return }
+        if computer != nil { forget() }
+        computer = next
+        unsentVoice = next.map { shelf.waiting(for: $0) } ?? []
     }
 
-    // MARK: - Chats
-
-    func open(_ chat: ChatID) { apply(.openChat(chat)) }
-    func close(_ chat: ChatID) { apply(.closeChat(chat)) }
-
-    func draft(_ chat: ChatID) -> String { drafts[chat] ?? "" }
-
-    func send(_ chat: ChatID, text raw: String? = nil) async {
-        let text = (raw ?? draft(chat)).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else {
-            show("Skriv eller säg något först", error: true)
-            return
-        }
-        guard let client else { return }
-        let localID = UUID().uuidString
-        if raw == nil { drafts[chat] = "" }
-        apply(.sendStarted(chat, text: text, localID: localID, at: Self.nowMs()))
-        sendCount += 1
-        do {
-            _ = try await client.action(client.api.say(text, to: chat))
-            await refresh()
-        } catch {
-            apply(.sendFailed(chat, localID: localID))
-            if raw == nil && draft(chat).isEmpty { drafts[chat] = text }
-            show(JarvisError.wrap(error).message, error: true)
-        }
+    /// Nothing about the previous computer stays in recordings, the widget or notifications.
+    private func forget() {
+        cancelRecording()
+        shelf.removeAll()
+        speaker.stop()
+        publicStatus.setEnabled(false)
+        attention.forget()
     }
 
-    func edit(_ chat: ChatID, line: ThreadLine, text: String) async -> Bool {
-        guard line.isMine, !line.isPending, let id = line.messageID, let client else { return false }
-        do {
-            let reply = try await client.action(client.api.edit(chat, id: id, expected: line.text, text: text))
-            guard reply.ok else { throw JarvisError.server(reply.message) }
-            await refresh()
-            return true
-        } catch {
-            show(JarvisError.wrap(error).message, error: true)
-            return false
-        }
-    }
+    // MARK: - Shared drafts
 
+    /// The draft's own ID follows its file through every retry and restart, and the
+    /// message's ID follows its text, so the host can recognize what it already has.
     func sendShared(_ draft: SharedDraft, message: String) async throws {
-        guard let client else { throw JarvisError.unauthorized }
-        let generation = pairingGeneration
+        guard let service = desk.service, let id = UUID(uuidString: draft.id) else { throw JarvisError.unauthorized }
+        let connection = desk.connectionID
         var files: [String]?
         if let name = draft.name {
-            let path = try await client.upload(draft, name: name)
-            guard generation == pairingGeneration else { throw JarvisError.unauthorized }
-            files = [path]
+            let source = UploadSource(identity: .init(name: name, digest: Data()),
+                                      bytes: try Data(contentsOf: draft.file, options: .mappedIfSafe))
+            files = [try await service.upload(source, to: .jarvis, id: id).path]
         }
+        guard connection == desk.connectionID else { throw JarvisError.unauthorized }
         let text = [message, draft.text].filter { !$0.isEmpty }.joined(separator: "\n")
-        let reply = try await client.action(client.api.say(text, to: .jarvis, files: files))
-        guard reply.ok else { throw JarvisError.server(reply.message) }
-        if generation == pairingGeneration {
-            ShortcutNavigation.shared.route.request()
-            await refresh()
-        }
-    }
-
-    func decide(_ permission: Permission, allow: Bool) async {
-        guard let client else { return }
-        apply(.decided(permissionID: permission.id))
-        do {
-            _ = try await client.action(client.api.decide(permission: permission.id, allow: allow))
-            show(allow ? "Ja, tillåtet" : "Nej, nekat")
-        } catch {
-            show(JarvisError.wrap(error).message, error: true)
-        }
-        await refresh()
-    }
-
-    func retry(member: String) async {
-        await run(okText: "Försöker igen") { c in try await c.action(c.api.retry(member: member)) }
-    }
-
-    func start(team: String) async {
-        await run(okText: nil) { c in try await c.action(c.api.start(team: team)) }
-    }
-
-    private func run(okText: String?, _ work: (APIClient) async throws -> ActionReply) async {
-        guard let client else { return }
-        do {
-            let reply = try await work(client)
-            let text = okText ?? (reply.message.isEmpty ? "Klart" : reply.message)
-            show(text)
-        } catch {
-            show(JarvisError.wrap(error).message, error: true)
-        }
-        await refresh()
+        let delivery = API.deliveryID(of: id, text: text)
+        try await service.action(service.api.say(text, to: .jarvis, files: files, deliveryID: delivery))
+        guard connection == desk.connectionID else { return }
+        ShortcutNavigation.shared.route.request()
+        await desk.refresh()
     }
 
     // MARK: - Voice
@@ -195,95 +124,105 @@ final class AppModel {
     }
 
     /// Tap once to start talking, tap again to send what was said.
-    func toggleRecording(for chat: ChatID) async {
+    func toggleRecording(for chat: ChatID) {
         if isRecording {
-            await finishRecording()
+            Task { await finishRecording() }
             return
         }
-        guard !isTranscribing else { return }
-        do {
-            try await recorder.start()
-            isRecording = true
-            recordingChat = chat
-        } catch {
-            show((error as? RecorderError)?.message ?? "Kunde inte starta mikrofonen.", error: true)
+        guard !isTranscribing, !requestingPermission,
+              let target = desk.recordingDestination(for: chat) else { return }
+        requestingPermission = true
+        Task {
+            defer { requestingPermission = false }
+            guard target == desk.recordingDestination(for: chat) else { return }
+            let allowed = await recorder.requestPermission()
+            // Permission may arrive after the owner has changed chat or computer.
+            guard !Task.isCancelled, !isTranscribing, target == desk.recordingDestination(for: chat),
+                  let computer, desk.service?.api.pairing.baseURL == computer else { return }
+            do {
+                guard allowed else { throw RecorderError.denied }
+                speaker.stop()
+                try recorder.start()
+                isRecording = true
+                recordingChat = chat
+                limit = Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(Recorder.longest))
+                    if !Task.isCancelled { await self?.finishRecording(full: true) }
+                }
+            } catch {
+                show(words("Cannot access the microphone"), error: true)
+            }
         }
     }
 
     func cancelRecording() {
+        guard isRecording else { return }
+        limit?.cancel()
         recorder.cancel()
         isRecording = false
         recordingChat = nil
     }
 
-    private func finishRecording() async {
+    /// A full recording is kept but not sent, because the owner may have forgotten it.
+    private func finishRecording(full: Bool = false) async {
+        guard isRecording else { return }
         let chat = recordingChat
+        limit?.cancel()
         isRecording = false
         recordingChat = nil
-        guard let chat, let client, let audio = recorder.stop() else { return }
+        guard let chat, let computer, let audio = recorder.stop() else { return }
         guard audio.seconds >= 0.5 else {
-            show("Inspelningen blev för kort. Tryck, prata och tryck igen.", error: true)
+            show(words("The recording was too short. Try again."), error: true)
             return
         }
+        do {
+            let voice = shelf.keep(try WAV.canonical(audio.data), in: chat, for: computer)
+            unsentVoice.append(voice)
+            if full {
+                show(words("The recording stopped after 10 minutes and has not been sent."))
+            } else if chat == desk.chat, let target = desk.transcriptionDestination(for: chat) {
+                await transcribe(voice, for: target)
+            }
+        } catch {
+            show(words(JarvisError.wrap(error).message), error: true)
+        }
+    }
+
+    func discard(_ voice: UnsentVoice) {
+        shelf.remove(voice)
+        unsentVoice.removeAll { $0.id == voice.id }
+    }
+
+    /// The owner has archived the thread here and agreed to lose what was not sent.
+    func discardVoice(in thread: String) {
+        for voice in unsentVoice where voice.chat == .team(thread) { discard(voice) }
+    }
+
+    func transcribe(_ voice: UnsentVoice, for target: Workspace.DraftDestination) async {
+        // Keep the audio for an explicit retry if the owner leaves or changes the draft.
+        func current() -> Bool {
+            target == desk.transcriptionDestination(for: voice.chat)
+                && voice.computer == desk.service?.api.pairing.baseURL
+                && unsentVoice.contains(where: { $0.id == voice.id })
+        }
+        guard !isTranscribing, !isRecording, current(), let service = desk.service else { return }
         isTranscribing = true
         defer { isTranscribing = false }
         do {
-            let wav = try WAV.canonical(audio.data)
-            let reply = try await client.voice(wav: wav)
+            let reply = try await service.decode(VoiceReply.self, service.api.voice(wav: voice.wav()))
+            guard current() else { return }
             let text = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else {
-                show("Hörde inget. Prova igen lite närmare mikrofonen.", error: true)
-                return
-            }
-            show("Du sa: \(text)")
-            await send(chat, text: text)
-        } catch is WAV.Problem {
-            show("Ljudet gick inte att läsa. Prova igen.", error: true)
+            guard !text.isEmpty else { throw JarvisError.unheard }
+            discard(voice)
+            if desk.chat == voice.chat { show(words("You") + " · " + text) }
+            // The text is a draft from here on, so a failed send keeps it.
+            await desk.dictate(text, into: voice.chat)
         } catch {
-            show(JarvisError.wrap(error).message, error: true)
+            guard current() else { return }
+            let problem = JarvisError.wrap(error)
+            if problem == .unheard { discard(voice) }
+            show(words(problem.message), error: true)
         }
-    }
-
-    // MARK: - Pairing
-
-    /// Checks the address and key against the PC before saving them. Returns an error text.
-    func pair(address: String, key: String) async -> String? {
-        let pairing: Pairing
-        switch Pairing.parse(address: address, key: key) {
-        case .failure(let e): return e.message
-        case .success(let p): pairing = p
-        }
-        let candidate = APIClient(pairing: pairing)
-        do {
-            _ = try await candidate.state()
-        } catch {
-            return JarvisError.wrap(error).message
-        }
-        do {
-            try PairingStore.save(pairing)
-        } catch {
-            return "Kunde inte spara nyckeln i nyckelringen."
-        }
-        stopPolling()
-        pairingGeneration = UUID()
-        publicStatus.setEnabled(false)
-        apply(.unpaired)
-        self.pairing = pairing
-        client = candidate
-        startPolling()
-        return nil
-    }
-
-    func unpair() {
-        stopPolling()
-        pairingGeneration = UUID()
-        publicStatus.setEnabled(false)
-        cancelRecording()
-        PairingStore.clear()
-        pairing = nil
-        client = nil
-        drafts = [:]
-        apply(.unpaired)
     }
 
     // MARK: - Toasts

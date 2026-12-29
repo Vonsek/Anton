@@ -11,8 +11,14 @@ struct SharedDraft: Identifiable, Sendable {
         let text: String
     }
 
+    private static var container: URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.org.antonlocal.inbox")
+    }
+
+    static var available: Bool { container != nil }
+
     private static func root() throws -> URL {
-        guard let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.org.antonlocal.inbox") else {
+        guard let group = container else {
             throw CocoaError(.fileNoSuchFile)
         }
         var inbox = group.appendingPathComponent("Inbox", isDirectory: true)
@@ -48,11 +54,13 @@ struct SharedDraft: Identifiable, Sendable {
         }
     }
 
+    /// A draft that cannot be read must not hide the others. It stays on disk, since
+    /// a locked phone can also be the reason.
     static func pending() throws -> [SharedDraft] {
         let paths = try FileManager.default.contentsOfDirectory(at: root(), includingPropertiesForKeys: nil)
-        return try paths.filter { UUID(uuidString: $0.lastPathComponent) != nil }.map { directory in
-            let bytes = try Data(contentsOf: directory.appendingPathComponent("draft.json"))
-            let info = try JSONDecoder().decode(Info.self, from: bytes)
+        return paths.filter { UUID(uuidString: $0.lastPathComponent) != nil }.compactMap { directory in
+            guard let bytes = try? Data(contentsOf: directory.appendingPathComponent("draft.json")),
+                  let info = try? JSONDecoder().decode(Info.self, from: bytes) else { return nil }
             return SharedDraft(directory: directory, name: info.name, text: info.text)
         }
     }

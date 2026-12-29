@@ -4,13 +4,6 @@ import Foundation
 enum RecorderError: Error {
     case denied
     case failed
-
-    var message: String {
-        switch self {
-        case .denied: return "Anton får inte använda mikrofonen. Slå på det i Inställningar › Anton."
-        case .failed: return "Kunde inte starta inspelningen."
-        }
-    }
 }
 
 /// Records 16 kHz mono 16-bit WAV, the format the PC's speech-to-text reads.
@@ -21,12 +14,18 @@ final class Recorder {
         let seconds: Double
     }
 
+    /// The computer takes 25 MB, which is about 13 minutes.
+    static let longest: TimeInterval = 600
+
     private var recorder: AVAudioRecorder?
     private var startedAt = Date()
     private let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("jarvis-rec.wav")
 
-    func start() async throws {
-        guard await AVAudioApplication.requestRecordPermission() else { throw RecorderError.denied }
+    func requestPermission() async -> Bool {
+        await AVAudioApplication.requestRecordPermission()
+    }
+
+    func start() throws {
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
         try session.setActive(true)
@@ -41,7 +40,7 @@ final class Recorder {
         ]
         let r = try AVAudioRecorder(url: fileURL, settings: settings)
         r.isMeteringEnabled = true
-        guard r.record() else { throw RecorderError.failed }
+        guard r.record(forDuration: Self.longest) else { throw RecorderError.failed }
         recorder = r
         startedAt = Date()
     }

@@ -7,7 +7,7 @@ import WidgetKit
 @MainActor @Observable
 final class StatusPublisher {
     private static let key = "publicStatusEnabled"
-    private(set) var enabled = UserDefaults.standard.bool(forKey: key)
+    private(set) var enabled = Extras.widget && UserDefaults.standard.bool(forKey: key)
     private(set) var error: String?
     private var last: PublicStatus?
 
@@ -21,7 +21,7 @@ final class StatusPublisher {
             do {
                 try FileManager.default.removeItem(at: file)
             } catch {
-                self.error = "Kunde inte rensa widgetens senaste avläsning."
+                self.error = "Could not update the widget."
             }
         }
         WidgetCenter.shared.reloadTimelines(ofKind: StatusAttributes.kind)
@@ -36,7 +36,7 @@ final class StatusPublisher {
         if let last, last.working == status.working, last.needs == status.needs,
            status.at.timeIntervalSince(last.at) < 60 { return }
         guard let file = StatusAttributes.file else {
-            error = "Appens signering saknar delad lagring för widgeten."
+            error = "Could not update the widget."
             return
         }
         do {
@@ -54,7 +54,7 @@ final class StatusPublisher {
                 _ = try Activity.request(attributes: StatusAttributes(), content: content, pushType: nil)
             }
         } catch {
-            self.error = "Kunde inte uppdatera status. \(error.localizedDescription)"
+            self.error = "Could not update the widget."
         }
     }
 }

@@ -1,0 +1,3 @@
+"NSMicrophoneUsageDescription" = "Anton usa il microfono quando tocchi il pulsante del microfono. La registrazione viene inviata al tuo computer.";
+"NSLocalNetworkUsageDescription" = "Anton si collega al tuo computer per mostrare le conversazioni e inviare messaggi.";
+"NSCameraUsageDescription" = "La fotocamera serve solo a scansionare il codice QR che Anton mostra sul computer.";

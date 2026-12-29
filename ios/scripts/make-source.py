@@ -14,7 +14,7 @@ Nothing is published by this script; it only writes a file.
         --download-url https://example.invalid/Jarvis.ipa \
         --icon-url https://example.invalid/icon.png \
         --source-url https://example.invalid/source.json \
-        [--previous old-source.json] [--notes "Vad som är nytt"] [--out source.json]
+        [--previous old-source.json] [--notes "What's new"] [--out source.json]
 """
 import argparse
 import datetime as dt
@@ -28,8 +28,8 @@ import zipfile
 SOURCE_ID = "org.antonlocal.app.source"
 BUNDLE_ID = "org.antonlocal.app"
 DEVELOPER = "Anton"
-DESCRIPTION = ("Chatta med Anton, följ dina projekt, svara ja eller nej "
-               "på det som behöver dig och prata in meddelanden. Ansluter bara till din egen dator.")
+DESCRIPTION = ("Chat with Anton, follow your projects, approve or decline requests, "
+               "and send voice messages. Anton connects only to your own computer.")
 TINT = "2E3B45"
 KEEP_VERSIONS = 10
 
@@ -71,7 +71,7 @@ def build_source(info, size, sha256, download_url, icon_url, source_url, notes, 
         "name": "Anton",
         "bundleIdentifier": BUNDLE_ID,
         "developerName": DEVELOPER,
-        "subtitle": "Dina AI-team i fickan",
+        "subtitle": "Follow your projects",
         "localizedDescription": DESCRIPTION,
         "iconURL": icon_url,
         "tintColor": TINT,

@@ -34,19 +34,23 @@ private struct StatusProvider: TimelineProvider {
 
 private struct StatusCard: View {
     let value: PublicStatus?
+    // Extensions cannot read the app's own choice, so they follow the phone.
+    private let words = Words(Words.closest())
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Anton", systemImage: "circle.hexagongrid").font(.headline).foregroundStyle(.orange)
             if let value {
-                Text("\(value.working) arbetar").font(.title3.bold())
-                Text("\(value.needs) behöver dig").font(.subheadline)
-                (Text("Avläst ") + Text(value.at, style: .relative) + Text(" sedan"))
+                Text(words("{count} working").replacingOccurrences(of: "{count}", with: "\(value.working)")).font(.title3.bold())
+                Text(words("{count} waiting for you").replacingOccurrences(of: "{count}", with: "\(value.needs)")).font(.subheadline)
+                (Text(words("Updated") + " · ") + Text(value.at, style: .relative))
                     .font(.caption2).foregroundStyle(.secondary)
             } else {
-                Text("Aktivera status i Anton för att se senaste avläsningen.").font(.caption)
+                Text(words("Turn on the widget in Anton's settings.")).font(.caption)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.locale, Locale(identifier: words.choice.id))
+        .environment(\.layoutDirection, words.choice.rtl ? .rightToLeft : .leftToRight)
         .privacySensitive()
     }
 }
@@ -57,7 +61,7 @@ private struct HomeStatus: Widget {
             StatusCard(value: entry.value).containerBackground(.background, for: .widget)
         }
         .configurationDisplayName("Anton")
-        .description("Senaste bekräftade status från datorn.")
+        .description(Words(Words.closest())("The latest confirmed status from your computer."))
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }

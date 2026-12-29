@@ -9,7 +9,7 @@ final class ShortcutNavigation {
 }
 
 struct OpenAssistantIntent: AppIntent {
-    static let title: LocalizedStringResource = "Öppna huvudchatten"
+    static let title: LocalizedStringResource = "Open the main conversation"
     static let openAppWhenRun = true
 
     @MainActor
@@ -23,8 +23,8 @@ struct AssistantShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(
             intent: OpenAssistantIntent(),
-            phrases: ["Prata med \(.applicationName)", "Öppna huvudchatten i \(.applicationName)"],
-            shortTitle: "Prata med Anton",
+            phrases: ["Talk to \(.applicationName)", "Prata med \(.applicationName)"],
+            shortTitle: "Talk to Anton",
             systemImageName: "bubble.left"
         )
     }
