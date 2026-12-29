@@ -181,7 +181,15 @@ impl Changes {
             let Some((kind, at)) = name.strip_prefix(&under).and_then(|n| n.split_once('-')) else { continue };
             let Ok(at) = at.parse::<i64>() else { continue };
             let kind = if kind == "before" { PointKind::Before } else { PointKind::Turn };
-            let title = if kind == PointKind::Turn { turn_title(store, id, at, commit, parts.next().unwrap_or_default())? } else { String::new() };
+            // A title is optional. Its lookup must not hide a recoverable file tree.
+            let title = if kind == PointKind::Turn {
+                turn_title(store, id, at, commit, parts.next().unwrap_or_default()).unwrap_or_else(|why| {
+                    eprintln!("Could not read the title of a saved turn at {at}: {why:#}");
+                    String::new()
+                })
+            } else {
+                String::new()
+            };
             all.push(Point { commit: commit.into(), tree: tree.into(), at, kind, title, start: false });
         }
         all.sort_by_key(|p| p.at);
