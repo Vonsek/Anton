@@ -207,15 +207,13 @@ pub(super) fn discard(folder: &Path) -> Result<()> {
     Ok(std::fs::remove_dir_all(folder)?)
 }
 
-/// Removes the folder of a finished change and its build output. The branch stays.
+/// Remove only the registered worktree. A sibling target directory can belong to another project.
 pub(super) fn clean(source: &Path, folder: &Path) {
     let ours = folder.parent() == source.parent()
         && folder.file_name().is_some_and(|n| n.to_string_lossy().starts_with("change-"));
-    let Some((parent, name)) = folder.parent().zip(folder.file_name()).filter(|_| ours) else { return };
+    if !ours || !folder.exists() { return; }
     // Git refuses if there are uncommitted files. Then everything is kept.
-    if folder.exists() && !ok(source, &["worktree", "remove", &folder.to_string_lossy()]) { return; }
-    let output = parent.join(format!("target-{}", name.to_string_lossy()));
-    if std::fs::symlink_metadata(&output).is_ok_and(|m| m.is_dir() && !crate::storage::is_link_like(&m)) {
-        let _ = std::fs::remove_dir_all(output);
+    if !ok(source, &["worktree", "remove", &folder.to_string_lossy()]) {
+        eprintln!("Kept the change folder because Git could not remove the worktree.");
     }
 }
