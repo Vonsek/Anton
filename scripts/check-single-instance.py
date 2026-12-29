@@ -16,13 +16,20 @@ with tempfile.TemporaryDirectory() as root:
         with (home / "anton.lock").open("w+b") as owner:
             msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
             launch()
-            time.sleep(2)
-            assert children[-1].poll() == 0 and not (home / "jarvis.db").exists(), "started a second supervisor"
-            assert (home / "anton.activate").is_file()
+            deadline = time.monotonic() + 15
+            while not (home / "anton.activate").is_file():
+                assert children[-1].poll() is None and time.monotonic() < deadline, "did not ask for the window"
+                time.sleep(0.05)
+            # The living one answers by taking the file, and then the second one leaves.
+            (home / "anton.activate").unlink()
+            assert children[-1].wait(10) == 0 and not (home / "jarvis.db").exists(), "started a second supervisor"
             children.clear()
         for i in range(3):
             launch()
-        time.sleep(5)
+        deadline = time.monotonic() + 18
+        while [p.poll() for p in children].count(0) < 2 and time.monotonic() < deadline:
+            time.sleep(0.2)
+        time.sleep(1)
         codes = [p.poll() for p in children]
         print("three simultaneous starts", codes)
         assert codes.count(None) == 1 and codes.count(0) == 2, codes

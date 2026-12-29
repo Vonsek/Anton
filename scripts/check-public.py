@@ -37,7 +37,7 @@ prefs = (root / "crates/jarvis-core/src/prefs.rs").read_text(encoding="utf-8")
 for field in [
     "handover_on: false,", "handover_dir: String::new(),", "game_lock_file: String::new(),",
     "mobile_on: false,", "mobile_token: String::new(),", "selfbuild_every_h: 0,",
-    "auto_update: false,", "discord_webhook: String::new(),", "ssh_hosts: String::new(),"
+    "self_install: false,", "self_build_auto: false,", "discord_webhook: String::new(),", "ssh_hosts: String::new(),"
 ]:
     if field not in prefs:
         issues.append("unsafe or missing default for " + field.split(":")[0])

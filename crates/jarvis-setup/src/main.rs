@@ -8,7 +8,7 @@
 mod install;
 
 use egui::{vec2, Color32, CornerRadius, FontId, RichText, Stroke};
-use install::{Options, Payload};
+use install::{say, Options, Payload};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -30,29 +30,48 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     let uninstall = args.iter().any(|a| a == "--uninstall");
     if uninstall && args.iter().any(|a| a == "--silent") {
-        if let Some(dir) = install::installed_dir().or_else(exe_dir) {
-            let _ = install::uninstall(&dir, true);
-        }
-        return Ok(());
+        let removed = install::installed_dir().or_else(exe_dir).is_some_and(|dir| {
+            let ok = install::uninstall(&dir, true).is_ok();
+            if ok {
+                close_uninstaller(&dir);
+            }
+            ok
+        });
+        // Windows and scripts read the exit code, because nothing is shown.
+        std::process::exit(if removed { 0 } else { 1 });
     }
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/jarvis-256.png")).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(if uninstall { "Avinstallera Anton" } else { "Installera Anton" })
+            .with_title(if uninstall { say("Avinstallera Anton", "Uninstall Anton") } else { say("Installera Anton", "Install Anton") })
             .with_inner_size([560.0, 590.0])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(icon),
         ..Default::default()
     };
-    eframe::run_native(
+    let setup = Setup::new(uninstall);
+    let (phase, dir) = (setup.phase.clone(), PathBuf::from(&setup.dir));
+    let result = eframe::run_native(
         "jarvis-setup",
         options,
         Box::new(move |cc| {
             style(&cc.egui_ctx);
-            Ok(Box::new(Setup::new(uninstall)))
+            Ok(Box::new(setup))
         }),
-    )
+    );
+    if uninstall && matches!(*phase.lock().unwrap(), Phase::Done) {
+        close_uninstaller(&dir);
+    }
+    result
+}
+
+/// The last thing the uninstaller does, because its own file is in use until it has closed.
+fn close_uninstaller(dir: &std::path::Path) {
+    #[cfg(windows)]
+    let _ = install::remove_uninstaller(dir);
+    #[cfg(not(windows))]
+    let _ = dir;
 }
 
 fn exe_dir() -> Option<PathBuf> {
@@ -95,7 +114,7 @@ impl Setup {
 
     fn run(&mut self, ctx: &egui::Context) {
         let phase = self.phase.clone();
-        *phase.lock().unwrap() = Phase::Working { progress: 0.0, step: "Förbereder".into() };
+        *phase.lock().unwrap() = Phase::Working { progress: 0.0, step: say("Förbereder", "Preparing").into() };
         let ctx = ctx.clone();
         let dir = PathBuf::from(self.dir.trim());
         if self.uninstall {
@@ -110,6 +129,8 @@ impl Setup {
             });
             return;
         }
+        let dir = install::typed_dir(dir);
+        self.dir = dir.display().to_string();
         let opts = Options {
             bring_data: if self.bring_data { install::old_data_dir(&dir) } else { None },
             dir,
@@ -137,24 +158,24 @@ impl Setup {
     fn choose(&mut self, ui: &mut egui::Ui) {
         if self.uninstall {
             card(ui, |ui| {
-                ui.label(RichText::new("Programmapp").size(12.0).color(FAINT));
+                ui.label(RichText::new(say("Programmapp", "Program folder")).size(12.0).color(FAINT));
                 ui.label(RichText::new(&self.dir).color(TEXT));
                 ui.add_space(8.0);
-                ui.checkbox(&mut self.keep_data, "Behåll mina team och inställningar");
+                ui.checkbox(&mut self.keep_data, say("Behåll mina team, inställningar och projekt", "Keep my teams, settings and projects"));
             });
             ui.add_space(22.0);
             ui.vertical_centered(|ui| {
-                if ui.add(button("Avinstallera", Color32::from_rgb(190, 72, 86), Color32::WHITE)).clicked() {
+                if ui.add(button(say("Avinstallera", "Uninstall"), Color32::from_rgb(190, 72, 86), Color32::WHITE)).clicked() {
                     self.run(&ui.ctx().clone());
                 }
             });
             return;
         }
         card(ui, |ui| {
-            ui.label(RichText::new("Installera i").size(12.0).color(FAINT));
+            ui.label(RichText::new(say("Installera i", "Install in")).size(12.0).color(FAINT));
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.dir).desired_width(ui.available_width() - 84.0));
-                if ui.button("Ändra…").clicked() {
+                if ui.button(say("Ändra…", "Change…")).clicked() {
                     if let Some(p) = rfd::FileDialog::new().set_directory(&self.dir).pick_folder() {
                         let p = install::selected_dir(p);
                         self.dir = p.display().to_string();
@@ -162,20 +183,20 @@ impl Setup {
                 }
             });
             ui.add_space(10.0);
-            ui.checkbox(&mut self.start_menu, "Lägg till i Start-menyn");
-            ui.checkbox(&mut self.desktop, "Genväg på skrivbordet");
+            ui.checkbox(&mut self.start_menu, say("Lägg till i Start-menyn", "Add to the Start menu"));
+            ui.checkbox(&mut self.desktop, say("Genväg på skrivbordet", "Desktop shortcut"));
             if install::old_data_dir(&PathBuf::from(self.dir.trim())).is_some() {
-                ui.checkbox(&mut self.bring_data, "Ta med team och inställningar från den valda datamappen");
+                ui.checkbox(&mut self.bring_data, say("Ta med team och inställningar från den valda datamappen", "Bring teams and settings from the selected data folder"));
             }
         });
         ui.add_space(22.0);
         ui.vertical_centered(|ui| {
             let ok = !self.dir.trim().is_empty();
-            if ui.add_enabled(ok, button("Installera", ACCENT, BG)).clicked() {
+            if ui.add_enabled(ok, button(say("Installera", "Install"), ACCENT, BG)).clicked() {
                 self.run(&ui.ctx().clone());
             }
             ui.add_space(6.0);
-            ui.label(RichText::new("Ingen administratör behövs. Tas bort under Installerade appar.").size(12.0).color(FAINT));
+            ui.label(RichText::new(say("Ingen administratör behövs. Tas bort under Installerade appar.", "No administrator needed. Remove it under Installed apps.")).size(12.0).color(FAINT));
         });
     }
 }
@@ -199,11 +220,11 @@ impl eframe::App for Setup {
                 logo(ui.painter(), r.center(), 96.0, time as f32, reveal);
                 ui.add_space(14.0);
                 let (title, sub) = match (&phase, self.uninstall) {
-                    (Phase::Done, false) => ("Anton är installerat", "Du hittar det i Start-menyn och på skrivbordet."),
-                    (Phase::Done, true) => ("Anton är borttaget", "Programmet och genvägarna är borta."),
-                    (Phase::Failed(_), _) => ("Något gick fel", "Rätta till felet nedan och försök igen."),
-                    (_, false) => ("Installera Anton", "Din kommandocentral för agentteam."),
-                    (_, true) => ("Avinstallera Anton", "Tar bort programmet och genvägarna."),
+                    (Phase::Done, false) => (say("Anton är installerat", "Anton is installed"), say("Du hittar det i Start-menyn och på skrivbordet.", "Find it in the Start menu and on the desktop.")),
+                    (Phase::Done, true) => (say("Anton är borttaget", "Anton is removed"), say("Programmet och genvägarna är borta.", "The program and shortcuts are gone.")),
+                    (Phase::Failed(_), _) => (say("Något gick fel", "Something went wrong"), say("Rätta till felet nedan och försök igen.", "Fix the problem below and try again.")),
+                    (_, false) => (say("Installera Anton", "Install Anton"), say("Din kommandocentral för agentteam.", "Your command center for agent teams.")),
+                    (_, true) => (say("Avinstallera Anton", "Uninstall Anton"), say("Tar bort programmet och genvägarna.", "Removes the program and shortcuts.")),
                 };
                 ui.label(RichText::new(title).font(semibold(26.0)).color(TEXT));
                 ui.add_space(2.0);
@@ -222,13 +243,13 @@ impl eframe::App for Setup {
                 Phase::Done => {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| {
-                        if !self.uninstall && ui.add(button("Starta Anton", ACCENT, BG)).clicked() {
+                        if !self.uninstall && ui.add(button(say("Starta Anton", "Start Anton"), ACCENT, BG)).clicked() {
                             let dir = PathBuf::from(self.dir.trim());
                             let _ = std::process::Command::new(dir.join("jarvis.exe")).current_dir(&dir).spawn();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                         ui.add_space(6.0);
-                        if ui.add(egui::Button::new(RichText::new("Stäng").color(DIM)).frame(false)).clicked() {
+                        if ui.add(egui::Button::new(RichText::new(say("Stäng", "Close")).color(DIM)).frame(false)).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
                     });
@@ -239,7 +260,7 @@ impl eframe::App for Setup {
                     });
                     ui.add_space(16.0);
                     ui.vertical_centered(|ui| {
-                        if ui.add(button("Försök igen", ACCENT, BG)).clicked() {
+                        if ui.add(button(say("Försök igen", "Try again"), ACCENT, BG)).clicked() {
                             *self.phase.lock().unwrap() = Phase::Choose;
                         }
                     });

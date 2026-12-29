@@ -53,20 +53,28 @@ def license_files(source: Path, expression: str) -> list[Path]:
     return sorted(files)
 
 
-def notices(home: Path, tree: str) -> dict[str, bytes]:
+def notices(home: Path, tree: str, commit: str) -> dict[str, bytes]:
     result = {name: file_contents(ROOT / name) for name in NOTICES}
+    workspace = tomllib.loads(file_contents(ROOT / "Cargo.toml").decode("utf-8"))
+    patches = workspace.get("patch", {}).get("crates-io", {})
     manifest = ["Windows dependencies. Each link supplies the corresponding crate source.", ""]
     for name, version in dependencies(tree):
         library = f"{name}-{version}"
-        paths = list((home / "registry/src").glob(f"index.crates.io-*/{library}"))
-        if len(paths) != 1:
-            raise ValueError(f"Expected one cached source directory for {library}")
-        source = paths[0]
+        if name in patches:
+            source = (ROOT / patches[name]["path"]).resolve(strict=True)
+            relative = source.relative_to((ROOT / "vendor").resolve()).as_posix()
+            url = f"https://github.com/Vonsek/Anton/tree/{commit}/vendor/{relative}"
+        else:
+            paths = list((home / "registry/src").glob(f"index.crates.io-*/{library}"))
+            if len(paths) != 1:
+                raise ValueError(f"Expected one cached source directory for {library}")
+            source = paths[0]
+            url = f"https://crates.io/crates/{name}/{version}"
         package = tomllib.loads(file_contents(source / "Cargo.toml").decode("utf-8"))["package"]
         if package["name"] != name or package["version"] != version:
             raise ValueError(f"Wrong source metadata for {library}")
         expression = package.get("license", "see license files")
-        manifest.append(f"{library}    {expression}    https://crates.io/crates/{name}/{version}")
+        manifest.append(f"{library}    {expression}    {url}")
         for path in license_files(source, expression):
             result[f"LICENSES/crates/{library}/{path.name}"] = file_contents(path)
     result["DEPENDENCIES.txt"] = ("\n".join(manifest) + "\n").encode("utf-8")
@@ -81,7 +89,7 @@ def build(release: Path, out: Path, cargo_home: Path, tree: str, commit: str) ->
         raise ValueError("Expected Windows binaries")
     if commit.encode("ascii") not in payload["jarvis.exe"]:
         raise ValueError("This executable was built from another revision")
-    payload.update(notices(cargo_home, tree))
+    payload.update(notices(cargo_home, tree, commit))
     receipt = [f"Anton for Windows x64, revision {commit}", ""]
     receipt.extend(f"{sha256(payload[name]).hexdigest()}  {name}" for name in PROGRAMS)
     payload["BUILD.txt"] = ("\n".join(receipt) + "\n").encode("ascii")

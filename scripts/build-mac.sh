@@ -18,7 +18,7 @@ lipo "$bin" -verify_arch arm64 x86_64
 cp macOS/Info.plist "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "${GITHUB_RUN_NUMBER:?}" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
-cp assets/glod-poster.png "$res/"
+cp assets/glod-poster.png assets/glod.png "$res/"
 cp assets/fonts/instrumentserif.ttf "$res/InstrumentSerif.ttf"
 cp assets/fonts/instrumentserif-OFL.txt "$res/"
 cp locales/translations.json "$res/"

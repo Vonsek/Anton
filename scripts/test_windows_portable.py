@@ -52,6 +52,22 @@ class DistributionTests(unittest.TestCase):
         sidecar = zip_path.with_suffix(".zip.sha256").read_text(encoding="ascii")
         self.assertEqual(sidecar.strip(), sha256(zip_path.read_bytes()).hexdigest() + "  " + zip_path.name)
 
+    def test_patched_crate_uses_vendored_licenses_and_revision(self) -> None:
+        vendor = portable.ROOT / "vendor/tiny_http"
+        cache = self.vault / "tiny_http-0.12.0"
+        cache.mkdir()
+        (cache / "Cargo.toml").write_bytes((vendor / "Cargo.toml").read_bytes())
+        (cache / "LICENSE-MIT").write_bytes(b"Unpatched registry copy")
+        self.tree += f"\ntiny_http v0.12.0 ({vendor})"
+        with ZipFile(self.build()) as archive:
+            inventory = archive.read("DEPENDENCIES.txt").decode("utf-8")
+            self.assertIn(f"https://github.com/Vonsek/Anton/tree/{self.commit}/vendor/tiny_http", inventory)
+            self.assertNotIn("crates.io/crates/tiny_http", inventory)
+            self.assertNotIn(str(vendor), inventory)
+            for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+                self.assertEqual(archive.read(f"LICENSES/crates/tiny_http-0.12.0/{name}"),
+                                 (vendor / name).read_bytes())
+
     def test_wrong_revision_and_old_binary_are_rejected(self) -> None:
         self.commit = "e" * 40
         with self.assertRaisesRegex(ValueError, "revision"):
