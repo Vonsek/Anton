@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101011">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'">
+  <title>Anton · Projektstatus</title>
+  <link rel="icon" type="image/png" href="glod-poster.png">
+  <link rel="stylesheet" href="site.css">
+  <script type="module" src="page.mjs"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Gå till innehållet</a>
+  <header class="mast">
+    <a class="brand" href="#oversikt"><img src="glod-poster.png" alt="">Anton<span>Projektstatus</span></a>
+    <div class="sync">
+      <span id="stamp" role="status">Hämtar status</span>
+      <button id="refresh" aria-label="Uppdatera status" title="Uppdatera status">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20 5v6h-6M4 19v-6h6M20 11a8 8 0 0 0-14-4M4 13a8 8 0 0 0 14 4"/>
+        </svg>
+      </button>
+    </div>
+    <nav aria-label="Projektstatus">
+      <a href="#oversikt">Översikt</a><a href="#prov">Kontroller</a><a href="#plan">Arbetsplan</a><a id="exampleLink" href="#bilder" hidden>Bilder</a>
+    </nav>
+  </header>
+  <noscript>Slå på JavaScript för att läsa statusrapporten.</noscript>
+  <p id="error" role="alert" hidden></p>
+  <main id="content" tabindex="-1" hidden>
+    <section id="home" aria-label="Översikt">
+      <div class="hero">
+        <div class="sky" aria-hidden="true"><img src="glod-poster.png" alt=""><i></i><i></i></div>
+        <section class="lead" id="primary" aria-label="Huvudrapport">
+          <div class="eyebrow"><h3>Huvudrapport</h3><span id="live"></span><time id="time"></time></div>
+          <h1 id="title"></h1>
+          <p id="work"></p>
+          <p class="next"><span>Nästa steg</span><strong id="next"></strong></p>
+        </section>
+        <section class="lead" id="peer" aria-label="Medarbetare">
+          <div class="eyebrow"><h3>Medarbetare</h3><span id="peerLive"></span><time id="peerTime"></time></div>
+          <h2 id="peerTitle"></h2>
+          <p id="peerWork"></p>
+          <p class="next" id="peerStep"><span>Nästa steg</span><strong id="peerNext"></strong></p>
+        </section>
+        <div id="review"><h3>Granskning av medarbetarens kod</h3><code id="peerRef"></code><span id="verdict"></span><time id="reviewTime"></time><p id="verdictText"></p></div>
+      </div>
+      <section id="run" aria-labelledby="runTitle" hidden>
+        <div><h3 id="runTitle"></h3><span id="runTotal"></span></div>
+        <progress id="runBar" aria-label="Rapporterade tester"></progress>
+        <div id="runResults"></div>
+      </section>
+      <details class="evidence" id="swarm" hidden>
+        <summary><span id="swarmTitle"></span><time id="swarmAt"></time></summary>
+        <p>Så var agenterna fördelade vid mättillfället. Även de som var tillgängliga eller väntade på testresultat räknas med.</p>
+        <ul id="areas" aria-label="Agenter per område"></ul>
+      </details>
+      <details class="evidence" id="desktop" hidden>
+        <summary><span>Din Windows-app</span><code id="installedRef"></code></summary>
+        <p id="desktopNote"></p>
+        <ol id="desktopSteps" aria-label="Kontroller för din lokala uppdatering"></ol>
+      </details>
+      <details class="evidence" id="digest" hidden>
+        <summary><span>Senaste förbättringarna</span><time id="digestAt"></time></summary>
+        <p id="digestNote"></p>
+        <ul id="updates"></ul>
+      </details>
+      <details class="evidence" id="meaningEvidence" hidden>
+        <summary><span>Sökning med andra ord</span><time id="meaningAt"></time></summary>
+        <p>Hittar Anton samma svar när frågan byter ord eller språk? Vi provar ordsökning för sig och med hjälp av MiniLM på datorn. Alla samtal i provet är påhittade.</p>
+        <div class="outcomes" id="meaningTables"></div>
+        <p>De första åtta frågorna användes för att välja modell. Kontrollprovet användes sedan för att hitta fel i hur Anton väljer svar. Ett extra utdrag räknas även när rätt svar finns med. Tiden gäller hämtning i ett provbygge, före själva chattsvaret. Modellen kan redan vara laddad.</p>
+      </details>
+      <details class="evidence" id="memoryEvidence" hidden>
+        <summary><span>Jämför minnesproven</span><time id="measuredAt"></time></summary>
+        <p>Samma frågor före och efter ändringen. Proven mäter vilka uppgifter Anton hämtar ur påhittade samtal. De bedömer inte hur en språkmodell svarar.</p>
+        <div class="outcomes" id="comparisons"></div>
+        <p>En träff är en efterfrågad uppgift som syns i ett utdrag. Nya och förlorade träffar räknas per fråga. Fel ämne eller projekt visar vad som hamnade i fel sammanhang. Förbjudna källor kontrolleras separat.</p>
+      </details>
+      <div class="columns">
+        <div class="primary">
+          <div class="heading"><h2>Projektläge</h2><a href="#prov">Alla kontroller <b>↗</b></a></div>
+          <p id="score"></p>
+          <div class="segments" id="segments"></div>
+          <div id="legend"></div>
+          <a id="stabilityLink" href="#prov/stabilitet" hidden></a>
+          <a id="takeoverLink" href="#prov/overlamning" hidden>Kan Anton ta över? <span aria-hidden="true">↗</span></a>
+          <h2 class="below">Versioner</h2>
+          <div id="versions"></div>
+        </div>
+        <aside>
+          <div class="heading"><h2>Händelser</h2><span class="zone">Svensk tid</span></div>
+          <ol id="history"></ol>
+          <button id="more" aria-expanded="false">Visa fler händelser</button>
+        </aside>
+      </div>
+    </section>
+    <section id="tests" hidden>
+      <a id="allChecks" href="#prov" hidden>← Alla kontroller</a>
+      <h1 id="checkTitle">Kontroller</h1>
+      <div id="stability" class="intro" hidden>
+        <p id="stabilityResult"></p>
+        <p>Andelen gäller godkända krav för målversionen och säger inget om upptid. Alla valda krav räknas med, även oprövade. Prov på andra versioner behöver göras om.</p>
+      </div>
+      <div id="assessment" hidden>
+        <p id="judgement"></p>
+        <div><h2>Mitt förslag inför ett byte</h2><p id="proposal"></p></div>
+        <p>Bedömning <time id="assessed"></time></p>
+      </div>
+      <p id="checksIntro" class="intro">Varje punkt har ett eget krav. En delvis provad punkt räknas som öppen. Resultaten gäller de versioner som anges i beskrivningen.</p>
+      <div id="filters" aria-label="Filtrera kontroller" role="group"></div>
+      <div id="checks"></div>
+    </section>
+    <section id="goals" hidden>
+      <h1>Arbetsplan</h1>
+      <div id="register" hidden>
+        <div id="planModes" role="group" aria-label="Välj underlag">
+          <a id="goalsLink" href="#plan"></a>
+          <a id="boardLink" href="#plan/punkter"></a>
+          <a id="stagesLink" href="#plan/omraden"></a>
+        </div>
+        <input id="find" type="search" autocomplete="off" placeholder="Sök på ord eller nummer" aria-label="Sök i arbetsplanen">
+      </div>
+      <p class="intro" id="goalTotal"></p>
+      <p class="context" id="historical"></p>
+      <div id="planList"></div>
+    </section>
+    <section id="examples" hidden>
+      <h1>Minneskartan</h1>
+      <p class="intro">Bilder från datorappen och mobilwebben med en påhittad resa. Tryck på bilden för att zooma i en ny flik.</p>
+      <div id="options" role="group" aria-label="Välj bild"></div>
+      <figure>
+        <figcaption id="caption" aria-live="polite"></figcaption>
+        <a id="original" target="_blank" rel="noopener"><img id="image" alt=""></a>
+      </figure>
+    </section>
+  </main>
+  <footer><span>Anton<span class="divider">/</span>Projektstatus</span><span id="update">Uppdateras var 12:e sekund</span></footer>
+</body>
+</html>
