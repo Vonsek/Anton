@@ -778,6 +778,13 @@ impl JarvisApp {
     /// Its first write is tried again in the next frames, like a click. Nothing has stopped before
     /// that is saved, and what the owner sends meanwhile goes first.
     pub(crate) fn poll_swap(&mut self, ctx: &egui::Context) {
+        // The owner can start a draft between a busy checkpoint and its retry.
+        if self.swap.is_some() && self.night.has_unsent_job() {
+            self.swap = None;
+            self.take_starts_back();
+            self.toast_info(UNSENT_NIGHT_JOB);
+            return;
+        }
         if self.something_is_saved() {
             // Nothing has stopped for it yet, and much later the restart would come as a surprise.
             if self.swap.as_ref().is_some_and(|swap| swap.since.elapsed() >= clicks::GIVE_UP) {
@@ -1508,6 +1515,7 @@ impl JarvisApp {
 }
 
 const STILL_SAVING: &str = "Något startar eller sparas fortfarande. Försök igen om en stund.";
+const UNSENT_NIGHT_JOB: &str = "Lägg nattjobbet i kön eller töm utkastet innan du startar om Anton.";
 /// The swap script shows it if it can neither finish nor go back.
 pub(crate) const NO_WAY_BACK: &str = "Anton could not go back after an update that failed, so he has not started. Nothing has been deleted. Restart the computer and open Anton again. If that does not help, install Anton again. Your data is here: {path}";
 

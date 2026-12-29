@@ -356,6 +356,10 @@ impl JarvisApp {
     }
 
     pub(super) fn update_must_wait(&mut self) -> bool {
+        if self.night.has_unsent_job() {
+            self.toast_info(super::UNSENT_NIGHT_JOB);
+            return true;
+        }
         let wait = self.work_under_way();
         if wait { self.toast_info(super::STILL_SAVING); }
         wait
